@@ -1,5 +1,7 @@
 # Curriculum Fully Optimized: 25 Modules with Capstone Grand Finale
 
+Status: superseded by LR-0005
+
 The curriculum has been restructured into a coherent 3-part progression covering every Big-Tech and Mid-Tech mobile system design interview archetype for 2027:
 
 1. **Part 1: Mid-Tech Foundations (Lessons 0001–0008)**

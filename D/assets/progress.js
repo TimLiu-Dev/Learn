@@ -1,5 +1,6 @@
 /**
- * LocalStorage progress tracker for Master Plan & Capstone Sprint Log.
+ * LocalStorage progress tracker for Master Plan, Individual Lessons & Capstone Sprint Log.
+ * Syncs lesson completion across Master Plan checkboxes and in-lesson completion buttons.
  */
 (function () {
   "use strict";
@@ -20,6 +21,18 @@
     try {
       localStorage.setItem(key, JSON.stringify(val));
     } catch (_) {}
+  }
+
+  function detectLessonIdFromPage() {
+    const explicit = document.body && document.body.getAttribute("data-lesson-id");
+    if (explicit) return explicit;
+    const path = window.location.pathname || "";
+    const file = path.split("/").pop() || "";
+    const coreMatch = file.match(/^(\d{4})-/);
+    if (coreMatch) return coreMatch[1];
+    const optMatch = file.match(/^(opt-\d{2})-/i);
+    if (optMatch) return optMatch[1].toUpperCase();
+    return null;
   }
 
   function initMasterPlanProgress() {
@@ -62,13 +75,83 @@
     const resetBtn = document.getElementById("progress-reset-btn");
     if (resetBtn) {
       resetBtn.addEventListener("click", function () {
+        if (!window.confirm("Reset completion checkmarks across all 28 modules?")) {
+          return;
+        }
         Object.keys(doneMap).forEach((k) => delete doneMap[k]);
         saveJson(PROGRESS_KEY, doneMap);
         refresh();
       });
     }
 
+    window.addEventListener("storage", function (e) {
+      if (e.key === PROGRESS_KEY) {
+        const latest = loadJson(PROGRESS_KEY, {});
+        Object.keys(doneMap).forEach((k) => delete doneMap[k]);
+        Object.assign(doneMap, latest);
+        refresh();
+      }
+    });
+
     refresh();
+  }
+
+  function initInLessonCompletion() {
+    const lessonId = detectLessonIdFromPage();
+    if (!lessonId) return;
+
+    const metaRow = document.querySelector(".lesson-header .meta-row");
+    const footer = document.querySelector(".lesson-footer");
+
+    const buttons = [];
+
+    function createToggleBtn(extraClass) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "lesson-complete-btn" + (extraClass ? " " + extraClass : "");
+      btn.setAttribute("data-lesson-toggle", lessonId);
+      buttons.push(btn);
+      return btn;
+    }
+
+    if (metaRow && !metaRow.querySelector("[data-lesson-toggle]")) {
+      metaRow.appendChild(createToggleBtn("meta-complete-btn"));
+    }
+
+    if (footer && !document.querySelector(".lesson-complete-bar")) {
+      const bar = document.createElement("div");
+      bar.className = "lesson-complete-bar";
+      const label = document.createElement("span");
+      label.className = "lesson-complete-hint";
+      label.textContent = `Finished the quiz and Field Micro-Rep for Module ${lessonId}?`;
+      const btn = createToggleBtn("");
+      bar.appendChild(label);
+      bar.appendChild(btn);
+      footer.parentNode.insertBefore(bar, footer);
+    }
+
+    function syncButtons() {
+      const doneMap = loadJson(PROGRESS_KEY, {});
+      const isDone = Boolean(doneMap[lessonId]);
+      buttons.forEach((btn) => {
+        btn.classList.toggle("is-done", isDone);
+        btn.setAttribute("aria-pressed", isDone ? "true" : "false");
+        btn.textContent = isDone
+          ? `✓ Module ${lessonId} Completed`
+          : `Mark Module ${lessonId} Complete`;
+      });
+    }
+
+    buttons.forEach((btn) => {
+      btn.addEventListener("click", function () {
+        const doneMap = loadJson(PROGRESS_KEY, {});
+        doneMap[lessonId] = !doneMap[lessonId];
+        saveJson(PROGRESS_KEY, doneMap);
+        syncButtons();
+      });
+    });
+
+    syncButtons();
   }
 
   function initCapstoneSprint() {
@@ -77,6 +160,24 @@
 
     const saved = loadJson(SPRINT_KEY, {});
     const totalEl = document.getElementById("sprint-rubric-total");
+
+    function clampIfNumeric(el) {
+      if (el.type !== "number" || el.value === "") return;
+      let val = Number(el.value);
+      if (Number.isNaN(val)) {
+        el.value = "";
+        return;
+      }
+      const minAttr = el.getAttribute("min");
+      const maxAttr = el.getAttribute("max");
+      if (minAttr !== null && minAttr !== "") {
+        val = Math.max(Number(minAttr), val);
+      }
+      if (maxAttr !== null && maxAttr !== "") {
+        val = Math.min(Number(maxAttr), val);
+      }
+      el.value = String(val);
+    }
 
     function updateRubricTotal() {
       if (!totalEl) return;
@@ -97,13 +198,18 @@
         el.checked = Boolean(saved[k]);
       } else if (saved[k] !== undefined) {
         el.value = saved[k];
+        clampIfNumeric(el);
       }
       el.addEventListener("input", function () {
+        if (el.getAttribute("data-sprint-score") === "true") {
+          clampIfNumeric(el);
+        }
         saved[k] = el.type === "checkbox" ? el.checked : el.value;
         saveJson(SPRINT_KEY, saved);
         updateRubricTotal();
       });
       el.addEventListener("change", function () {
+        clampIfNumeric(el);
         saved[k] = el.type === "checkbox" ? el.checked : el.value;
         saveJson(SPRINT_KEY, saved);
         updateRubricTotal();
@@ -113,6 +219,9 @@
     const clearBtn = document.getElementById("sprint-reset-btn");
     if (clearBtn) {
       clearBtn.addEventListener("click", function () {
+        if (!window.confirm("Clear all saved Capstone rubric scores and 6-week field sprint logs?")) {
+          return;
+        }
         Object.keys(saved).forEach((k) => delete saved[k]);
         saveJson(SPRINT_KEY, saved);
         inputs.forEach((el) => {
@@ -128,6 +237,7 @@
 
   function init() {
     initMasterPlanProgress();
+    initInLessonCompletion();
     initCapstoneSprint();
   }
 

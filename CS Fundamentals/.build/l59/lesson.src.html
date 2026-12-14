@@ -1,0 +1,714 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L59 · Shipping Safely</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  /* keep code in table headers as typed (th is uppercased by course.css) */
+  .vs th code { text-transform: none; letter-spacing: 0; }
+</style>
+</head>
+<body data-lesson="l59">
+<main>
+
+<div class="kicker">Lesson 59 · Phase 12 System Design &amp; Caching · <a href="../reference/roadmap.html#p12">roadmap</a></div>
+<h1>Shipping Safely</h1>
+<p class="subtitle">L42 put your service behind a load balancer and L43 taught it to survive other people's failures. This lesson is about surviving your own: changing a database schema while the code that uses it keeps running, rolling out a release a few users at a time, stopping a server without dropping a request, and knowing what to do, and what to write afterwards, when a deploy goes wrong anyway.</p>
+
+<div class="lesson-meta">
+  <span><b>~175–190 min</b> · warm-up + 4 parts + final</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  You'll write a migration runner small enough to read in one sitting, then use it to rename a database column while two releases of a real HTTP service serve traffic behind a load balancer. A load script runs the whole time and proves that not one of thousands of requests failed. Then you'll read the log of a deploy that did fail, and write the blameless postmortem.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">10 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · Schema migrations by hand</a><span class="t">35 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · Changing a live system: expand and contract</a><span class="t">30 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · Deploying: canaries, probes and shutdown</a><span class="t">28 min</span></li>
+  <li data-part="p4"><a href="#p4">4 · When it breaks: alerts, incidents, postmortems</a><span class="t">27 min</span></li>
+  <li data-part="p5"><a href="#p5">Final exercise: a zero-downtime rename and a postmortem</a><span class="t">40 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/l59/</code>. Every output on this page comes from a real run: JDK 26.0.1 and Kotlin 2.4.20 on an Apple M5 Max, with SQLite through the sqlite-jdbc 3.53.4.0 driver from L36. Programs that talk to SQLite need the driver jar on the classpath: compile Kotlin with <code>kotlinc *.kt -cp sqlite-jdbc-3.53.4.0.jar -include-runtime -d app.jar</code> and run <code>java --enable-native-access=ALL-UNNAMED -cp app.jar:sqlite-jdbc-3.53.4.0.jar MainKt</code>. For Java, <code>java --enable-native-access=ALL-UNNAMED -cp sqlite-jdbc-3.53.4.0.jar Main.java</code> compiles and runs <code>Main.java</code> together with the other <code>.java</code> files in the same folder, such as <code>Migrator.java</code> (<a href="https://openjdk.org/jeps/458">JEP 458</a>). Timings and request counts that depend on the machine will differ on yours; the shape won't.</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L36, L40, L42, L43 and L53</h2><span class="t">~10 min</span></div>
+<div class="warmup">
+  <div class="label">From memory: no peeking</div>
+  <ol>
+    <li>Write the JDBC lines that run two statements as one transaction, and roll back if the second fails. (L36)</li>
+    <li>What is a feature flag, and how does it let a team merge unfinished work to the trunk every day? (L40)</li>
+    <li>L42's load balancer asked every backend for <code>/health</code> twice a second. What did it do with a backend that stopped answering? (L42)</li>
+    <li>Your service promises 99.9% of requests succeed over 30 days. How many failed requests is that out of 10 million, and what is that number called? (L43)</li>
+    <li>Which signal does a polite stop send, and which one can't any program catch? (L53)</li>
+  </ol>
+</div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="2">
+  <p class="q">With <code>autoCommit</code> off, the second of two <code>executeUpdate</code> calls throws and you call <code>rollback()</code>. What is left of the first? (L36)</p>
+  <div class="opts"><button>It stays, because it already succeeded</button><button>It stays until the connection closes</button><button>Nothing, the rollback undoes it too</button><button>Half of it, before the error</button></div>
+  <p class="why">A transaction is all or nothing (L36): until <code>commit()</code>, both statements are provisional, and <code>rollback()</code> discards both. Part 1's migration runner relies on exactly this to make a half-applied migration impossible.</p>
+  <ol class="whyopts"><li>Succeeding inside a transaction only means "provisionally done". Nothing is permanent until <code>commit()</code>.</li><li>Closing a connection with an open transaction also rolls it back. Nothing survives without a commit.</li><li>Everything since the transaction began is discarded, the successful statement included.</li><li>A statement is atomic too, and so is the transaction around it: there is no "half" left over.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="0">
+  <p class="q">What does a feature flag let you separate? (L40)</p>
+  <div class="opts"><button>Deploying code from releasing it</button><button>Writing tests from writing code</button><button>Reviewing code from merging it</button><button>Building code from running it</button></div>
+  <p class="why">With the new path behind an <code>if</code> that's off, the code can be deployed to production without any user seeing it. Turning the flag on is the release, and turning it off again is the fastest rollback there is. Part 3 uses a flag as exactly that: a kill switch.</p>
+  <ol class="whyopts"><li>The code ships switched off, and turning the flag on later is the release, with no new deploy.</li><li>Flags don't change when tests are written. Trunk-based development still wants tests in every commit.</li><li>Every change is still reviewed before it merges. Flags only hide merged code from users.</li><li>Flags decide at run time which path runs. Building and running are unchanged.</li></ol>
+</div>
+<div class="quiz" data-id="w-3" data-group="Warm-up" data-answer="3">
+  <p class="q">L42's load balancer saw a backend stop answering its health check. What did it do? (L42)</p>
+  <div class="opts"><button>Restarted the backend process for it</button><button>Returned 503 for every single request</button><button>Waited for the backend to recover</button><button>Stopped sending that backend new requests</button></div>
+  <p class="why">A failed health check takes the backend out of rotation, and the next passing check puts it back. Part 3 splits that one check into two questions, "should I get traffic?" and "should I be restarted?", because mixing them up turns a short database blip into an outage.</p>
+  <ol class="whyopts"><li>A load balancer only routes traffic. Restarting processes is a different job, done by an orchestrator.</li><li>The other backends were still healthy, so requests kept being served by them.</li><li>It didn't wait: requests went to the healthy backends straight away.</li><li>It routed around the failed backend and kept checking it, ready to send traffic again once it answered.</li></ol>
+</div>
+<div class="quiz" data-id="w-4" data-group="Warm-up" data-answer="1">
+  <p class="q">A 99.9% success SLO over 30 days, at 10 million requests. How many may fail? (L43)</p>
+  <div class="opts"><button>1,000 failed requests</button><button>10,000 failed requests</button><button>100,000 failed requests</button><button>999 failed requests</button></div>
+  <p class="why">0.1% of 10,000,000 is 10,000. That allowance is the error budget (L43). Part 4 measures how fast you are spending it, which turns out to be a much better reason to wake someone up than "the error rate looks high".</p>
+  <ol class="whyopts"><li>1,000 is 0.01% of 10 million, the budget of a 99.99% SLO.</li><li>The budget is 100% − 99.9% = 0.1%, and 0.1% of 10 million is 10,000.</li><li>100,000 is 1% of 10 million, the budget of a 99% SLO.</li><li>999 confuses the percentage with a count. The budget scales with the number of requests.</li></ol>
+</div>
+<div class="quiz" data-id="w-5" data-group="Warm-up" data-answer="2">
+  <p class="q">An orchestrator stops your server by sending <code>SIGTERM</code>. What runs before the JVM exits? (L53)</p>
+  <div class="opts"><button>Nothing at all, it stops immediately</button><button>Only the finally blocks of main</button><button>The registered shutdown hooks run first</button><button>Every request handler runs to completion</button></div>
+  <p class="why"><code>SIGTERM</code> starts an orderly JVM shutdown that runs the shutdown hooks (L53), and only <code>SIGKILL</code> stops a process with no warning. Part 3 puts that hook to work: take the server out of rotation, let in-flight requests finish, then stop.</p>
+  <ol class="whyopts"><li>That's <code>SIGKILL</code>. <code>SIGTERM</code> can be handled, and the JVM handles it by running its hooks.</li><li>The JVM doesn't unwind <code>main</code>'s stack on a signal, so its <code>finally</code> blocks don't run. Shutdown hooks are the place for cleanup.</li><li>The JVM starts every registered hook thread and waits for them before it halts.</li><li>Handlers finish only if a hook waits for them. Without one, in-flight requests are cut off.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>Schema migrations by hand</h2><span class="t">~35 min</span></div>
+
+<p>Most outages are self-inflicted. Google's SRE book says so directly: "SRE has found that roughly 70% of outages are due to changes in a live system", and its remedies are "Implementing progressive rollouts", "Quickly and accurately detecting problems" and "Rolling back changes safely when problems arise" (<a href="https://sre.google/sre-book/introduction/">SRE book, Introduction</a>). This lesson takes those three in turn. Of all changes, schema changes are the riskiest, for one reason: <b>code can be rolled back by deploying the old build again, but data can't</b>. A dropped column stays dropped after you redeploy yesterday's jar.</p>
+<p>So schema changes need the same discipline as code: written down, reviewed, versioned in git, and applied the same way on every machine, from your laptop to production. That's a <dfn>migration</dfn>: a numbered SQL script that moves the schema one version forward. A <dfn>migration runner</dfn> applies the ones a database hasn't seen yet. Every tool you'll meet works the same way. Spring Boot runs <a href="https://documentation.red-gate.com/fd/migrations-271585107.html">Flyway</a> "To automatically run Flyway database migrations on startup", using scripts "in the form <code>V&lt;VERSION&gt;__&lt;NAME&gt;.sql</code>" in <code>classpath:db/migration</code> (<a href="https://docs.spring.io/spring-boot/how-to/data-initialization.html">Spring Boot how-to</a>). Liquibase records every applied change in a <code>DATABASECHANGELOG</code> table (<a href="https://docs.liquibase.com/concepts/tracking-tables/databasechangelog-table.html">Liquibase docs</a>). Android's Room numbers database versions and runs a <code>Migration</code> for each step, or generates one (<a href="https://developer.android.com/training/data-storage/room/migrating-db-versions">Migrate your Room database</a>). You'll build the same thing in about a hundred lines.</p>
+
+<h3>What a runner must guarantee</h3>
+<ol>
+  <li><b>A history table.</b> <code>schema_version</code> records each applied version with its checksum and time. It lives in the database it describes, so the database itself knows how far it has got.</li>
+  <li><b>In order, exactly once.</b> Pending scripts run in version order, compared as <em>numbers</em>. Flyway's docs promise the same: "Within a single migration run, all pending versioned migrations are applied in order", and on an up-to-date database "Migrate does nothing".</li>
+  <li><b>One transaction per migration</b>, with its history row inside it. Either the script and its row both commit, or neither does (L36).</li>
+  <li><b>Checksums.</b> An applied migration must never change. If someone edits <code>V2</code> after it ran, a fresh database built from the files would differ from production, so the runner refuses to continue. Flyway does exactly this: it stores "a checksum (CRC32 for SQL migrations) when a migration is executed" and fails validation when "differences in migration names, types or checksums are found" (<a href="https://documentation.red-gate.com/fd/validate-277578898.html">Flyway validate</a>).</li>
+  <li><b>Forward only.</b> There are no "down" scripts. To undo a change you write a new migration that undoes it, which gets reviewed and tested like any other.</li>
+</ol>
+<p>The migration files are plain SQL. Here are the first three for the library's members:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>SQL · db/V1__create_members.sql</figcaption>
+<!--CODE:l59/db/V1__create_members.sql--></figure>
+  <figure class="java"><figcaption>SQL · db/V2__add_joined.sql</figcaption>
+<!--CODE:l59/db/V2__add_joined.sql--></figure>
+</div>
+<p><code>V3</code> makes <code>email</code> unique. You'll see below why it can't just say <code>ALTER TABLE members ADD CONSTRAINT</code>:</p>
+<!--CODE:l59/db/V3__unique_email.sql-->
+<p>And the runner. It works on any JDBC <code>Connection</code>, so you can drop it into L46's capstone unchanged.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Migrator.kt</figcaption>
+<!--CODE:l59/Migrator.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Migrator.java</figcaption>
+<!--CODE:l59/Migrator.java--></figure>
+</div>
+<p>A demo puts it through its paces on a fresh temporary database, using a copy of <code>V1</code>–<code>V3</code> that it's allowed to break:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · MigrateDemo.kt</figcaption>
+<!--CODE:l59/MigrateDemo.kt--></figure>
+  <figure class="java"><figcaption>JAVA · MigrateDemo.java</figcaption>
+<!--CODE:l59/MigrateDemo.java--></figure>
+</div>
+<p>Both print exactly this (checked with <code>diff</code>):</p>
+<pre class="out"><!--OUT:MigrateDemo.kt.txt--></pre>
+<ul>
+  <li><b>Idempotent.</b> The second run applies nothing, so it's safe to run the migrator on every start, or as a step in every deploy.</li>
+  <li><b>An edited migration is caught.</b> Changing one default in <code>V2</code> changed its checksum, and the runner stopped before touching anything. The fix is never to edit history: put the change in a new migration. (The checksum here is the first 16 hex digits of a SHA-256 from L33; Flyway uses CRC32. Either detects an accidental edit.)</li>
+  <li><b>All or nothing.</b> <code>V4</code>'s first statement created <code>fines</code>; its second failed. The rollback took <code>fines</code> with it and no history row was written, so after fixing the file you simply run again. That works because <b>SQLite's DDL is transactional</b>. Not every database's is: in MySQL, DDL statements "implicitly end any transaction active in the current session, as if you had done a COMMIT" (<a href="https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html">MySQL 8.4 manual</a>), so a migration that fails halfway there leaves half of itself behind. Keep each MySQL migration to one statement.</li>
+</ul>
+
+<h3>What SQLite's ALTER TABLE can't do</h3>
+<p>The SQLite docs are frank: "SQLite supports a limited subset of ALTER TABLE. The ALTER TABLE command in SQLite allows these alterations of an existing table: it can be renamed; a column can be renamed; a column can be added to it; or a column can be dropped from it." The reason is that SQLite "stores the schema in the sqlite_schema table as the original text of the CREATE statements", so every change means rewriting that text (<a href="https://www.sqlite.org/lang_altertable.html">ALTER TABLE</a>). Here is what happens when you ask for more:</p>
+<!--CODE:l59/AlterLimits.sql-->
+<pre class="err"><!--OUT:AlterLimits.txt--></pre>
+<p>Adding a nullable column worked, and so did renaming one. A <code>NOT NULL</code> column with no default failed because existing rows would have nothing to put in it (the docs: "If a NOT NULL constraint is specified, then the column must have a default value other than NULL"). Adding a constraint or changing a column's type isn't even valid syntax. For everything else, the same page gives a twelve-step recipe:</p>
+<ol>
+  <li>"If foreign key constraints are enabled, disable them using PRAGMA foreign_keys=OFF."</li>
+  <li>"Start a transaction."</li>
+  <li>Remember the table's indexes, triggers and views.</li>
+  <li>"Use CREATE TABLE to construct a new table "new_X" that is in the desired revised format of table X."</li>
+  <li>"Transfer content from X into new_X using a statement like: INSERT INTO new_X SELECT ... FROM X."</li>
+  <li>"Drop the old table X: DROP TABLE X."</li>
+  <li>"Change the name of new_X to X using: ALTER TABLE new_X RENAME TO X."</li>
+  <li>Recreate the indexes, triggers and views.</li>
+  <li>Recreate any views that the change affects.</li>
+  <li>"If foreign key constraints were originally enabled then run PRAGMA foreign_key_check to verify that the schema change did not break any foreign key constraints."</li>
+  <li>"Commit the transaction started in step 2."</li>
+  <li>"If foreign keys constraints were originally enabled, reenable them now."</li>
+</ol>
+<p>Steps 1, 2, 10, 11 and 12 are the same for every migration, so <code>Migrator.apply</code> does them, and a migration file holds only steps 3 to 9, as <code>V3</code> does. Step 1 has to happen <em>before</em> step 2, because the pragma page warns that <code>foreign_keys</code> "is a no-op within a transaction" (<a href="https://www.sqlite.org/pragma.html#pragma_foreign_keys">PRAGMA foreign_keys</a>). Without it, <code>DROP TABLE members</code> would run into <code>loans</code>' foreign key.</p>
+<p class="note">Bridge: this recipe is what Android's Room generates for you. Its auto-migration writer handles a change that SQLite's ALTER can't make by emitting a create-new-table statement for a <code>_new_</code>-prefixed table, an <code>INSERT INTO … SELECT</code>, <code>DROP TABLE</code>, <code>ALTER TABLE … RENAME TO</code>, recreated indexes and a foreign-key check: steps 4 to 10 (<a href="https://github.com/androidx/androidx/blob/androidx-main/room3/room3-compiler/src/main/kotlin/androidx/room3/writer/AutoMigrationWriter.kt">AutoMigrationWriter.kt</a>, <code>addComplexChangeStatements</code>). For a rename it can't infer, Room asks you for an <code>AutoMigrationSpec</code> with <code>@RenameColumn</code>, and if no migration path exists it throws an <code>IllegalStateException</code> rather than guess.</p>
+<p class="note">Two details in <code>statements()</code> are worth knowing. It splits a script itself, because the sqlite-jdbc driver's <code>Statement.execute</code> runs only the <em>first</em> statement of a multi-statement string and silently ignores the rest (in a test, <code>execute("CREATE TABLE c(z); CREATE TABLE d(w);")</code> created only <code>c</code>). And it keeps a <code>CREATE TRIGGER … END;</code> together, because a trigger body contains its own semicolons. A real tool like Flyway has a full SQL parser for this.</p>
+<p>One more decision: <b>who runs the migrations?</b> Running them as a separate deploy step, once, before new code rolls out, keeps instances from racing each other to migrate on startup, and lets you migrate without deploying code. Part 2 needs exactly that.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><b><code>use { }</code> on everything closeable.</b> Kotlin's <code>use</code> closes a <code>Statement</code> or <code>ResultSet</code> even when the block throws. Java's try-with-resources does the same, but needs a declared variable per resource (L10).</li>
+    <li><b>A computed property for the checksum.</b> <code>val checksum = …</code> in the data class body is calculated once at construction. Java's record can't hold extra fields, so <code>checksum()</code> is a method that recomputes each call.</li>
+    <li><b><code>buildMap</code> and <code>buildList</code></b> fill a collection in a block and hand back a read-only view. Java creates a <code>TreeMap</code> and fills it.</li>
+    <li><b>No checked exceptions.</b> Kotlin doesn't make you declare <code>throws SQLException</code>. Java's <code>migrate</code> must declare it, and its <code>catch</code> has to rethrow <code>MigrationException</code> separately so it isn't wrapped twice.</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: a constraint SQLite's ALTER can't add</div>
+  <p>Using your runner, write a new <code>V4__email_check.sql</code> (in its own folder, next to a copy of <code>V1</code>–<code>V3</code>) that adds <code>CHECK (email LIKE '%_@_%')</code> to <code>members</code> with a table rebuild. From a blank file, write a program that applies <code>V1</code>–<code>V3</code> with foreign keys on, inserts two members (one with the email <code>grace.example.org</code>) and a loan for each, then tries <code>V4</code>. Show that the runner refuses and rolls back, fix the row, run again, and prove that the loans still join to their members and that a bad email is now rejected.</p>
+  <details class="solution"><summary>Reference solution and real output</summary>
+<!--CODE:l59/ex/check/V4__email_check.sql-->
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · EmailCheck.kt</figcaption>
+<!--CODE:l59/ex/EmailCheck.kt--></figure>
+  <figure class="java"><figcaption>JAVA · EmailCheck.java</figcaption>
+<!--CODE:l59/ex/EmailCheck.java--></figure>
+</div>
+<pre class="out"><!--OUT:EmailCheck.kt.txt--></pre>
+  <p>Both languages print this. The <code>INSERT INTO new_members … SELECT</code> hit the new <code>CHECK</code> on Grace's row, so the whole migration rolled back and <code>members</code> kept its old shape. After the fix, the rebuild went through, and because the runner turned foreign keys off around it, <code>DROP TABLE members</code> didn't trip over the loans pointing at it; the final <code>foreign_key_check</code> confirmed every loan still finds its member. Notice what this means in production: a migration that adds a constraint can fail on data you didn't know you had. Run a query for the bad rows before you write the migration.</p>
+  </details>
+</div>
+
+<!--PRACTICE:l59/practice/p1-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1" data-answer="1">
+  <p class="q">The runner refuses to start: <code>V2</code> was edited after it ran in production. What is the right fix?</p>
+  <div class="opts"><button>Update the stored checksum to match it</button><button>Revert V2, write the change as V4</button><button>Delete V2's row so it runs again</button><button>Turn off the checksum check for now</button></div>
+  <p class="why">Applied history is fixed: production already ran the old <code>V2</code>, so the file must say what actually ran. Restore it from git and put the new change in a new migration, which every database then applies the same way.</p>
+  <ol class="whyopts"><li>Production would still have the old V2 while a fresh database got the new one. The two would silently differ.</li><li>The file matches what ran again, and the new change reaches every database through the normal path.</li><li>Rerunning V2 on a database that already has its column fails, or worse, applies twice.</li><li>That hides the difference instead of fixing it, and the next real edit slips through too.</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1" data-answer="3">
+  <p class="q">Why does <code>Migrator.apply</code> run <code>PRAGMA foreign_keys = OFF</code> <em>before</em> it turns off auto-commit?</p>
+  <div class="opts"><button>Because pragmas run slowly inside a transaction</button><button>Because JDBC forbids pragmas inside a transaction</button><button>Because foreign keys can't be checked afterwards</button><button>Because the pragma does nothing inside one</button></div>
+  <p class="why">SQLite's docs: the pragma "is a no-op within a transaction". Once auto-commit is off, the next statement opens a transaction, and the pragma would be silently ignored. Then a rebuild's <code>DROP TABLE</code> would hit the foreign keys that point at the table.</p>
+  <ol class="whyopts"><li>Speed isn't the issue: inside a transaction the pragma isn't slow, it's ignored.</li><li>JDBC passes the pragma through like any statement. The rule comes from SQLite itself.</li><li><code>PRAGMA foreign_key_check</code> runs inside the transaction, at step 10, and works fine there.</li><li>SQLite only changes foreign-key enforcement when no transaction is open, so it must come first.</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1" data-answer="0">
+  <div class="q"><p>Why the runner parses the version as a number. What does this print?</p>
+<!--CODE:l59/cq/Order.kt--></div>
+  <div class="opts"><button><code>V10__drop_name.sql</code></button><button><code>V1__create_members.sql</code></button><button><code>V2__add_joined.sql</code></button><button><code>V1__create_members.sql V2__add_joined.sql</code></button></div>
+  <p class="why">Strings sort character by character. All three start with <code>V</code>; then <code>1</code> &lt; <code>2</code>, so <code>V10…</code> and <code>V1_…</code> come before <code>V2…</code>. Between those two, the third character decides: <code>'0'</code> (48) sorts before <code>'_'</code> (95). A runner that sorted file names would apply V10 first. <code>Migrator.load</code> sorts by <code>m.groupValues[1].toInt()</code>.</p>
+  <ol class="whyopts"><li>Character by character, "V10" beats "V1_" because '0' (48) comes before '_' (95).</li><li>That's the numeric order, but <code>sorted()</code> compares strings, not the numbers inside them.</li><li>'2' is bigger than '1', so "V2…" sorts after both files that start "V1".</li><li><code>first()</code> returns one element, so the program prints one file name.</li></ol>
+</div>
+<div class="quiz" data-id="p1-4" data-group="Part 1" data-answer="2">
+  <p class="q">On MySQL, a migration's <code>CREATE TABLE</code> succeeds and its next statement fails. What is left?</p>
+  <div class="opts"><button>Nothing, the transaction rolls back</button><button>Nothing, MySQL retries the migration</button><button>The new table, already committed</button><button>A lock until someone commits</button></div>
+  <p class="why">In MySQL, DDL statements "implicitly end any transaction active in the current session, as if you had done a COMMIT". The <code>CREATE TABLE</code> is permanent the moment it runs, so the rollback has nothing to undo. That's why MySQL teams keep one DDL statement per migration. SQLite rolls DDL back like any other statement, as the demo showed.</p>
+  <ol class="whyopts"><li>That's SQLite's behaviour, shown in the demo. MySQL commits DDL implicitly, so there's nothing left to roll back.</li><li>Neither MySQL nor a migration runner retries a failed migration by itself.</li><li>The implicit commit made the table permanent before the failing statement ran.</li><li>The implicit commit already ended the transaction, so nothing is left waiting for a commit.</li></ol>
+</div>
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>Changing a live system: expand and contract</h2><span class="t">~30 min</span></div>
+
+<p>L42 made your servers stateless so you could run several behind a load balancer. That has a consequence for every deploy: you replace them <em>one at a time</em>, a <dfn>rolling deploy</dfn>, so for a while the old release and the new one serve traffic side by side, against <b>the same database</b>. A migration doesn't happen "between" two releases; it happens while one or both of them are running. So every schema change has to work with the code before it <em>and</em> the code after it.</p>
+<p>Take the simplest change there is: renaming <code>members.name</code> to <code>full_name</code>. SQLite can do it in one statement. Here is what that does to the release still running:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · RenameDemo.kt</figcaption>
+<!--CODE:l59/RenameDemo.kt--></figure>
+  <figure class="java"><figcaption>JAVA · RenameDemo.java</figcaption>
+<!--CODE:l59/RenameDemo.java--></figure>
+</div>
+<p>Both print exactly this (checked with <code>diff</code>). Each "request" in <code>traffic</code> adds a member and then reads back <em>every</em> member, comparing what it gets with what was written:</p>
+<pre class="out"><!--OUT:RenameDemo.kt.txt--></pre>
+<p>The one-statement rename broke every request from v1 instantly: its SQL names a column that no longer exists. Deploying v3 at the same moment doesn't help, because a rolling deploy means v1 keeps serving for a while, and a rollback to v1 would hit the same wall. The fix is a pattern with a name. Danilo Sato's article on Martin Fowler's site: "Parallel change, also known as expand and contract, is a pattern to implement backward-incompatible changes" by "breaking the change into three distinct phases: expand, migrate, and contract", and "Most database refactorings follow the parallel change pattern" (<a href="https://martinfowler.com/bliki/ParallelChange.html">Parallel Change</a>).</p>
+<table class="vs">
+  <tr><th>Step</th><th>What changes</th><th>Live together</th><th>Can you go back?</th></tr>
+  <tr><td><b>1 · Expand</b></td><td><code>V4</code>: add <code>full_name</code>, and make <code>name</code> nullable</td><td>v1</td><td>Yes: nothing reads the new column yet</td></tr>
+  <tr><td><b>2 · Dual write</b></td><td>Roll out v2: writes both columns, reads <code>COALESCE(full_name, name)</code></td><td>v1 + v2</td><td>Yes: v2 still writes <code>name</code>, so v1 sees everything</td></tr>
+  <tr><td><b>3 · Backfill</b></td><td>Copy <code>name</code> into <code>full_name</code> for old rows, a batch at a time</td><td>v2</td><td>Yes</td></tr>
+  <tr><td><b>4 · Switch</b></td><td>Roll out v3: only <code>full_name</code></td><td>v2 + v3</td><td>Yes, to v2: it reads <code>full_name</code> first</td></tr>
+  <tr><td><b>5 · Contract</b></td><td><code>V5</code>: drop <code>name</code>, make <code>full_name NOT NULL</code></td><td>v3</td><td><b>No.</b> This is the point of no return, so wait until you're sure</td></tr>
+</table>
+<p>Fowler's article describes the phases in general terms: expand means "you augment the interface to support both the old and the new versions"; contract is when "you perform the contract phase to remove the old version". Here are the two migrations. Both are table rebuilds, because SQLite's ALTER can neither drop <code>NOT NULL</code> nor add it:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>SQL · db/V4__expand_full_name.sql</figcaption>
+<!--CODE:l59/db/V4__expand_full_name.sql--></figure>
+  <figure class="java"><figcaption>SQL · db/V5__contract_name.sql</figcaption>
+<!--CODE:l59/db/V5__contract_name.sql--></figure>
+</div>
+<ul>
+  <li><b>Every step was safe on its own.</b> Zero failures and zero wrong reads at every step, with two releases live during each rollout.</li>
+  <li><b>The expand had to make <code>name</code> nullable.</b> Otherwise v3, which no longer writes <code>name</code>, would fail every insert with a <code>NOT NULL</code> error until the contract. Thinking one release ahead like this is the whole skill.</li>
+  <li><b>v1 and v3 must never meet.</b> Each writes a column the other never reads, so together they produced 300 wrong reads in 20 requests. That's why v2 exists, and why each rollout has to finish before the next begins.</li>
+  <li><b>The order of backfill and switch matters.</b> Before the backfill, v3 reads old members as <code>null</code>.</li>
+  <li><b>The contract protects itself.</b> <code>full_name NOT NULL</code> in the rebuild means a contract run before the backfill finishes fails and rolls back, instead of silently copying <code>null</code>s.</li>
+</ul>
+
+<h3>Backfills: small batches, restartable</h3>
+<p>The backfill is ordinary SQL, but its <em>shape</em> matters. One <code>UPDATE members SET full_name = name</code> over millions of rows is one long transaction: in SQLite it holds the only write lock for its whole duration (L36), so every signup waits behind it. Instead, the demo updated 20 rows per statement, and each statement committed on its own:</p>
+<pre><code class="language-sql">UPDATE members SET full_name = name WHERE id IN
+  (SELECT id FROM members WHERE full_name IS NULL LIMIT ?)</code></pre>
+<p>The <code>WHERE full_name IS NULL</code> does two jobs. It picks up where the last batch stopped, so a backfill that crashes can simply be started again; and it never overwrites a value v2 has already written. Real backfills also pause between batches to leave room for live traffic, as the final does. Start it only once v2 is everywhere: a v1 server still running keeps adding rows with no <code>full_name</code>. (The practice below starts from exactly that mistake.)</p>
+
+<h3>The same rule for APIs</h3>
+<p>A JSON field is a column that lives in other people's code. Renaming <code>"name"</code> to <code>"fullName"</code> in a response breaks every app version still installed on a phone, and you can't roll out phones. The same three steps apply: send both fields, wait until no client reads the old one, then remove it. Clients help by being a <dfn>tolerant reader</dfn>: Martin Fowler's advice is to "only take the elements you need, ignore anything you don't" (<a href="https://martinfowler.com/bliki/TolerantReader.html">Tolerant Reader</a>), so <em>adding</em> a field never breaks anyone. Additive changes are safe; removals and renames are expand and contract. L45 takes API evolution further.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><b><code>object V1 : Release</code></b> declares a singleton implementing an interface in one line. Java uses an anonymous class in a <code>static final</code> field.</li>
+    <li><b><code>World(...).run { … }</code></b> makes the world the receiver, so the steps read <code>migrateTo(4, dir)</code> instead of <code>w.migrateTo(4, dir)</code>.</li>
+    <li><b><code>generateSequence { … }.takeWhile { it &gt; 0 }</code></b> runs batches until one updates nothing, and collects the sizes. Java writes the <code>while (true)</code> loop with a <code>break</code>.</li>
+    <li><b>Extension functions on <code>Connection</code></b> (<code>c.one(…)</code>, <code>c.update(…)</code>) read like methods JDBC forgot. Java passes the connection as the first argument of static helpers.</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: v1 renames a member</div>
+  <p>The demo only inserted. Real v1 code also <em>updates</em> names: <code>UPDATE members SET name = ? WHERE id = ?</code>. During step 2, v2 has written <code>full_name = 'Grace Hopper'</code>; then a v1 server renames her to <code>'Grace B. Hopper'</code>, writing only <code>name</code>. What does v2 read now? From a blank file, show the stale read, then fix it with an SQLite trigger created in the expand migration that copies <code>name</code> into <code>full_name</code> whenever <code>name</code> changes. (The contract's <code>DROP TABLE</code> removes the trigger with the table.)</p>
+  <details class="solution"><summary>Reference solution and real output</summary>
+<!--CODE:l59/ex/sync/V4__expand_full_name.sql-->
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · StaleName.kt</figcaption>
+<!--CODE:l59/ex/StaleName.kt--></figure>
+  <figure class="java"><figcaption>JAVA · StaleName.java</figcaption>
+<!--CODE:l59/ex/StaleName.java--></figure>
+</div>
+<pre class="out"><!--OUT:StaleName.kt.txt--></pre>
+  <p>Both languages print this. Without the trigger, v2's <code>COALESCE(full_name, name)</code> finds the old <code>full_name</code> and never looks at the renamed <code>name</code>: the rename is lost, with no error anywhere. Dual writes only cover the code that knows about both columns; for the old code still running, the database has to keep the columns in step. The trigger fires only on <code>UPDATE OF name</code>, so its own update of <code>full_name</code> doesn't fire it again. (This is why <code>Migrator.statements</code> keeps <code>CREATE TRIGGER … END;</code> in one piece.)</p>
+  </details>
+</div>
+
+<!--PRACTICE:l59/practice/p2-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2" data-answer="2">
+  <p class="q">Why not rename the column with one <code>ALTER TABLE … RENAME COLUMN</code> and deploy v3 right after?</p>
+  <div class="opts"><button>SQLite can't rename a column itself</button><button>Renaming a column loses its data</button><button>The old release still runs meanwhile</button><button>The rename locks everything for hours</button></div>
+  <p class="why">A rolling deploy keeps v1 serving while v3 rolls out, and v1's SQL names <code>name</code>. The moment the rename commits, every v1 request fails, as the demo's 20 of 20 showed. The rename itself is quick and keeps the data.</p>
+  <ol class="whyopts"><li>It can: renaming a column is one of the four changes SQLite's ALTER supports, and the demo ran it.</li><li>A rename keeps every value. The demo's data was fine; v1's queries were the problem.</li><li>v1 keeps running until the rollout replaces it, and every query it sends names the old column.</li><li>SQLite's rename edits the stored schema text, so it's quick. Downtime came from old code, not locks.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2" data-answer="1">
+  <p class="q">Which two releases must never serve traffic at the same time?</p>
+  <div class="opts"><button>v1 and v2 together</button><button>v1 and v3 together</button><button>v2 and v3 together</button><button>v3 alone after contract</button></div>
+  <p class="why">v1 writes only <code>name</code> and v3 reads only <code>full_name</code>, and the other way round, so each misses what the other writes: 300 wrong reads in the demo. v2 overlaps with both, which is exactly why it exists.</p>
+  <ol class="whyopts"><li>v2 writes both columns and reads <code>full_name</code> with a fallback to <code>name</code>, so it works alongside v1.</li><li>Neither reads the column the other writes, so each one's new rows look empty to the other.</li><li>v2 still writes <code>full_name</code>, which v3 reads, and v2 can read v3's rows through <code>COALESCE</code>.</li><li>That's the final state: one release, one schema, nothing left to disagree about.</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2" data-answer="1">
+  <div class="q"><p>Two backfill batches, written by hand. What does this print?</p>
+<!--CODE:l59/cq/Backfill.sql--></div>
+  <div class="opts"><button>Prints 1</button><button>Prints 3</button><button>Prints 0</button><button>Prints 5</button></div>
+  <p class="why">Batch 1 fills two rows. Batch 2 says <code>full_name = NULL</code>, and in SQL any comparison with <code>NULL</code> is unknown, never true (L34), so its subquery finds no rows and nothing changes. Three rows are still <code>NULL</code>. Always write <code>IS NULL</code>.</p>
+  <ol class="whyopts"><li>That's what two correct batches of two would leave. The second batch's <code>= NULL</code> matched nothing.</li><li>Batch 1 filled two rows; batch 2's <code>= NULL</code> is never true, so three remain.</li><li>Both batches together cover at most four of the five rows, even if both were right.</li><li>Batch 1 used <code>IS NULL</code> correctly and did fill two rows.</li></ol>
+</div>
+<div class="quiz" data-id="p2-4" data-group="Part 2" data-answer="3">
+  <p class="q">After which step can you no longer roll back to v2 by redeploying it?</p>
+  <div class="opts"><button>After the expand migration runs</button><button>After v2 reaches every server</button><button>After the backfill has finished</button><button>After the contract migration runs</button></div>
+  <p class="why">Until the contract, the old column is still there and v2 still works. Once <code>V5</code> drops <code>name</code>, v2's inserts fail, and only a new migration could bring the column back. That's why teams wait days between switching and contracting.</p>
+  <ol class="whyopts"><li>The expand only added a column and relaxed a constraint, so v1 and v2 still work.</li><li>Rolling back from v2 to v1 still works here, because v2 keeps writing <code>name</code>.</li><li>The backfill only filled <code>full_name</code>. v2 and even v1 still find the columns they use.</li><li>The contract drops <code>name</code>, which v2 still writes, so redeploying v2 would fail every insert.</li></ol>
+</div>
+<div class="quiz" data-id="p2-5" data-group="Part 2" data-answer="0">
+  <p class="q">Your API must rename the JSON field <code>"name"</code> to <code>"fullName"</code>. Old app versions read <code>"name"</code>. What do you ship first?</p>
+  <div class="opts"><button>Responses carrying both fields</button><button>Responses carrying only fullName</button><button>A new versioned endpoint</button><button>Force every app update</button></div>
+  <p class="why">It's the expand step for an API: add the new field next to the old one. Tolerant readers ignore the field they don't know, so old apps keep working while new ones switch. Remove <code>"name"</code> only once no supported client reads it.</p>
+  <ol class="whyopts"><li>Old apps keep reading <code>"name"</code>, new apps read <code>"fullName"</code>, and nobody breaks.</li><li>That's the one-step rename: every installed old app breaks at once.</li><li>A versioned endpoint is a heavier tool. For one field, sending both is simpler and just as safe.</li><li>You can't force every phone to update at once, and users who don't would be broken meanwhile.</li></ol>
+</div>
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>Deploying: canaries, probes and shutdown</h2><span class="t">~28 min</span></div>
+
+<p>Part 2 made each step <em>compatible</em>. This part makes each step <em>safe to try</em>: expose a change to a few users first, take servers in and out of rotation without dropping requests, and keep a way back. There are three common shapes of rollout:</p>
+<table class="vs">
+  <tr><th>Strategy</th><th>How</th><th>Strength</th><th>Cost</th></tr>
+  <tr><td><b>Rolling</b></td><td>Replace instances one at a time (Part 2, the final)</td><td>No spare capacity needed</td><td>Two releases live for the whole rollout</td></tr>
+  <tr><td><b>Blue/green</b></td><td>"two production environments, as identical as possible"; "switch the router" to the new one (<a href="https://martinfowler.com/bliki/BlueGreenDeployment.html">Fowler</a>)</td><td>"rollback is a trivial reversal of the router change"</td><td>"uses twice as many resources" (<a href="https://sre.google/workbook/canarying-releases/">SRE workbook</a>)</td></tr>
+  <tr><td><b>Canary</b></td><td>"slowly rolling out the change to a small subset of users" (<a href="https://martinfowler.com/bliki/CanaryRelease.html">Sato</a>), and comparing them with the rest</td><td>Problems hit few users, and you <em>measure</em> before going wider</td><td>Needs routing and good metrics</td></tr>
+</table>
+<p>None of them avoids Part 2. Blue and green share one database, and Fowler's advice is the same: "The trick is to separate the deployment of schema changes from application upgrades", first applying "a database refactoring to change the schema to support both the new and old version". The canary article agrees: parallel change "allows the database to support both versions of the application during the rollout phase".</p>
+
+<h3>A canary through L42's load balancer</h3>
+<p>The SRE workbook defines canarying as "a partial and time-limited deployment of a change in a service and its evaluation", where you send traffic to the new release and "compare it against the other segment (the control)". The program below adds one rule to L42's round-robin balancer: a user whose bucket (0–99) is below <code>canaryPercent</code> goes to v2. v2 has a bug that fails every fifth request.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Canary.kt</figcaption>
+<!--CODE:l59/Canary.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Canary.java</figcaption>
+<!--CODE:l59/Canary.java--></figure>
+</div>
+<p>Both print this:</p>
+<pre class="out"><!--OUT:Canary.kt.txt--></pre>
+<ul>
+  <li><b>The blast radius was small.</b> 12 of 2,000 requests failed, all for the 12 users in the canary slice. Shipped to everyone, the same bug would have failed one request in five. (10% asked for 12 of 200 users, not 20: with only 200 users, hash buckets are lumpy. At 10,000 users the practice gets 992.)</li>
+  <li><b>Choose users, not requests.</b> Bucketing by user keeps each person on one release, so nobody bounces between old and new screens on every click, and you can count affected <em>users</em>.</li>
+  <li><b>Compare with a control.</b> The verdict looked at v2 <em>next to</em> v1 under the same traffic at the same moment, and only after enough requests. The practice builds this verdict.</li>
+  <li><b>The rollback was a variable.</b> <code>canaryPercent = 0</code> took effect on the next request, with no deploy. That's a <dfn>kill switch</dfn>, and it's the same idea as L40's feature flags: once new code ships dark behind a flag, turning it off is the fastest rollback you have.</li>
+</ul>
+
+<h3>Rollback or roll forward?</h3>
+<p><dfn>Rolling back</dfn> means returning to the previous release; <dfn>rolling forward</dfn> means shipping a fix on top. Prefer rolling back: the old release is known to work, and it's one command. It's only safe while the schema still supports the old release, which is exactly what expand and contract guarantees until the contract. Roll forward when a rollback is impossible (after a destructive migration) or when the fix is tiny and already understood. The final's bad deploy shows what happens when someone rolls back without checking which of the two they're in.</p>
+
+<h3>Liveness vs readiness</h3>
+<p>L42's load balancer asked one question, <code>/health</code>. Platforms ask two, and Kubernetes' names for them have become the common vocabulary even where Kubernetes isn't used: "Liveness probes determine when to restart a container", and "Readiness probes determine when a container is ready to accept traffic" (<a href="https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/">Kubernetes probes</a>). A failed readiness probe only takes the instance out of rotation; a failed liveness probe gets it killed and restarted. Mixing them up is dangerous. Spring Boot's docs put it bluntly: "The "liveness" probe should not depend on health checks for external systems … if an external system (such as a database, a Web API, or an external cache) fails, Kubernetes might restart all application instances and create cascading failures" (<a href="https://docs.spring.io/spring-boot/reference/actuator/endpoints.html">Spring Boot Actuator</a>). Kubernetes adds: "The liveness probe passes when the app itself is healthy, but the readiness probe additionally checks that each required back-end service is available."</p>
+<table class="vs">
+  <tr><th></th><th><code>/live</code></th><th><code>/ready</code></th></tr>
+  <tr><td>Question</td><td>Is this process broken beyond repair (deadlocked, out of memory)?</td><td>Should this instance get requests right now?</td></tr>
+  <tr><td>On failure</td><td>Restart it</td><td>Stop sending it traffic; keep checking</td></tr>
+  <tr><td>Checks the database?</td><td><b>Never</b></td><td>Often, carefully</td></tr>
+  <tr><td>During shutdown</td><td>Still 200</td><td>503, so traffic drains away</td></tr>
+</table>
+<p class="note">Bridge: Spring Boot Actuator exposes exactly these two as "/actuator/health/liveness" and "/actuator/health/readiness". The exercise below shows, with numbers, what happens when <code>/live</code> checks the database. Going deeper: <a href="e17-containers-and-orchestration.html">E17 Containers &amp; Orchestration Concepts</a> builds the reconciliation loop that acts on these probes.</p>
+
+<h3>Stopping without dropping requests</h3>
+<p>Every rolling deploy stops old instances. Kubernetes stops a container by "first sending a TERM (aka. SIGTERM) signal, with a grace period timeout", 30 seconds by default, and then "the KILL signal is sent to any remaining processes" (<a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/">Pod lifecycle</a>). L53 showed that <code>SIGTERM</code> runs your shutdown hooks. What the hook does decides whether users notice. The order that works:</p>
+<ol>
+  <li><b>Readiness off.</b> <code>/ready</code> starts answering 503, but the server keeps serving.</li>
+  <li><b>Wait for the balancer to notice.</b> It only learns at its next health check, so wait longer than one check interval. Requests that arrive meanwhile are still served.</li>
+  <li><b>Drain, then stop.</b> <code>HttpServer.stop(delay)</code> does exactly this: it "Stops this server by closing the listening socket and disallowing any new exchanges", then blocks "until all current exchange handlers have completed or else when approximately delay seconds have elapsed" (<a href="https://docs.oracle.com/en/java/javase/25/docs/api/jdk.httpserver/com/sun/net/httpserver/HttpServer.html#stop(int)">HttpServer.stop</a>).</li>
+</ol>
+<p>The program below starts the server as a separate process, plays a load balancer that polls <code>/ready</code> every 250 ms, sends a 400 ms request every 50 ms, and at one second sends <code>kill -TERM</code>. It does this twice: once with a hook that stops at once, once with the three steps.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Drain.kt</figcaption>
+<!--CODE:l59/Drain.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Drain.java</figcaption>
+<!--CODE:l59/Drain.java--></figure>
+</div>
+<div class="pair">
+<pre class="out"><!--OUT:Drain.kt.txt--></pre>
+<pre class="out"><!--OUT:Drain.java.txt--></pre>
+</div>
+<ul>
+  <li><b>Stopping at once dropped requests.</b> 6 of 15 (Kotlin) and 7 of 12 (Java) failed: the ones in flight when the socket closed, plus any sent before the balancer noticed. Java sends fewer in total because the source launcher compiles the server before it can start.</li>
+  <li><b>The graceful order dropped none.</b> Within 100–150 ms the balancer saw 503 and stopped routing; the probes show the process alive but not ready, which is exactly the state you want. By the time the hook called <code>stop</code>, everything in flight had finished, so "drained" came a millisecond later. <code>stop(5)</code> is the safety net for slower requests.</li>
+  <li><b>Exit code 143</b> is 128 + 15, the shell's way of saying "ended by signal 15, <code>SIGTERM</code>" (L53).</li>
+</ul>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><b>A local function with a lambda.</b> <code>route("/ready") { … 503 to "draining" }</code> defines the handler as a lambda that returns a <code>Pair</code>. Java needs a <code>Supplier&lt;Reply&gt;</code> and a small record to return two values.</li>
+    <li><b><code>@Volatile</code> fields vs locals.</b> <code>@Volatile</code> only applies to properties, so the driver's shared flag is an <code>AtomicBoolean</code>; the compiler rejected <code>@Volatile var</code> on a local variable. Java has the same rule: <code>volatile</code> is a field modifier.</li>
+    <li><b><code>try</code> is an expression.</b> <code>fun status(…): Int = try { … } catch (e: IOException) { -1 }</code> returns from both branches. Java writes a <code>return</code> in each.</li>
+    <li><b><code>Thread.sleep</code> without ceremony.</b> Kotlin has no checked exceptions, so <code>Thread.sleep(1000)</code> needs no <code>try</code>/<code>catch</code> for <code>InterruptedException</code>. Java wraps it in a <code>sleep</code> helper.</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: a ten-second database blip</div>
+  <p>Three instances; the database is down from t = 10 s to t = 20 s; an orchestrator probes every second and restarts an instance after 3 failed liveness checks in a row; a restart takes 20 s, during which the instance isn't probed or ready. From a blank file, simulate one minute in 1-second steps under two policies: <code>/live</code> checks the database, or only <code>/ready</code> does. Count restarts and the seconds with no ready instance at all.</p>
+  <details class="solution"><summary>Reference solution and real output</summary>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · ProbeSim.kt</figcaption>
+<!--CODE:l59/ex/ProbeSim.kt--></figure>
+  <figure class="java"><figcaption>JAVA · ProbeSim.java</figcaption>
+<!--CODE:l59/ex/ProbeSim.java--></figure>
+</div>
+<pre class="out"><!--OUT:ProbeSim.txt:1-5--></pre>
+  <p>Both languages print this. With the database in <code>/live</code>, all three instances failed their third check at the same second and were restarted together, so a 10-second database blip became a 22-second total outage: the database was back at t = 20, but no instance was ready until t = 32. With the database only in <code>/ready</code>, the instances simply stopped taking traffic for the 10 seconds the database was gone, and were ready the moment it returned. That's Kubernetes' warning in numbers: liveness "must be configured carefully to ensure that they truly indicate unrecoverable application failure".</p>
+  </details>
+</div>
+
+<!--PRACTICE:l59/practice/p3-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3" data-answer="0">
+  <p class="q">Your service's <code>/live</code> endpoint runs <code>SELECT 1</code>. The database restarts for 15 seconds. What happens?</p>
+  <div class="opts"><button>Every instance is restarted at once</button><button>Only the slowest instance is restarted</button><button>Requests queue until the database returns</button><button>Nothing, because probes ignore the database</button></div>
+  <p class="why">Every instance sees the same database, so every <code>/live</code> fails together, and the orchestrator restarts all of them. When the database comes back, nothing is ready: startup turns a short blip into a longer outage, as the exercise measured. The database belongs in <code>/ready</code>, never in <code>/live</code>.</p>
+  <ol class="whyopts"><li>All instances depend on the same database, so all fail liveness together and all get restarted.</li><li>Nothing about the blip singles out one instance: they all fail the same check at the same time.</li><li>Requests fail during the blip, and then wait for restarts too, which is worse than queueing.</li><li>Probes run whatever your endpoint runs. This one queries the database, so it fails with it.</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3" data-answer="2">
+  <p class="q">A server gets <code>SIGTERM</code>. In which order should its shutdown hook act?</p>
+  <div class="opts"><button>Stop, then readiness off, then wait</button><button>Wait, then stop, then readiness off</button><button>Readiness off, then wait, then stop</button><button>Readiness off, then stop at once</button></div>
+  <p class="why">The balancer only learns about readiness at its next check, so readiness goes first, the wait gives it time to look, and <code>stop(delay)</code> drains whatever is still in flight. In the demo this order dropped 0 requests; stopping at once dropped 6.</p>
+  <ol class="whyopts"><li>Stopping first closes the socket while the balancer still routes requests there, so they fail.</li><li>Waiting while still "ready" just keeps new requests coming in, which stopping then cuts off.</li><li>The balancer sees 503 and routes elsewhere, then the server finishes its in-flight work and stops.</li><li>Without the wait, the balancer hasn't checked yet and keeps sending requests to a closed socket.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3" data-answer="0">
+  <div class="q"><p>Stretch: a canary bucket computed with <code>Math.abs</code>. What does this print?</p>
+<!--CODE:l59/cq/Bucket.java--></div>
+  <div class="opts"><button><code>canary -48</code></button><button><code>stable 48</code></button><button><code>canary 48</code></button><button><code>stable 52</code></button></div>
+  <p class="why"><code>Math.abs(Integer.MIN_VALUE)</code> can't be represented as a positive <code>int</code>, so the docs say it returns that same negative value. −2,147,483,648 % 100 is −48 (<code>%</code> keeps the sign, L48), and −48 &lt; 10 puts this user in the canary, even at 0%. <code>Math.floorMod(h, 100)</code> returns 52 and is always 0–99.</p>
+  <ol class="whyopts"><li><code>abs</code> leaves MIN_VALUE negative, <code>%</code> keeps the sign, and −48 is below 10.</li><li>That assumes <code>abs</code> returned a positive number. For MIN_VALUE it can't.</li><li>The bucket can't be positive 48: Java's <code>%</code> takes the sign of the left operand, which is negative here.</li><li>52 is what <code>Math.floorMod</code> gives, the correct bucket. This code uses <code>abs</code> and <code>%</code>.</li></ol>
+</div>
+<div class="quiz" data-id="p3-4" data-group="Part 3" data-answer="3">
+  <p class="q">With blue/green, both environments share one database. What must the new release's schema change be?</p>
+  <div class="opts"><button>Applied the moment green goes live</button><button>Applied only to green's own tables</button><button>Rolled back whenever you switch back</button><button>Compatible with both blue and green</button></div>
+  <p class="why">Switching back to blue is the whole point of blue/green, and blue reads the same database. So the schema has to support both releases: Fowler's "first apply a database refactoring to change the schema to support both the new and old version". That's the expand step.</p>
+  <ol class="whyopts"><li>Changing the schema at the switch breaks blue at that moment, and with it your instant rollback.</li><li>Both environments share one database, so there is no separate set of green tables.</li><li>Undoing a schema change on every switch is slow and risky, and impossible for a dropped column.</li><li>Then blue and green both work against the same schema, so switching either way is safe.</li></ol>
+</div>
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ PART 4 ═════════════════════════ -->
+<div class="part-label">Part 4</div>
+<div class="part-head" id="p4" data-title="Part 4"><h2>When it breaks: alerts, incidents, postmortems</h2><span class="t">~27 min</span></div>
+
+<p>Canaries and expand/contract make failures rarer and smaller. They don't make them impossible, so the last part is about the bad day: noticing fast, fixing in the right order, and learning from it without blaming anyone.</p>
+
+<h3>Alert on the budget, not the error rate</h3>
+<p>L43 defined an SLO and its error budget. The SRE workbook builds alerting on top of it with one idea: "Burn rate is how fast, relative to the SLO, the service consumes the error budget" (<a href="https://sre.google/workbook/alerting-on-slos/">SRE workbook, Alerting on SLOs</a>). A burn rate of 1 spends exactly the whole 30-day budget in 30 days. A burn rate of 14.4 for one hour spends 14.4 × 1/720 = 2% of it. The workbook's recommended rules for a 99.9% SLO:</p>
+<table class="vs">
+  <tr><th>Action</th><th>Long window</th><th>Short window</th><th>Burn rate</th><th>Budget spent when it fires</th></tr>
+  <tr><td>Page</td><td>1 hour</td><td>5 minutes</td><td>14.4</td><td>2%</td></tr>
+  <tr><td>Page</td><td>6 hours</td><td>30 minutes</td><td>6</td><td>5%</td></tr>
+  <tr><td>Ticket</td><td>3 days</td><td>6 hours</td><td>1</td><td>10%</td></tr>
+</table>
+<p>Each rule needs <em>both</em> windows above the threshold. The long window makes sure the problem has cost something real; the short one, "1/12 the duration of the long window", makes the alert stop soon after the problem does. The simulation below plays three days of traffic, minute by minute, with a 10-minute bad deploy, a one-minute blip and a 12-hour slow leak, and evaluates the three rules every minute with prefix sums (L50). For comparison it also runs the alert many teams write first: "page if the 5-minute error rate is above 1%".</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · BurnRate.kt</figcaption>
+<!--CODE:l59/BurnRate.kt--></figure>
+  <figure class="java"><figcaption>JAVA · BurnRate.java</figcaption>
+<!--CODE:l59/BurnRate.java--></figure>
+</div>
+<p>Both print exactly this:</p>
+<pre class="out"><!--OUT:BurnRate.txt:1-13--></pre>
+<ul>
+  <li><b>The bad deploy paged in 4 minutes</b> and the page resolved 4 minutes after the 10:10 rollback, because the 5-minute window forgot the bad minutes quickly, even though the 1-hour rate was still high.</li>
+  <li><b>The blip woke nobody.</b> It spent 0.7% of the budget, below every rule. The naive alert fired twice: once for the deploy and once for the blip, at 11 pm.</li>
+  <li><b>The slow leak is the one that matters</b>, and the naive alert never saw it: 0.8% errors never crosses "1% over 5 minutes". It spent 13.3% of the month's budget, three times as much as the deploy. The 6-hour rule paged after about four hours, and the ticket rule fired alongside it.</li>
+</ul>
+<p class="note">Going deeper: <a href="e28-observability-in-practice.html">E28 Observability in Practice</a> builds the metrics and traces these alerts are computed from.</p>
+
+<h3>Incidents: roles, and mitigation first</h3>
+<p>When the page fires, the SRE book's rule for whether you have an <dfn>incident</dfn> is three questions: "Do you need to involve a second team in fixing the problem?", "Is the outage visible to customers?", "Is the issue unsolved even after an hour's concentrated analysis?" If any answer is yes, declare one (<a href="https://sre.google/sre-book/managing-incidents/">SRE book, Managing Incidents</a>). Then split the work, so nobody tries to debug, decide and answer questions at once:</p>
+<ul>
+  <li><b>Incident commander:</b> "holds the high-level state about the incident", assigns the other roles and decides. They don't type the fix.</li>
+  <li><b>Operations:</b> applies the changes, and is the only one changing production.</li>
+  <li><b>Communication:</b> "the public face of the incident response task force": status updates to users, support and managers, on a schedule.</li>
+  <li><b>Planning:</b> "dealing with longer-term issues, such as filing bugs", handovers and the notes the postmortem will need.</li>
+</ul>
+<p>In a team of two, one person holds several roles, but the roles still exist. The book's priority order is the most important sentence in this part: "Stop the bleeding, restore service, and preserve the evidence for root-causing." <b>Mitigate first, diagnose later.</b> If the page started with a deploy, roll it back or flip its kill switch now, and find out why afterwards. A rollback you didn't need costs minutes; an hour of debugging while users fail costs the budget.</p>
+
+<h3>Blameless postmortems</h3>
+<p>"A postmortem is a written record of an incident, its impact, the actions taken to mitigate or resolve it", plus its root causes and follow-up actions (<a href="https://sre.google/sre-book/postmortem-culture/">SRE book, Postmortem Culture</a>). The book's triggers for writing one include "User-visible downtime or degradation beyond a certain threshold", "Data loss of any kind", "On-call engineer intervention (release rollback, rerouting of traffic, etc.)" and "A monitoring failure (which usually implies manual incident discovery)". It must be <dfn>blameless</dfn>: focused on "identifying the contributing causes of the incident without indicting any individual or team", because "You can't "fix" people, but you can fix systems and processes to better support people". The person who ran the bad migration did what the system let them do; the question is why the system let them.</p>
+<p>The book's example (<a href="https://sre.google/sre-book/example-postmortem/">Appendix D</a>) uses these sections, and the final asks you to fill them in:</p>
+<table class="vs">
+  <tr><th>Section</th><th>What goes in it</th></tr>
+  <tr><td>Summary</td><td>Two or three sentences a manager can read: what broke, for how long, why, how it was fixed.</td></tr>
+  <tr><td>Impact</td><td>Who noticed and how much: failed requests, users, money, data. Numbers, not adjectives.</td></tr>
+  <tr><td>Root causes</td><td>The chain of conditions that made it possible. Usually several contributing factors, not one culprit.</td></tr>
+  <tr><td>Trigger</td><td>The change or event that set it off.</td></tr>
+  <tr><td>Resolution, Detection</td><td>What fixed it; how it was noticed, and how fast.</td></tr>
+  <tr><td>Action items</td><td>Concrete changes with an owner each: prevent it, detect it sooner, mitigate it faster.</td></tr>
+  <tr><td>Lessons learned</td><td>"What went well", "What went wrong", "Where we got lucky".</td></tr>
+  <tr><td>Timeline</td><td>Timestamped facts, from the logs, in order.</td></tr>
+</table>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><b><code>const val</code></b> marks compile-time constants, like Java's <code>static final</code> primitives.</li>
+    <li><b><code>when (m - HISTORY) { in a until b -&gt; … }</code></b> matches a value against ranges in one expression. Java writes an <code>if</code> chain with two comparisons per range.</li>
+    <li><b>Local functions that capture variables.</b> <code>rate</code> and <code>clock</code> live inside <code>main</code> and see <code>errors</code> directly. Java moves them to static methods and the array to a static field.</li>
+    <li><b>Division is the same trap in both.</b> <code>errors.toDouble() / …</code> converts first; with two <code>Long</code>s, Kotlin and Java both truncate (the code quiz below).</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: how fast does each page fire?</div>
+  <p>Suppose errors jump from zero to a steady rate at t = 0. A window of W minutes then contains that rate × t / W, so a rule "rate over W &gt; threshold" fires at t = W × threshold / rate. From a blank file, print a table of when the 1h/5m and 6h/30m pages fire for error rates of 100%, 20%, 5%, 1%, 0.8% and 0.5% under a 99.9% SLO. Compare the 20% and 0.8% rows with the simulation above.</p>
+  <details class="solution"><summary>Reference solution and real output</summary>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · DetectTime.kt</figcaption>
+<!--CODE:l59/ex/DetectTime.kt--></figure>
+  <figure class="java"><figcaption>JAVA · DetectTime.java</figcaption>
+<!--CODE:l59/ex/DetectTime.java--></figure>
+</div>
+<pre class="out"><!--OUT:DetectTime.txt:1-7--></pre>
+  <p>Both languages print this. A total outage pages in under a minute, and the 20% bad deploy in 4.3 minutes, matching the simulation's 10:04. The 0.8% leak needs 270 minutes from a clean start; the simulation paged sooner (at 03:51, 231 minutes in) because background errors and the 11 pm blip were already in its 6-hour window. Rates of 1% or less never trigger the fast page: by design they are too slow to be worth waking someone within the hour, so the slower rules catch them. And 0.5% (a burn rate of 5) pages under neither rule: it would take six days to spend the budget, which is a ticket, not a 3 am phone call.</p>
+  </details>
+</div>
+
+<!--PRACTICE:l59/practice/p4-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p4-1" data-group="Part 4" data-answer="1">
+  <p class="q">Over the last hour, 0.5% of requests failed. The SLO is 99.9%. What is the burn rate?</p>
+  <div class="opts"><button>Burn rate 0.5</button><button>Burn rate 5</button><button>Burn rate 50</button><button>Burn rate 0.05</button></div>
+  <p class="why">Burn rate is the error rate divided by the budget: 0.5% / 0.1% = 5. At that pace the 30-day budget lasts 6 days. It's below both page thresholds (14.4 and 6), so it would open a ticket once the 3-day and 6-hour windows agree.</p>
+  <ol class="whyopts"><li>0.5 is the error rate in percent, not divided by the 0.1% budget.</li><li>0.5% ÷ 0.1% = 5: the budget is being spent five times faster than it can last.</li><li>That would be a 5% error rate, ten times what was observed.</li><li>That divides the wrong way round: budget over error rate.</li></ol>
+</div>
+<div class="quiz" data-id="p4-2" data-group="Part 4" data-answer="3">
+  <p class="q">Why does each page rule also require the short window to be above the threshold?</p>
+  <div class="opts"><button>So that short blips page someone sooner</button><button>So it fires before the long one</button><button>So less data needs to be stored</button><button>So the alert stops soon after recovery</button></div>
+  <p class="why">After a rollback the 1-hour rate stays high for up to an hour. The 5-minute window drops within minutes, and because both must agree, the page resolves: in the simulation, 4 minutes after the rollback. Without it, on-call would be paged for an incident that is already over.</p>
+  <ol class="whyopts"><li>The opposite: the short window can only make the rule stricter, so blips page less often, not more.</li><li>An AND of two conditions can't fire earlier than either one alone. The long window decides when it fires.</li><li>Both windows are computed from the same data, so storage doesn't change.</li><li>The short window forgets the bad minutes quickly, so once errors stop, the rule turns off within minutes.</li></ol>
+</div>
+<div class="quiz" data-id="p4-3" data-group="Part 4" data-answer="0">
+  <div class="q"><p>A burn rate from counters. What does this print?</p>
+<!--CODE:l59/cq/Burn.kt--></div>
+  <div class="opts"><button><code>burn rate: 0.0</code></button><button><code>burn rate: 3.0</code></button><button><code>burn rate: 0.003</code></button><button><code>burn rate: 0</code></button></div>
+  <p class="why"><code>errors / requests</code> is <code>Int</code> divided by <code>Int</code>, so 30 / 10,000 truncates to 0 before the <code>Double</code> budget joins in (L2). Then 0 / 0.001 is <code>0.0</code>, a <code>Double</code>. This alert would never fire. Write <code>errors.toDouble() / requests / budget</code>, which gives about 3.0.</p>
+  <ol class="whyopts"><li>The integer division gives 0, and dividing 0 by the <code>Double</code> budget gives <code>0.0</code>.</li><li>That's the intended answer, which needs a conversion to <code>Double</code> before the first division.</li><li>That's the error rate, 30 / 10,000, before dividing by the budget, and it needs <code>Double</code> too.</li><li>Dividing by the <code>Double</code> budget makes the result a <code>Double</code>, which prints as <code>0.0</code>.</li></ol>
+</div>
+<div class="quiz" data-id="p4-4" data-group="Part 4" data-answer="2">
+  <p class="q">A page fires ten minutes after a deploy. Users are failing. What do you do first?</p>
+  <div class="opts"><button>Find the root cause first</button><button>Write the incident timeline first</button><button>Roll back the deploy first</button><button>Wait for more data first</button></div>
+  <p class="why">"Stop the bleeding, restore service, and preserve the evidence for root-causing." A deploy right before the page is the prime suspect, and rolling it back is fast and usually safe, as long as it carried no destructive migration. Diagnose once users are fine.</p>
+  <ol class="whyopts"><li>Diagnosis comes after service is restored. Every minute spent debugging, users keep failing.</li><li>Someone in the planning role notes the times as they happen, but writing comes after mitigation.</li><li>Mitigate first: the deploy is the likeliest cause, and undoing it is the quickest fix.</li><li>The burn-rate page already means real budget is gone. Waiting only spends more.</li></ol>
+</div>
+<div class="quiz" data-id="p4-5" data-group="Part 4" data-answer="1">
+  <p class="q">A draft postmortem says "Sam ran the migration without checking which release was live." What should a blameless one say?</p>
+  <div class="opts"><button>Sam must double-check every migration from now on</button><button>The pipeline allowed an incompatible migration to run</button><button>Nobody made a mistake, so nothing needs changing</button><button>Every migration will need a manager's approval first</button></div>
+  <p class="why">Blameless means asking why the system allowed it, then fixing the system: a pipeline check that runs the live release's tests against the new schema, say. "Be more careful" isn't an action item, and next time it will be someone else.</p>
+  <ol class="whyopts"><li>That fixes nothing for the next person, and it teaches people to hide mistakes rather than report them.</li><li>It names the system gap that made the mistake possible, which is something you can actually fix.</li><li>Blameless doesn't mean nothing happened: the gap in the process still needs fixing.</li><li>An approval step adds delay, and a busy approver misses the same thing Sam did.</li></ol>
+</div>
+<label class="done"><input type="checkbox" class="part-done" data-part="p4"> Part 4 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final</div>
+<div class="part-head" id="p5" data-title="Final exercise"><h2>Final exercise: a zero-downtime rename and a postmortem</h2><span class="t">~40–60 min</span></div>
+
+<p>Two halves of about equal size. First you do Part 2 for real: separate server processes, a real load balancer, real HTTP, and a load script that counts every failure. Then you read the log of a deploy that went the other way, and write its postmortem.</p>
+<div class="task">
+  <ol>
+    <li><b>The service.</b> A JDK <code>HttpServer</code> with <code>POST /members?name=…&amp;email=…</code> (answers <code>201</code> and the new id), <code>GET /members/{id}</code> (answers the name), <code>/live</code> and <code>/ready</code>, and Part 3's three-step shutdown hook. A command-line argument picks the release, <code>v1</code>, <code>v2</code> or <code>v3</code>, with Part 2's SQL for each. (In real life these are three builds; one program with a switch keeps the exercise small, so say so in your notes.)</li>
+    <li><b>The balancer.</b> Round-robin over instances whose <code>/ready</code> answers 200, checked every 200 ms. No retries: a failure must count as a failure.</li>
+    <li><b>The load.</b> Four clients that, nonstop, sign up a member and read back a random earlier one, counting failed requests and wrong names.</li>
+    <li><b>The rollout script.</b> Apply <code>V1</code>–<code>V3</code> with your <code>Migrator</code>, start two v1 processes, start the load, then run Part 2's five steps: expand, roll out v2 one instance at a time (start the new one, wait until it's in rotation, <code>kill -TERM</code> the old one and wait for it to exit), backfill in batches of 50, roll out v3, contract. Print the requests, failures and wrong reads for each step.</li>
+    <li><b>The proof.</b> The total line must say <code>0 failed, 0 wrong reads</code>. Run it three times.</li>
+    <li><b>The postmortem.</b> The same script has a second mode that replays a bad deploy: someone shipped the rename as one <code>ALTER TABLE … RENAME COLUMN</code> together with v3. Its log is below. Write a one-page blameless postmortem with the headings from Part 4: summary, impact, root causes and contributing factors, trigger, detection, resolution, action items (with a type: prevent, detect or mitigate), what went well, what went wrong, where we got lucky, timeline.</li>
+  </ol>
+</div>
+<p>The bad deploy, as the script printed it. The incident is compressed into seconds, so the monitor's alert windows are shrunk the same way: 3 s and 0.25 s instead of 1 h and 5 min, at the same 14.4 burn rate.</p>
+<pre class="out"><!--OUT:BadDeploy.kt.txt--></pre>
+<div class="rating-group">
+  <div class="rating" data-id="final-kt" data-label="Final: zero-downtime rename (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-jv" data-label="Final: zero-downtime rename (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-pm" data-label="Final: blameless postmortem of deploy #42"><span class="who">POSTMORTEM</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+</div>
+
+<details class="solution"><summary>Reference solutions, real output and a model postmortem</summary>
+<p>The service. Each request opens its own connection with <code>busy_timeout=5000</code>, because four processes now share one SQLite file and writers have to queue for its lock (L36).</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Members.kt</figcaption>
+<!--CODE:l59/Members.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Members.java</figcaption>
+<!--CODE:l59/Members.java--></figure>
+</div>
+<p>The balancer, the load, the alert monitor for the bad deploy, and the rollout script, in one file. Server processes are started with <code>ProcessBuilder</code> and stopped with <code>kill -TERM</code>, exactly as an orchestrator would.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Rollout.kt</figcaption>
+<!--CODE:l59/Rollout.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Rollout.java</figcaption>
+<!--CODE:l59/Rollout.java--></figure>
+</div>
+<p>One run of each:</p>
+<div class="pair">
+<pre class="out"><!--OUT:Rollout.kt.txt--></pre>
+<pre class="out"><!--OUT:Rollout.java.txt--></pre>
+</div>
+<ul>
+  <li><b>Thousands of requests, none failed, none wrong</b>, across two rollouts, two table rebuilds and a backfill, with up to three processes writing to one database. Three more Kotlin runs gave 6,480, 5,812 and 5,782 requests, all with 0 failed and 0 wrong reads.</li>
+  <li><b>The migrations barely registered.</b> Each rebuild held SQLite's write lock for a few milliseconds; the busy timeout made concurrent writers wait instead of fail. On a big table, a rebuild copies every row while holding that lock, which is why large production tables use online schema-change tools or a database whose ALTER is cheaper. The steps stay the same.</li>
+  <li><b>A crash-safety detail.</b> An early version of the script crashed on a bad migration path and left two server processes running. <code>Fleet</code>'s shutdown hook now stops its children if the script dies.</li>
+</ul>
+<p>The Java run of the bad deploy tells the same story with different counts:</p>
+<pre class="out"><!--OUT:BadDeploy.java.txt--></pre>
+
+<h3>A model postmortem</h3>
+<div class="note">
+<p><b>Deploy #42: member signups and lookups failing after a column rename.</b> Status: complete, action items open. Times are seconds into the run.</p>
+<p><b>Summary.</b> Deploy #42 renamed <code>members.name</code> to <code>full_name</code> in place, then began rolling out v3. The two v1 instances still serving could no longer find their column, so most requests failed for about 5.5 seconds. A rollback made it worse, because it restored v1's code but not v1's schema. Rolling forward to v3 on every instance resolved it.</p>
+<p><b>Impact.</b> From 3.9 s to 9.4 s, 25,179 of 33,562 requests in the run failed, and every signup routed to v1 was refused with a 500 and not stored. No stored data was damaged: 0 wrong reads. (The request counts are inflated: the load clients retry immediately, and failures return faster than successes. User impact is better measured as "every v1-routed request for 5.5 s".)</p>
+<p><b>Trigger.</b> Migration <code>V4__rename_to_full_name.sql</code> at 3.9 s.</p>
+<p><b>Root causes and contributing factors.</b> (1) The migration wasn't compatible with the release that was live: an in-place rename instead of expand and contract. (2) The pipeline applies migrations and code in one deploy and never checks a migration against the currently running release. (3) The canary bake gave false comfort: it limits <em>code</em> to one instance, but the migration hit every instance at once. (4) The rollback procedure assumed rolling back code restores the previous state; schema changes are forward-only.</p>
+<p><b>Detection.</b> The burn-rate page fired in the same second as the migration: well within target.</p>
+<p><b>Resolution.</b> Roll forward: v3 replaced both v1 instances (7.7 s to 9.4 s). The alert resolved at 9.1 s.</p>
+<p><b>Action items.</b></p>
+<ul>
+  <li><b>Prevent:</b> CI runs the previous release's integration tests against the schema after the new migrations, so a migration that breaks the live release fails the build. Owner: platform.</li>
+  <li><b>Prevent:</b> migrations ship as their own deploy, before the code that needs them; renames and drops follow expand and contract. Record the rule in an ADR (L58). Owner: team lead.</li>
+  <li><b>Mitigate:</b> the rollback runbook starts with "did this deploy include a migration? If so, check the old release still works on the new schema before rolling back". Owner: on-call.</li>
+  <li><b>Detect:</b> show error rate per release (canary vs control) next to the burn-rate alert, so on-call sees which release is failing. Owner: observability.</li>
+</ul>
+<p><b>What went well.</b> The alert fired immediately; instances drained cleanly on every stop; the fix (v3) was already built and tested.</p>
+<p><b>What went wrong.</b> The rollback doubled the failure rate to 100% for about 2 seconds; the migration ran before any compatible code was live.</p>
+<p><b>Where we got lucky.</b> The release that understood the new schema already existed. Had the migration dropped a column instead of renaming it, rolling forward would have needed a new migration and a new build.</p>
+<p><b>Timeline.</b> 3.9 s deploy #42 starts, V4 applied, page fires · 4.1 s v3#3 in rotation · 5.1 s incident declared, deploy paused · 5.1 s mitigation 1: remove v3#3 (rollback) · 6.0–7.0 s 99–100% failing · 7.7 s mitigation 2: roll forward · 8.0 s v3#4 in rotation · 8.6 s v1#1 stopped · 8.8 s v3#5 in rotation · 9.1 s alert resolves · 9.4 s v1#2 stopped · 10.1 s 0% failing.</p>
+</div>
+<p>Compare yours: did it name a <em>system</em> fix for every contributing factor, give every action item an owner, and say why the rollback failed rather than who did it?</p>
+</details>
+<label class="done"><input type="checkbox" class="part-done" data-part="p5"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="2">
+  <p class="q">L36 + L59: you backfill five million SQLite rows with one <code>UPDATE</code>. What do users notice?</p>
+  <div class="opts"><button>Nothing, updates run in the background</button><button>Reads return a mix of values</button><button>Every write waits until it finishes</button><button>The database refuses the large update</button></div>
+  <p class="why">One statement is one transaction, and SQLite allows one writer at a time (L36). Until the update commits, every signup and every other write queues behind it, and times out if the wait is longer than the busy timeout. Small batches commit often and let live writes in between.</p>
+  <ol class="whyopts"><li>SQLite has no background mode for a statement: the update holds the write lock in the foreground.</li><li>Isolation means readers see the state before the update until it commits, not a mix.</li><li>The write lock is held for the whole long transaction, so every other writer waits or times out.</li><li>SQLite has no size limit that would refuse it. It just runs, slowly, holding the lock.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="0">
+  <p class="q">L42 + L59: why must servers be stateless for a rolling deploy to be invisible to users?</p>
+  <div class="opts"><button>Any instance can serve any request</button><button>Stateless servers start up much faster</button><button>Stateless servers never need a database</button><button>Old and new code share memory</button></div>
+  <p class="why">With no sessions held in memory (L42), stopping an instance loses nothing: the next request goes to another instance, which can answer it. A stateful instance would take its users' sessions down with it on every deploy.</p>
+  <ol class="whyopts"><li>Stopping one instance loses no user state, so the balancer can send the next request anywhere.</li><li>Startup speed depends on the program, not on whether it keeps state in memory.</li><li>Stateless servers keep their state in a database, which is exactly why Part 2 matters.</li><li>Separate processes never share memory, stateless or not.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="3">
+  <p class="q">L43 + L59: a 99.9% SLO over 30 days, and a steady burn rate of 2 for 15 days. How much budget is left?</p>
+  <div class="opts"><button>Half of the budget</button><button>A quarter of it</button><button>Three quarters of it</button><button>None of the budget</button></div>
+  <p class="why">A burn rate of 1 spends the budget in 30 days, so a rate of 2 spends it in 15. After 15 days at 2, it's gone: 2 × 15/30 = 100%. L43's rule applies: with no budget left, slow down and fix reliability.</p>
+  <ol class="whyopts"><li>Half would be burn rate 1 for 15 days, or 2 for 7.5.</li><li>That would mean 75% spent: burn rate 1.5 for 15 days.</li><li>That would mean only 25% spent: burn rate 0.5 for 15 days.</li><li>2 × 15 / 30 = 1: the whole 30-day budget is spent.</li></ol>
+</div>
+<div class="quiz" data-id="e-4" data-group="Exit quiz" data-answer="1">
+  <p class="q">L53 + L59: a request takes 40 seconds, and the orchestrator's grace period is 30 seconds. What happens to it on <code>SIGTERM</code>?</p>
+  <div class="opts"><button>The hook waits until it finishes</button><button>It is cut off by SIGKILL</button><button>It moves over to another instance</button><button>The grace period extends itself automatically</button></div>
+  <p class="why">After the grace period the orchestrator sends <code>SIGKILL</code>, which no hook can catch (L53), so the process dies mid-request. Either keep requests shorter than the grace period, or raise the grace period to cover your slowest request plus the readiness wait.</p>
+  <ol class="whyopts"><li>The hook does wait, but only until <code>SIGKILL</code> arrives at the end of the grace period.</li><li>At 30 seconds the orchestrator sends <code>SIGKILL</code>, and the process ends mid-request.</li><li>An HTTP request in flight can't move between processes; the client has to retry it.</li><li>The grace period is fixed configuration. Nothing extends it at run time.</li></ol>
+</div>
+<div class="quiz" data-id="e-5" data-group="Exit quiz" data-answer="2">
+  <p class="q">L58 + L59: your team decides "every rename and drop follows expand and contract". Where should that decision live?</p>
+  <div class="opts"><button>In the migration's own comment</button><button>In the incident commander's notes</button><button>In an architecture decision record</button><button>In the load balancer's configuration</button></div>
+  <p class="why">A rule that applies to every future change, with a reason behind it, is exactly what an ADR is for (L58): it records the context, the decision and its consequences, and new team members find it in the repository.</p>
+  <ol class="whyopts"><li>A comment in one migration covers one migration. The rule is for all of them.</li><li>Incident notes feed the postmortem; a lasting team decision needs a home of its own.</li><li>An ADR records the decision, why it was made and what it costs, where everyone can find it.</li><li>The balancer routes traffic. It can't enforce how schemas change.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>List the five guarantees of a migration runner. Which one does a checksum provide?</li>
+    <li>Name four schema changes SQLite's ALTER TABLE can make, then the steps of the table rebuild that a migration file contains.</li>
+    <li>Write the five steps of renaming a column with expand and contract, and say which releases are live during each.</li>
+    <li>Write a restartable batched backfill in SQL from memory.</li>
+    <li>What does <code>/live</code> answer, what does <code>/ready</code> answer, and which one may check the database?</li>
+    <li>Give the shutdown hook's three steps in order, and say what goes wrong if you skip the middle one.</li>
+    <li>Define burn rate, and write the two page rules for a 99.9% SLO.</li>
+    <li>Name the four incident roles and the sections of a blameless postmortem.</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary sources for this lesson</b>
+  Google's free SRE books: in <a href="https://sre.google/sre-book/table-of-contents/"><em>Site Reliability Engineering</em></a>, read "Managing Incidents", "Postmortem Culture: Learning from Failure" and the example postmortem in Appendix D; in <a href="https://sre.google/workbook/table-of-contents/"><em>The Site Reliability Workbook</em></a>, "Alerting on SLOs" and "Canarying Releases". Danilo Sato's <a href="https://martinfowler.com/bliki/ParallelChange.html">"Parallel Change"</a> and <a href="https://martinfowler.com/bliki/CanaryRelease.html">"Canary Release"</a>, and Martin Fowler's <a href="https://martinfowler.com/bliki/BlueGreenDeployment.html">"Blue Green Deployment"</a>, are short and clear. For SQLite, the <a href="https://www.sqlite.org/lang_altertable.html">ALTER TABLE page</a> with its twelve-step recipe. <em>Refactoring Databases</em> by Ambler and Sadalage catalogues expand-and-contract changes in depth.
+</div>
+
+<p><b>Reference sheet:</b> <a href="../reference/system-design.html">System Design &amp; Caching</a>.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "how does Flyway handle two instances migrating at once?", "when is a down migration worth having?", "what should my readiness check include?" or "how do I pick an SLO for a side project?" are exactly the right kind. Paste in your rollout log or your postmortem for a second opinion.</p>
+
+<div class="lesson-nav">
+  <a href="0043-trade-offs-and-resilience.html">← L43 · Trade-offs &amp; Resilience</a>
+  <a href="0057-time-order-and-agreement.html">L57 · Time, Order &amp; Agreement →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-sql.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

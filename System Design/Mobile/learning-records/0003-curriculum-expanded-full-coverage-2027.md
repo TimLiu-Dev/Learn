@@ -1,5 +1,7 @@
 # Full Curriculum Expanded to 22 Modules (100% 2027 Big-Tech & Mid-Tech Coverage)
 
+Status: superseded by LR-0005
+
 The curriculum was audited and upgraded to achieve complete coverage of all senior and staff mobile system design domains:
 1. **Pedagogical Standards Fixed**: Added high-trust primary source links and dedicated instructor follow-up callouts across all modules (0001–0022).
 2. **Added 5 High-Yield Strategic Modules**:

@@ -66,94 +66,94 @@ To be evaluated and hired as a **Senior iOS Developer**, you must operate across
 
 ## 3. Curriculum Syllabus & Lesson Sequence
 
-The curriculum is structured into 10 progressive phases (66 lessons + flagship capstone) designed to take you from Android fundamentals to 2027 Senior iOS mastery.
+The curriculum is structured into 8 cohesive progressive phases (70 lessons + flagship multi-package SPM capstone = 71 units) designed to take you from Android fundamentals to 2027 Senior iOS mastery.
 
-### Phase 1: Swift Compiler & Language Internals
-- **Lesson 1.1**: The Swift Type System, Mutability & Optionals (Memory layout of Optionals, Spare Bit Optimization, Transitive Value Immutability, mutating semantics, and the Law of Exclusivity.)
-- **Lesson 1.2**: Value Types vs. Reference Types & Custom Copy-on-Write (CoW) (Deep dive into memory layouts (size, stride, alignment), stack vs heap allocation, and implementing production-grade Copy-on-Write using isKnownUniquelyReferenced.)
-- **Lesson 1.3**: Automatic Reference Counting (ARC) & Memory Safety (Strong, Weak, Unowned references, closure capture lists [weak self], retain cycles, and autorelease pools.)
-- **Lesson 1.4**: Enums with Associated Values & Algebraic State Modeling (Sum types, recursive enums with indirect, pattern matching with switch and case let, and modeling bulletproof UI state machines.)
-- **Lesson 1.5**: Protocol-Oriented Programming (POP) & Method Dispatch (Witness Tables (PWT/VWT), Static vs Dynamic Dispatch, Protocol Extension Traps, and Opaque (some) vs Existential (any) Types.)
-- **Lesson 1.6**: Closures, Capture Semantics & Defensive Error Handling (Escaping closures (@escaping), autoclosures (@autoclosure), typed throws (Swift 6), rethrows, and deterministic LIFO defer cleanup.)
-- **Lesson 1.7**: Generics, Associated Types & Type Erasure (Generic specialization, associatedtype, primary associated types, and building type-erasing AnyRepository wrappers.)
-- **Lesson 1.8**: Metaprogramming: Property Wrappers, KeyPaths & Swift Macros (@propertyWrapper mechanics, projected values ($), KeyPaths, and compile-time Swift Macros vs Kotlin KSP.)
+### Phase 1: Xcode 27 Anatomy, Swift 6.4 Compiler & Memory Internals
+- **Lesson 1.1**: Xcode 27 Workspace Anatomy, Targets, Schemes & simctl (From Android Studio, Gradle & adb to Xcode 27, thin .xcodeproj shells, SPM-first workspaces, .entitlements, Device Hub, and xcrun simctl.)
+- **Lesson 1.2**: The Swift Type System, Mutability & Optionals (Memory layout of Optionals, Spare Bit Optimization, Transitive Value Immutability, mutating semantics, and the Law of Exclusivity.)
+- **Lesson 1.3**: Value Types vs. Reference Types & Custom Copy-on-Write (CoW) (Deep dive into memory layouts (size, stride, alignment), stack vs heap allocation, and implementing production-grade Copy-on-Write using isKnownUniquelyReferenced.)
+- **Lesson 1.4**: Automatic Reference Counting (ARC) & Memory Safety (Strong, Weak, Unowned references, closure capture lists [weak self], retain cycles, and autorelease pools.)
+- **Lesson 1.5**: Zero-Copy & Noncopyable Swift: ~Copyable, InlineArray & Span (Unique ownership with ~Copyable (consuming/borrowing/deinit), fixed-size stack InlineArray, and lifetime-safe Span<T> views.)
+- **Lesson 1.6**: Enums with Associated Values & Algebraic State Modeling (Sum types, recursive enums with indirect, pattern matching with switch and case let, and modeling bulletproof UI state machines.)
+- **Lesson 1.7**: Protocol-Oriented Programming (POP) & Method Dispatch (Witness Tables (PWT/VWT), Static vs Dynamic Dispatch, Protocol Extension Traps, and Opaque (some) vs Existential (any) Types.)
+- **Lesson 1.8**: Closures, Capture Semantics & Defensive Error Handling (Escaping closures (@escaping), autoclosures (@autoclosure), typed throws (Swift 6), rethrows, and deterministic LIFO defer cleanup.)
+- **Lesson 1.9**: Generics, Associated Types & Type Erasure (Generic specialization, associatedtype, primary associated types, and building type-erasing AnyRepository wrappers.)
+- **Lesson 1.10**: Metaprogramming: Property Wrappers, KeyPaths & Swift Macros (@propertyWrapper mechanics, projected values ($), KeyPaths, and compile-time Swift Macros vs Kotlin KSP.)
+- **Lesson 1.11**: Result Builders (@resultBuilder) & @ViewBuilder Mechanics (How buildBlock, buildOptional, buildEither, and buildArray desugar SwiftUI DSLs—and how to author custom type-safe builders.)
 
-### Phase 2: Modern Swift 6 Concurrency & Enterprise Networking
+### Phase 2: Swift 6.4 Concurrency, Approachable Isolation & Networking
 - **Lesson 2.1**: Fundamentals of Swift Concurrency: async, await & Tasks (Task lifecycles, cooperative cancellation, thread hopping, and the Darwin cooperative thread pool.)
 - **Lesson 2.2**: Structured Concurrency: async let & TaskGroup Hierarchies (Bounded child tasks, dynamic concurrency trees with withTaskGroup, and automatic cancellation propagation.)
 - **Lesson 2.3**: AsyncStream & Bridging Legacy Asynchronous APIs (Bridging delegate callbacks, notification center observers, and WebSocket frames into AsyncSequence with backpressure policies.)
 - **Lesson 2.4**: Thread Safety with Actors & The Reentrancy Hazard (Actor isolation boundaries, nonisolated declarations, and preventing silent state corruption across await suspension points.)
 - **Lesson 2.5**: Global Actors, @MainActor & Custom Executors (Thread hopping, ensuring UI mutations on the main runloop, and custom serial actor executors.)
 - **Lesson 2.6**: Swift 6 Strict Concurrency, Region-Based Isolation & Sendable (Compile-time data-race safety, Sendable protocols, non-Sendable transfer rules, and migrating legacy codebases.)
-- **Lesson 2.7**: Combine Essentials & Bridging to Swift Concurrency (Publishers, AnyCancellable, sink retain cycle traps, and bridging Combine streams into async/await via .values.)
-- **Lesson 2.8**: Production Networking with URLSession & HTTP Security (Async URLSession.shared.data(for:), status code validation, custom HTTP headers, timeout policies, and HTTP/3 support.)
-- **Lesson 2.9**: Robust JSON Parsing with Codable Architecture (Key decoding strategies, date formatting, custom init(from:), polymorphic payloads, and resilient lossy array decoders.)
-- **Lesson 2.10**: Enterprise Network Layer: Interceptors & Token Refresh (Request interceptors, actor-synchronized OAuth2 token refresh, exponential backoff retries, and network telemetry.)
+- **Lesson 2.7**: Swift 6.2/6.3 Approachable Concurrency & Mutex (SE-0461 nonisolated(nonsending), @concurrent opt-in, default @MainActor isolation, and Synchronization.Mutex for synchronous critical sections.)
+- **Lesson 2.8**: Combine Essentials & Bridging to Swift Concurrency (Publishers, AnyCancellable, sink retain cycle traps, and bridging Combine streams into async/await via .values.)
+- **Lesson 2.9**: Production Networking with URLSession & HTTP Security (Async URLSession.shared.data(for:), status code validation, custom HTTP headers, timeout policies, and HTTP/3 support.)
+- **Lesson 2.10**: Robust JSON Parsing with Codable Architecture (Key decoding strategies, date formatting, custom init(from:), polymorphic payloads, and resilient lossy array decoders.)
+- **Lesson 2.11**: Enterprise Network Layer: Interceptors & Token Refresh (Request interceptors, actor-synchronized OAuth2 token refresh, exponential backoff retries, and network telemetry.)
+- **Lesson 2.12**: Streaming (URLSession.bytes), WebSockets, Background Transfers & NWPathMonitor (Zero-buffer AsyncBytes SSE/AI token streaming, URLSessionWebSocketTask, out-of-process nsurlsessiond background uploads, and waitsForConnectivity.)
 
-### Phase 3: High-Performance Declarative UI (SwiftUI & UIKit)
+### Phase 3: High-Performance SwiftUI, Liquid Glass, Graphics & UIKit
 - **Lesson 3.1**: The SwiftUI Render Tree: Identity, AttributeGraph & Re-renders (Structural vs Explicit identity, eliminating redundant layout passes, and debugging invalidations with Self._printChanges().)
 - **Lesson 3.2**: Modern State Management: @State, @Binding & @Environment (Single source of truth, two-way bindings ($), custom EnvironmentKeys, and @FocusState mechanics.)
 - **Lesson 3.3**: The Observation Framework (@Observable) in Production (Fine-grained property-level dependency tracking, @Bindable, and eliminating legacy ObservableObject coarse invalidations.)
-- **Lesson 3.4**: Layout Mastery & The Custom Layout Protocol (The 3-step layout negotiation algorithm, avoiding GeometryReader performance traps, and building custom Layout containers.)
-- **Lesson 3.5**: Type-Safe NavigationStack & Deep Linking (Decoupled programmatic routing with NavigationPath, .navigationDestination(for:), and serializing deep links.)
-- **Lesson 3.6**: Enterprise Design Systems & Custom ViewModifiers (Design tokens, custom ViewModifier pipelines, ButtonStyles, typography scales, and dynamic dark mode palettes.)
-- **Lesson 3.7**: Animations & Micro-Interactions: Springs & Matched Geometry (Physics-based springs, matchedGeometryEffect hero transitions, drag gestures, and phase-based animations.)
-- **Lesson 3.8**: UIKit Core Architecture: Lifecycles, Responders & Auto Layout (UIViewController lifecycle, Responder Chain and hit-testing (hitTest:withEvent:), Auto Layout engine, and UICollectionView DiffableDataSource.)
-- **Lesson 3.9**: UIKit Interoperability: Representables & The Coordinator Pattern (UIViewRepresentable, UIViewControllerRepresentable, UIHostingController, and two-way delegate bridges via Coordinators.)
+- **Lesson 3.4**: DocC Documentation, #Preview Workflows & SwiftUI Inspector (Authoring interactive DocC catalogs for SPM/XCFrameworks, fast mocked #Preview macros (@Previewable), and Instruments SwiftUI Inspector profiling.)
+- **Lesson 3.5**: Layout Mastery & The Custom Layout Protocol (The 3-step layout negotiation algorithm, avoiding GeometryReader performance traps, and building custom Layout containers.)
+- **Lesson 3.6**: High-Performance ScrollView, Lazy Containers & PreferenceKey (List vs LazyVStack memory trade-offs, scrollPosition/scrollTargetBehavior, .visualEffect, onScrollGeometryChange, and PreferenceKey upward flow.)
+- **Lesson 3.7**: Type-Safe NavigationStack & Deep Linking (Decoupled programmatic routing with NavigationPath, .navigationDestination(for:), and serializing deep links.)
+- **Lesson 3.8**: Universal Links (AASA), Deep-Link Security & App Clips (Cryptographic domain verification via apple-app-site-association, swcd CDN validation, OAuth hijacking defense, and 15MB App Clips.)
+- **Lesson 3.9**: Adaptive Navigation, Custom Transitions & Transferable Drag-Drop (NavigationSplitView & adaptive Tab/TabSection, ViewThatFits & AnyLayout, the Transition protocol, and Transferable drag-and-drop.)
+- **Lesson 3.10**: Enterprise Design Systems & Custom ViewModifiers (Design tokens, custom ViewModifier pipelines, ButtonStyles, typography scales, and dynamic dark mode palettes.)
+- **Lesson 3.11**: iOS 26 Liquid Glass, Modern Animators & String Catalogs (Apple's Liquid Glass material rules, PhaseAnimator & KeyframeAnimator, @Animatable, and .xcstrings String Catalogs at scale.)
+- **Lesson 3.12**: Animations & Micro-Interactions: Springs & Matched Geometry (Physics-based springs, matchedGeometryEffect hero transitions, drag gestures, and phase-based animations.)
+- **Lesson 3.13**: Swift Charts, Canvas & 120fps Custom Graphics (Declarative BarMark/LineMark/AreaMark & vectorized LinePlot, interactive chartXSelection, and immediate-mode Canvas + TimelineView.)
+- **Lesson 3.14**: Image Pipeline, CGImageSource Downsampling & Darwin Jetsam Defense (Dirty vs clean VM pages, preventing 195MB bitmap spikes with ImageIO thumbnail downsampling, cost-bounded NSCache, and AsyncImage pitfalls.)
+- **Lesson 3.15**: UIKit Core Architecture: Lifecycles, Responders & Auto Layout (UIViewController lifecycle, Responder Chain and hit-testing (hitTest:withEvent:), Auto Layout engine, and UICollectionView DiffableDataSource.)
+- **Lesson 3.16**: UIKit Interoperability: Representables & The Coordinator Pattern (UIViewRepresentable, UIViewControllerRepresentable, UIHostingController, and two-way delegate bridges via Coordinators.)
 
-### Phase 4: Local Persistence, App Security & Offline-First
-- **Lesson 4.1**: Lightweight Storage & Apple Keychain Services (UserDefaults (@AppStorage) for UI preferences vs Apple Keychain Services (SecItem) for biometric and hardware-encrypted tokens.)
-- **Lesson 4.2**: App Security: CryptoKit & SSL Certificate Pinning (Apple CryptoKit (AES-GCM, SHA-256), Secure Enclave, URLSessionDelegate TLS pinning, and App Attest defenses.)
-- **Lesson 4.3**: SwiftData Fundamentals: Schema, Container & Context (@Model macros, ModelContainer, ModelContext, @Query in SwiftUI, and CRUD operations on local SQLite stores.)
-- **Lesson 4.4**: Advanced SwiftData: VersionedSchema & ModelActor (Schema evolution with VersionedSchema, custom SchemaMigrationPlan stages, and thread-safe background ingestion with ModelActor.)
-- **Lesson 4.5**: Core Data Essentials for Enterprise Codebases (Understanding legacy NSPersistentContainer, NSManagedObjectContext threading rules, NSFetchedResultsController, and Core Data migrations.)
-- **Lesson 4.6**: Offline-First Sync Architecture: Optimistic UI & Conflict Resolution (Local persistence as single source of truth, optimistic UI state updates, Vector Clocks / Last-Write-Wins (LWW), and sync queues.)
+### Phase 4: Sandbox Security, Persistence (SwiftData / SQLite / Core Data) & Sync
+- **Lesson 4.1**: File System Sandboxing, Data Protection & Direct SQLite / GRDB (Documents vs Application Support vs Caches, iCloud backup exclusion, NSFileProtectionCompleteUnlessOpen, and SQLite/GRDB vs SwiftData.)
+- **Lesson 4.2**: Lightweight Storage & Apple Keychain Services (UserDefaults (@AppStorage) for UI preferences vs Apple Keychain Services (SecItem) for biometric and hardware-encrypted tokens.)
+- **Lesson 4.3**: App Security: CryptoKit & SSL Certificate Pinning (Apple CryptoKit (AES-GCM, SHA-256), Secure Enclave, URLSessionDelegate TLS pinning, and App Attest defenses.)
+- **Lesson 4.4**: SwiftData Fundamentals: Schema, Container & Context (@Model macros, ModelContainer, ModelContext, @Query in SwiftUI, and CRUD operations on local SQLite stores.)
+- **Lesson 4.5**: Advanced SwiftData: VersionedSchema & ModelActor (Schema evolution with VersionedSchema, custom SchemaMigrationPlan stages, and thread-safe background ingestion with ModelActor.)
+- **Lesson 4.6**: Core Data Essentials for Enterprise Codebases (Understanding legacy NSPersistentContainer, NSManagedObjectContext threading rules, NSFetchedResultsController, and Core Data migrations.)
+- **Lesson 4.7**: Offline-First Sync Architecture: Optimistic UI & Conflict Resolution (Local persistence as single source of truth, optimistic UI state updates, Vector Clocks / Last-Write-Wins (LWW), and sync queues.)
+- **Lesson 4.8**: First-Party Cloud Sync: CloudKit & CKSyncEngine (CKDatabase private/shared zones, CKSyncEngine state tokens & batching, SwiftData CloudKit schema constraints, and serverRecordChanged conflict resolution.)
 
-### Phase 5: Architecture, Dependency Injection & Modularization
+### Phase 5: Modular Enterprise Architecture, TCA, Binary SDKs & Obj-C
 - **Lesson 5.1**: Enterprise Clean Architecture & Unidirectional Data Flow (UDF) (Separation of concerns: Views, ViewModels with @Observable, Use Cases/Interactors, and pure Reducer state machines.)
-- **Lesson 5.2**: Scalable Dependency Injection Architecture (Protocol-based constructor injection, container factories, environment injection, and eliminating global singletons.)
-- **Lesson 5.3**: Multi-Package SPM Modularization Architecture (Decomposing monolithic Xcode projects into local Swift Package Manager modules: CoreNetwork, CoreDatabase, Features, and DesignSystem.)
-- **Lesson 5.4**: Build Schemes, xcconfig & dyld4 Pre-Main Launch Time (Managing Debug/Staging/Production configurations safely, and optimizing pre-main launch time under 400ms.)
+- **Lesson 5.2**: The Composable Architecture (TCA) vs. @Observable UDF (Point-Free's @Reducer, @ObservableState, Effect cancellation, DependencyKey, TestStore exhaustive assertions, and senior architecture trade-offs.)
+- **Lesson 5.3**: Scalable Dependency Injection Architecture (Protocol-based constructor injection, container factories, environment injection, and eliminating global singletons.)
+- **Lesson 5.4**: Multi-Package SPM Modularization Architecture (Decomposing monolithic Xcode projects into local Swift Package Manager modules: CoreNetwork, CoreDatabase, Features, and DesignSystem.)
+- **Lesson 5.5**: XCFrameworks, Library Evolution & Mergeable Libraries (Static vs Dynamic vs Mergeable binaries, BUILD_LIBRARY_FOR_DISTRIBUTION (.swiftinterface), and xcodebuild -create-xcframework.)
+- **Lesson 5.6**: Objective-C Interoperability & Legacy Runtime Bridging (Bridging headers, @objc / dynamic dispatch, NSError** bridging, Unmanaged memory ownership, and wrapping legacy Obj-C SDKs for Swift 6.)
+- **Lesson 5.7**: Build Schemes, xcconfig & dyld4 Pre-Main Launch Time (Managing Debug/Staging/Production configurations safely, and optimizing pre-main launch time under 400ms.)
 
-### Phase 6: Testing, Debugging & Performance Profiling
+### Phase 6: Testing, Quality Gates, LLDB, Instruments & Telemetry
 - **Lesson 6.1**: The Modern Swift Testing Framework: @Test & #expect (Macro-driven testing (@Test), compile-time expression inspection (#expect vs #require), parameterized testing, and parallel execution.)
 - **Lesson 6.2**: Test Doubles, Stubs & Async ViewModel Testing (Protocol mocks, in-memory repository fakes, testing async state transitions, and deterministic error paths.)
 - **Lesson 6.3**: UI Automation & Snapshot Regression Testing (XCUIApplication automation, accessibilityIdentifier query matching, and pixel-perfect snapshot testing.)
-- **Lesson 6.4**: Advanced LLDB & View Hierarchy Debugging (Conditional breakpoints, po vs p vs v, expression command injection, Memory Graph Debugger, and layout constraint debugging.)
-- **Lesson 6.5**: Performance Profiling with Xcode Instruments (Hunting retain cycles with Leaks & Allocations (Generation Analysis), eliminating CPU bottlenecks with Time Profiler, and 120fps hitch rates.)
-- **Lesson 6.6**: Production Observability: MetricKit & Apple Unified Logging (Apple Unified Logging (os.Logger), structured subsystems, privacy redaction (<private>), and on-device MetricKit telemetry.)
+- **Lesson 6.4**: Code Quality Gates: swift-format, SwiftLint & Xcode Test Plans (Toolchain swift-format, SwiftLint SPM Build Tool Plugins, and .xctestplan matrices (TSan, randomization, and localization).)
+- **Lesson 6.5**: Advanced LLDB & View Hierarchy Debugging (Conditional breakpoints, po vs p vs v, expression command injection, Memory Graph Debugger, and layout constraint debugging.)
+- **Lesson 6.6**: Performance Profiling with Xcode Instruments (Hunting retain cycles with Leaks & Allocations (Generation Analysis), eliminating CPU bottlenecks with Time Profiler, and 120fps hitch rates.)
+- **Lesson 6.7**: Production Observability: MetricKit & Apple Unified Logging (Apple Unified Logging (os.Logger), structured subsystems, privacy redaction (<private>), and on-device MetricKit telemetry.)
 
-### Phase 7: App Store Readiness, Ecosystem & DevOps
+### Phase 7: Apple Intelligence, Ecosystem, Monetization & Release DevOps
 - **Lesson 7.1**: Apple HIG, Accessibility & Privacy Manifests (Human Interface Guidelines compliance, Dynamic Type scaling, VoiceOver accessibility traits, and PrivacyInfo.xcprivacy required reason declarations.)
 - **Lesson 7.2**: Background Processing & Apple Push Notifications (APNs) (BGTaskScheduler (App Refresh & Processing), silent push notifications (content-available: 1), and device token registration.)
 - **Lesson 7.3**: App Extensions, WidgetKit, Live Activities & App Groups (WidgetKit TimelineProvider, Dynamic Island Live Activities, sharing data via App Group containers, and the strict 30MB extension memory limit.)
-- **Lesson 7.4**: Provisioning, Certificates, Code Signing & App Attest (Apple Developer Program, App IDs, Provisioning Profiles, Entitlements, codesign CLI, and Apple App Attest security.)
-- **Lesson 7.5**: Enterprise CI/CD Pipelines & TestFlight Automation (Automated build and test workflows with Fastlane, GitHub Actions, match certificate synchronization, and TestFlight deployment trains.)
+- **Lesson 7.4**: AppIntents, Siri, Spotlight & System Intelligence (Exposing domain actions & AppEntities to Siri, Apple Intelligence on-screen awareness, Spotlight, Control Center, and interactive Widgets.)
+- **Lesson 7.5**: On-Device AI: FoundationModels Framework & Core ML (Apple Intelligence FoundationModels (@Generable guided generation, Tool calling, multimodal prompts) and Core ML Neural Engine profiling.)
+- **Lesson 7.6**: Monetization & Passwordless Auth: StoreKit 2 & Passkeys (Async JWS-verified StoreKit 2 subscriptions, Transaction.updates listeners, local .storekit testing, and AuthenticationServices Passkeys.)
+- **Lesson 7.7**: Provisioning, Certificates, Code Signing & App Attest (Apple Developer Program, App IDs, Provisioning Profiles, Entitlements, codesign CLI, and Apple App Attest security.)
+- **Lesson 7.8**: Enterprise CI/CD Pipelines & TestFlight Automation (Automated build and test workflows with Fastlane, GitHub Actions, match certificate synchronization, and TestFlight deployment trains.)
+- **Lesson 7.9**: Xcode Cloud & Multi-Channel Release Engineering (Apple's native Xcode Cloud (ci_post_clone.sh), headless xcodebuild + xcresulttool, phased App Store rollouts, and Fastlane vs. Xcode Cloud.)
 
-### Phase 8: 2027 Senior iOS Frontier & Platform Expansion
-- **Lesson 8.1**: Objective-C Interoperability & Legacy Runtime Bridging (Bridging headers, @objc / dynamic dispatch, NSError** bridging, Unmanaged memory ownership, and wrapping legacy Obj-C SDKs for Swift 6.)
-- **Lesson 8.2**: Swift 6.2/6.3 Approachable Concurrency & Mutex (SE-0461 nonisolated(nonsending), @concurrent opt-in, default @MainActor isolation, and Synchronization.Mutex for synchronous critical sections.)
-- **Lesson 8.3**: Zero-Copy & Noncopyable Swift: ~Copyable, InlineArray & Span (Unique ownership with ~Copyable (consuming/borrowing/deinit), fixed-size stack InlineArray, and lifetime-safe Span<T> views.)
-- **Lesson 8.4**: The Composable Architecture (TCA) vs. @Observable UDF (Point-Free's @Reducer, @ObservableState, Effect cancellation, DependencyKey, TestStore exhaustive assertions, and senior architecture trade-offs.)
-- **Lesson 8.5**: File System Sandboxing, Data Protection & Direct SQLite / GRDB (Documents vs Application Support vs Caches, iCloud backup exclusion, NSFileProtectionCompleteUnlessOpen, and SQLite/GRDB vs SwiftData.)
-- **Lesson 8.6**: XCFrameworks, Library Evolution & Mergeable Libraries (Static vs Dynamic vs Mergeable binaries, BUILD_LIBRARY_FOR_DISTRIBUTION (.swiftinterface), and xcodebuild -create-xcframework.)
-- **Lesson 8.7**: Code Quality Gates: swift-format, SwiftLint & Xcode Test Plans (Toolchain swift-format, SwiftLint SPM Build Tool Plugins, and .xctestplan matrices (TSan, randomization, and localization).)
-- **Lesson 8.8**: iOS 26 Liquid Glass, Modern Animators & String Catalogs (Apple's Liquid Glass material rules, PhaseAnimator & KeyframeAnimator, @Animatable, and .xcstrings String Catalogs at scale.)
-- **Lesson 8.9**: On-Device AI: FoundationModels Framework & Core ML (Apple Intelligence FoundationModels (@Generable guided generation, Tool calling, multimodal prompts) and Core ML Neural Engine profiling.)
-- **Lesson 8.10**: AppIntents, Siri, Spotlight & System Intelligence (Exposing domain actions & AppEntities to Siri, Apple Intelligence on-screen awareness, Spotlight, Control Center, and interactive Widgets.)
-- **Lesson 8.11**: Monetization & Passwordless Auth: StoreKit 2 & Passkeys (Async JWS-verified StoreKit 2 subscriptions, Transaction.updates listeners, local .storekit testing, and AuthenticationServices Passkeys.)
-- **Lesson 8.12**: Xcode Cloud & Multi-Channel Release Engineering (Apple's native Xcode Cloud (ci_post_clone.sh), headless xcodebuild + xcresulttool, phased App Store rollouts, and Fastlane vs. Xcode Cloud.)
-
-### Phase 9: Advanced SwiftUI DSL, Graphics, CloudKit & Tooling
-- **Lesson 9.1**: Result Builders (@resultBuilder) & @ViewBuilder Mechanics (How buildBlock, buildOptional, buildEither, and buildArray desugar SwiftUI DSLs—and how to author custom type-safe builders.)
-- **Lesson 9.2**: High-Performance ScrollView, Lazy Containers & PreferenceKey (List vs LazyVStack memory trade-offs, scrollPosition/scrollTargetBehavior, .visualEffect, onScrollGeometryChange, and PreferenceKey upward flow.)
-- **Lesson 9.3**: Swift Charts, Canvas & 120fps Custom Graphics (Declarative BarMark/LineMark/AreaMark & vectorized LinePlot, interactive chartXSelection, and immediate-mode Canvas + TimelineView.)
-- **Lesson 9.4**: Adaptive Navigation, Custom Transitions & Transferable Drag-Drop (NavigationSplitView & adaptive Tab/TabSection, ViewThatFits & AnyLayout, the Transition protocol, and Transferable drag-and-drop.)
-- **Lesson 9.5**: First-Party Cloud Sync: CloudKit & CKSyncEngine (CKDatabase private/shared zones, CKSyncEngine state tokens & batching, SwiftData CloudKit schema constraints, and serverRecordChanged conflict resolution.)
-- **Lesson 9.6**: DocC Documentation, #Preview Workflows & SwiftUI Inspector (Authoring interactive DocC catalogs for SPM/XCFrameworks, fast mocked #Preview macros (@Previewable), and Instruments SwiftUI Inspector profiling.)
-
-### Phase 10: Capstone Portfolio Project ('PulseFlow Enterprise')
-- **Milestone 10.1**: Capstone Showcase: PulseFlow Enterprise Architecture (The definitive, interview-winning 2027 portfolio project: multi-package SPM & XCFramework, SwiftData/SQLite/CloudKit, Swift 6.3 concurrency, Swift Charts/Canvas, AppIntents, FoundationModels, DocC, StoreKit 2, and MetricKit telemetry.)
+### Phase 8: Capstone Portfolio Project ('PulseFlow Enterprise')
+- **Milestone 8.1**: Capstone Showcase: PulseFlow Enterprise Architecture (The definitive, interview-winning 2027 portfolio project: multi-package SPM & XCFramework, SwiftData/SQLite/CloudKit, Swift 6.3 concurrency, Swift Charts/Canvas, AppIntents, FoundationModels, DocC, StoreKit 2, and MetricKit telemetry.)
 ---
 
 
@@ -194,80 +194,82 @@ Every lesson follows this rigorous Senior pedagogical feedback loop:
 
 ## Progress Tracker
 
-- [ ] **Phase 1: Swift Compiler & Language Internals**
-  - [ ] Lesson 1.1: The Swift Type System, Mutability & Optionals
-  - [ ] Lesson 1.2: Value Types vs. Reference Types & Custom Copy-on-Write (CoW)
-  - [ ] Lesson 1.3: Automatic Reference Counting (ARC) & Memory Safety
-  - [ ] Lesson 1.4: Enums with Associated Values & Algebraic State Modeling
-  - [ ] Lesson 1.5: Protocol-Oriented Programming (POP) & Method Dispatch
-  - [ ] Lesson 1.6: Closures, Capture Semantics & Defensive Error Handling
-  - [ ] Lesson 1.7: Generics, Associated Types & Type Erasure
-  - [ ] Lesson 1.8: Metaprogramming: Property Wrappers, KeyPaths & Swift Macros
-- [ ] **Phase 2: Modern Swift 6 Concurrency & Enterprise Networking**
+- [ ] **Phase 1: Xcode 27 Anatomy, Swift 6.4 Compiler & Memory Internals**
+  - [ ] Lesson 1.1: Xcode 27 Workspace Anatomy, Targets, Schemes & simctl
+  - [ ] Lesson 1.2: The Swift Type System, Mutability & Optionals
+  - [ ] Lesson 1.3: Value Types vs. Reference Types & Custom Copy-on-Write (CoW)
+  - [ ] Lesson 1.4: Automatic Reference Counting (ARC) & Memory Safety
+  - [ ] Lesson 1.5: Zero-Copy & Noncopyable Swift: ~Copyable, InlineArray & Span
+  - [ ] Lesson 1.6: Enums with Associated Values & Algebraic State Modeling
+  - [ ] Lesson 1.7: Protocol-Oriented Programming (POP) & Method Dispatch
+  - [ ] Lesson 1.8: Closures, Capture Semantics & Defensive Error Handling
+  - [ ] Lesson 1.9: Generics, Associated Types & Type Erasure
+  - [ ] Lesson 1.10: Metaprogramming: Property Wrappers, KeyPaths & Swift Macros
+  - [ ] Lesson 1.11: Result Builders (@resultBuilder) & @ViewBuilder Mechanics
+- [ ] **Phase 2: Swift 6.4 Concurrency, Approachable Isolation & Networking**
   - [ ] Lesson 2.1: Fundamentals of Swift Concurrency: async, await & Tasks
   - [ ] Lesson 2.2: Structured Concurrency: async let & TaskGroup Hierarchies
   - [ ] Lesson 2.3: AsyncStream & Bridging Legacy Asynchronous APIs
   - [ ] Lesson 2.4: Thread Safety with Actors & The Reentrancy Hazard
   - [ ] Lesson 2.5: Global Actors, @MainActor & Custom Executors
   - [ ] Lesson 2.6: Swift 6 Strict Concurrency, Region-Based Isolation & Sendable
-  - [ ] Lesson 2.7: Combine Essentials & Bridging to Swift Concurrency
-  - [ ] Lesson 2.8: Production Networking with URLSession & HTTP Security
-  - [ ] Lesson 2.9: Robust JSON Parsing with Codable Architecture
-  - [ ] Lesson 2.10: Enterprise Network Layer: Interceptors & Token Refresh
-- [ ] **Phase 3: High-Performance Declarative UI (SwiftUI & UIKit)**
+  - [ ] Lesson 2.7: Swift 6.2/6.3 Approachable Concurrency & Mutex
+  - [ ] Lesson 2.8: Combine Essentials & Bridging to Swift Concurrency
+  - [ ] Lesson 2.9: Production Networking with URLSession & HTTP Security
+  - [ ] Lesson 2.10: Robust JSON Parsing with Codable Architecture
+  - [ ] Lesson 2.11: Enterprise Network Layer: Interceptors & Token Refresh
+  - [ ] Lesson 2.12: Streaming (URLSession.bytes), WebSockets, Background Transfers & NWPathMonitor
+- [ ] **Phase 3: High-Performance SwiftUI, Liquid Glass, Graphics & UIKit**
   - [ ] Lesson 3.1: The SwiftUI Render Tree: Identity, AttributeGraph & Re-renders
   - [ ] Lesson 3.2: Modern State Management: @State, @Binding & @Environment
   - [ ] Lesson 3.3: The Observation Framework (@Observable) in Production
-  - [ ] Lesson 3.4: Layout Mastery & The Custom Layout Protocol
-  - [ ] Lesson 3.5: Type-Safe NavigationStack & Deep Linking
-  - [ ] Lesson 3.6: Enterprise Design Systems & Custom ViewModifiers
-  - [ ] Lesson 3.7: Animations & Micro-Interactions: Springs & Matched Geometry
-  - [ ] Lesson 3.8: UIKit Core Architecture: Lifecycles, Responders & Auto Layout
-  - [ ] Lesson 3.9: UIKit Interoperability: Representables & The Coordinator Pattern
-- [ ] **Phase 4: Local Persistence, App Security & Offline-First**
-  - [ ] Lesson 4.1: Lightweight Storage & Apple Keychain Services
-  - [ ] Lesson 4.2: App Security: CryptoKit & SSL Certificate Pinning
-  - [ ] Lesson 4.3: SwiftData Fundamentals: Schema, Container & Context
-  - [ ] Lesson 4.4: Advanced SwiftData: VersionedSchema & ModelActor
-  - [ ] Lesson 4.5: Core Data Essentials for Enterprise Codebases
-  - [ ] Lesson 4.6: Offline-First Sync Architecture: Optimistic UI & Conflict Resolution
-- [ ] **Phase 5: Architecture, Dependency Injection & Modularization**
+  - [ ] Lesson 3.4: DocC Documentation, #Preview Workflows & SwiftUI Inspector
+  - [ ] Lesson 3.5: Layout Mastery & The Custom Layout Protocol
+  - [ ] Lesson 3.6: High-Performance ScrollView, Lazy Containers & PreferenceKey
+  - [ ] Lesson 3.7: Type-Safe NavigationStack & Deep Linking
+  - [ ] Lesson 3.8: Universal Links (AASA), Deep-Link Security & App Clips
+  - [ ] Lesson 3.9: Adaptive Navigation, Custom Transitions & Transferable Drag-Drop
+  - [ ] Lesson 3.10: Enterprise Design Systems & Custom ViewModifiers
+  - [ ] Lesson 3.11: iOS 26 Liquid Glass, Modern Animators & String Catalogs
+  - [ ] Lesson 3.12: Animations & Micro-Interactions: Springs & Matched Geometry
+  - [ ] Lesson 3.13: Swift Charts, Canvas & 120fps Custom Graphics
+  - [ ] Lesson 3.14: Image Pipeline, CGImageSource Downsampling & Darwin Jetsam Defense
+  - [ ] Lesson 3.15: UIKit Core Architecture: Lifecycles, Responders & Auto Layout
+  - [ ] Lesson 3.16: UIKit Interoperability: Representables & The Coordinator Pattern
+- [ ] **Phase 4: Sandbox Security, Persistence (SwiftData / SQLite / Core Data) & Sync**
+  - [ ] Lesson 4.1: File System Sandboxing, Data Protection & Direct SQLite / GRDB
+  - [ ] Lesson 4.2: Lightweight Storage & Apple Keychain Services
+  - [ ] Lesson 4.3: App Security: CryptoKit & SSL Certificate Pinning
+  - [ ] Lesson 4.4: SwiftData Fundamentals: Schema, Container & Context
+  - [ ] Lesson 4.5: Advanced SwiftData: VersionedSchema & ModelActor
+  - [ ] Lesson 4.6: Core Data Essentials for Enterprise Codebases
+  - [ ] Lesson 4.7: Offline-First Sync Architecture: Optimistic UI & Conflict Resolution
+  - [ ] Lesson 4.8: First-Party Cloud Sync: CloudKit & CKSyncEngine
+- [ ] **Phase 5: Modular Enterprise Architecture, TCA, Binary SDKs & Obj-C**
   - [ ] Lesson 5.1: Enterprise Clean Architecture & Unidirectional Data Flow (UDF)
-  - [ ] Lesson 5.2: Scalable Dependency Injection Architecture
-  - [ ] Lesson 5.3: Multi-Package SPM Modularization Architecture
-  - [ ] Lesson 5.4: Build Schemes, xcconfig & dyld4 Pre-Main Launch Time
-- [ ] **Phase 6: Testing, Debugging & Performance Profiling**
+  - [ ] Lesson 5.2: The Composable Architecture (TCA) vs. @Observable UDF
+  - [ ] Lesson 5.3: Scalable Dependency Injection Architecture
+  - [ ] Lesson 5.4: Multi-Package SPM Modularization Architecture
+  - [ ] Lesson 5.5: XCFrameworks, Library Evolution & Mergeable Libraries
+  - [ ] Lesson 5.6: Objective-C Interoperability & Legacy Runtime Bridging
+  - [ ] Lesson 5.7: Build Schemes, xcconfig & dyld4 Pre-Main Launch Time
+- [ ] **Phase 6: Testing, Quality Gates, LLDB, Instruments & Telemetry**
   - [ ] Lesson 6.1: The Modern Swift Testing Framework: @Test & #expect
   - [ ] Lesson 6.2: Test Doubles, Stubs & Async ViewModel Testing
   - [ ] Lesson 6.3: UI Automation & Snapshot Regression Testing
-  - [ ] Lesson 6.4: Advanced LLDB & View Hierarchy Debugging
-  - [ ] Lesson 6.5: Performance Profiling with Xcode Instruments
-  - [ ] Lesson 6.6: Production Observability: MetricKit & Apple Unified Logging
-- [ ] **Phase 7: App Store Readiness, Ecosystem & DevOps**
+  - [ ] Lesson 6.4: Code Quality Gates: swift-format, SwiftLint & Xcode Test Plans
+  - [ ] Lesson 6.5: Advanced LLDB & View Hierarchy Debugging
+  - [ ] Lesson 6.6: Performance Profiling with Xcode Instruments
+  - [ ] Lesson 6.7: Production Observability: MetricKit & Apple Unified Logging
+- [ ] **Phase 7: Apple Intelligence, Ecosystem, Monetization & Release DevOps**
   - [ ] Lesson 7.1: Apple HIG, Accessibility & Privacy Manifests
   - [ ] Lesson 7.2: Background Processing & Apple Push Notifications (APNs)
   - [ ] Lesson 7.3: App Extensions, WidgetKit, Live Activities & App Groups
-  - [ ] Lesson 7.4: Provisioning, Certificates, Code Signing & App Attest
-  - [ ] Lesson 7.5: Enterprise CI/CD Pipelines & TestFlight Automation
-- [ ] **Phase 8: 2027 Senior iOS Frontier & Platform Expansion**
-  - [ ] Lesson 8.1: Objective-C Interoperability & Legacy Runtime Bridging
-  - [ ] Lesson 8.2: Swift 6.2/6.3 Approachable Concurrency & Mutex
-  - [ ] Lesson 8.3: Zero-Copy & Noncopyable Swift: ~Copyable, InlineArray & Span
-  - [ ] Lesson 8.4: The Composable Architecture (TCA) vs. @Observable UDF
-  - [ ] Lesson 8.5: File System Sandboxing, Data Protection & Direct SQLite / GRDB
-  - [ ] Lesson 8.6: XCFrameworks, Library Evolution & Mergeable Libraries
-  - [ ] Lesson 8.7: Code Quality Gates: swift-format, SwiftLint & Xcode Test Plans
-  - [ ] Lesson 8.8: iOS 26 Liquid Glass, Modern Animators & String Catalogs
-  - [ ] Lesson 8.9: On-Device AI: FoundationModels Framework & Core ML
-  - [ ] Lesson 8.10: AppIntents, Siri, Spotlight & System Intelligence
-  - [ ] Lesson 8.11: Monetization & Passwordless Auth: StoreKit 2 & Passkeys
-  - [ ] Lesson 8.12: Xcode Cloud & Multi-Channel Release Engineering
-- [ ] **Phase 9: Advanced SwiftUI DSL, Graphics, CloudKit & Tooling**
-  - [ ] Lesson 9.1: Result Builders (@resultBuilder) & @ViewBuilder Mechanics
-  - [ ] Lesson 9.2: High-Performance ScrollView, Lazy Containers & PreferenceKey
-  - [ ] Lesson 9.3: Swift Charts, Canvas & 120fps Custom Graphics
-  - [ ] Lesson 9.4: Adaptive Navigation, Custom Transitions & Transferable Drag-Drop
-  - [ ] Lesson 9.5: First-Party Cloud Sync: CloudKit & CKSyncEngine
-  - [ ] Lesson 9.6: DocC Documentation, #Preview Workflows & SwiftUI Inspector
-- [ ] **Phase 10: Capstone Portfolio Project ('PulseFlow Enterprise')**
-  - [ ] Milestone 10.1: Capstone Showcase: PulseFlow Enterprise Architecture
+  - [ ] Lesson 7.4: AppIntents, Siri, Spotlight & System Intelligence
+  - [ ] Lesson 7.5: On-Device AI: FoundationModels Framework & Core ML
+  - [ ] Lesson 7.6: Monetization & Passwordless Auth: StoreKit 2 & Passkeys
+  - [ ] Lesson 7.7: Provisioning, Certificates, Code Signing & App Attest
+  - [ ] Lesson 7.8: Enterprise CI/CD Pipelines & TestFlight Automation
+  - [ ] Lesson 7.9: Xcode Cloud & Multi-Channel Release Engineering
+- [ ] **Phase 8: Capstone Portfolio Project ('PulseFlow Enterprise')**
+  - [ ] Milestone 8.1: Capstone Showcase: PulseFlow Enterprise Architecture

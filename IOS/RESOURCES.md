@@ -28,6 +28,12 @@
   Official Apple references for declarative high-density charting, immediate-mode graphics, and DocC documentation catalogs. Use for: telemetry dashboards and internal SDK docs.
 - [Apple Developer: CKSyncEngine (CloudKit)](https://developer.apple.com/documentation/cloudkit/cksyncengine)
   Modern Apple sync engine managing change tokens, batching, and record conflicts. Use for: zero-backend multi-device iCloud sync.
+- [Swift Evolution SE-0475: Transactional Observation (`Observations`)](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0475-observed.md)
+  Native `AsyncSequence` streaming coalesced `@Observable` mutations outside SwiftUI views. Use for: background persistence, analytics, and state coordinators.
+- [Apple Developer: ImageIO (`CGImageSource`) & Reducing Memory Use](https://developer.apple.com/documentation/imageio/cgimagesource)
+  Zero-full-decode thumbnail downsampling and Darwin Jetsam dirty-memory budgeting. Use for: 120fps media feeds without OOM terminations.
+- [Apple Developer: Supporting Associated Domains & Universal Links](https://developer.apple.com/documentation/xcode/supporting-associated-domains)
+  Cryptographic `apple-app-site-association` (AASA) routing and App Clips verification. Use for: tamper-proof HTTPS deep linking and OAuth callbacks.
 
 ## Wisdom (Communities)
 

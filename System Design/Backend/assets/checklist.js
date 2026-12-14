@@ -1,12 +1,17 @@
 /**
- * Shared milestone checklist: persists checkbox state in localStorage and updates a progress label.
- * Usage: <input type="checkbox" class="ms-check" data-key="unique-key"> ... <span id="ms-progress"></span>
+ * Shared milestone checklist: persists checkbox state in localStorage under a portable key
+ * (`capstone_check_<key>`) so both reference/*.html and master-plan.html read the same state.
+ * Usage: <input type="checkbox" class="ms-check" data-key="m1"> ... <span id="ms-progress"></span>
  *        <script src="../assets/checklist.js"></script>
  */
 (function () {
   const boxes = Array.from(document.querySelectorAll('input.ms-check'));
   const label = document.getElementById('ms-progress');
-  const prefix = 'checklist_' + window.location.pathname + '_';
+  const legacyPrefix = 'checklist_' + window.location.pathname + '_';
+
+  function keyFor(b) {
+    return 'capstone_check_' + b.dataset.key;
+  }
 
   function update() {
     if (!label) return;
@@ -15,9 +20,18 @@
   }
 
   boxes.forEach(b => {
-    b.checked = localStorage.getItem(prefix + b.dataset.key) === '1';
+    const k = keyFor(b);
+    let val = localStorage.getItem(k);
+    if (val === null) {
+      const legacy = localStorage.getItem(legacyPrefix + b.dataset.key);
+      if (legacy !== null) {
+        val = legacy;
+        localStorage.setItem(k, legacy);
+      }
+    }
+    b.checked = val === '1';
     b.addEventListener('change', () => {
-      localStorage.setItem(prefix + b.dataset.key, b.checked ? '1' : '0');
+      localStorage.setItem(k, b.checked ? '1' : '0');
       update();
     });
   });

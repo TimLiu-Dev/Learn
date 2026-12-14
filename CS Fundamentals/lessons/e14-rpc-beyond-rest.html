@@ -1,0 +1,2496 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E14 · RPC Beyond REST</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cmds th code, .vs th code { text-transform: none; letter-spacing: 0; }
+</style>
+</head>
+<body data-lesson="e14">
+<main>
+
+<div class="kicker">Elective E14 · Networking &amp; security · take after L32 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>RPC Beyond REST</h1>
+<p class="subtitle">L32 compared REST, gRPC and GraphQL in one table and decoded a single varint. This elective goes underneath all three: the protobuf bytes that make gRPC small and let old and new versions talk, the rules gRPC adds on top (deadlines, status codes, streaming), and what a GraphQL server actually does with a query, including the N+1 trap and the batching that fixes it.</p>
+
+<p class="note"><b>Optional.</b> No core lesson depends on this elective. It assumes L30 (sockets and length-prefixed framing), L31 (HTTP/2 in outline) and L32 (REST, the REST/gRPC/GraphQL comparison, and the optional varint deep dive, which you don't need to have read). No libraries: every encoder, decoder and executor here is written by hand, and every output comes from a real run on JDK 26.0.1 and Kotlin 2.4.20.</p>
+
+<div class="lesson-meta">
+  <span><b>~90–105 min</b> · warm-up + 3 parts + final</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  A mini RPC system of your own over TCP: protobuf-style messages encoded by hand, a deadline on every call, gRPC's status codes, and a compatibility test in which an old client reads a reply from a newer server that added a field, and doesn't break. On the way you'll match protobuf.dev's example bytes exactly, watch a deadline save 300 ms of wasted work, and cut a GraphQL query from 4 database calls to 2.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · The protobuf wire format by hand</a><span class="t">22 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · gRPC semantics without the framework</a><span class="t">18 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · GraphQL execution, N+1 and batching</a><span class="t">22 min</span></li>
+  <li data-part="p4"><a href="#p4">Final exercise: a mini RPC with deadlines and versions</a><span class="t">20 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e14/</code>. The Java examples are single files you run with <code>java File.java</code>.</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L30 and L32</h2><span class="t">~5 min</span></div>
+<div class="warmup">
+  <div class="label">From memory: no peeking</div>
+  <ol>
+    <li>Name two things gRPC gives you that REST over JSON doesn't, and one place gRPC can't easily go. (L32)</li>
+    <li>Write the two calls that read one length-prefixed frame from a <code>DataInputStream</code>. (L30)</li>
+  </ol>
+</div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="1">
+  <p class="q">The protobuf bytes <code>08 96 01</code> start with <code>08</code>. What is that byte? (L32)</p>
+  <div class="opts"><button>The message length in bytes</button><button>Field 1's tag, varint type</button><button>The first byte of 150</button><button>A schema version number field</button></div>
+  <p class="why">A tag is <code>(field_number &lt;&lt; 3) | wire_type</code>, so <code>08</code> is field 1 with wire type 0 (VARINT). The value 150 follows as <code>96 01</code>. Part 1 builds the whole format from this.</p>
+  <ol class="whyopts"><li>A top-level protobuf message carries no length of its own. Framing it is the transport's job.</li><li><code>1 &lt;&lt; 3 | 0</code> is 8: field number 1, wire type VARINT.</li><li>150 is the next two bytes, <code>96 01</code>. One byte can't hold 150 with a continuation bit.</li><li>Protobuf has no version field. Compatibility comes from field numbers, as Part 1 shows.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="3">
+  <p class="q">A protocol sends <code>writeInt(n)</code>, then <code>n</code> bytes. How must the reader read each message? (L30)</p>
+  <div class="opts"><button>Read lines until it finds a newline</button><button>Call read once with a big buffer</button><button>Keep reading until the socket is closed</button><button>Read the int, then exactly n bytes</button></div>
+  <p class="why">TCP is a byte stream, so one <code>read</code> can return part of a message or parts of two. <code>readInt()</code> then <code>readFully</code> of exactly <code>n</code> bytes recovers the boundaries. The final reuses this framing.</p>
+  <ol class="whyopts"><li>That's newline framing, a different protocol. Binary payloads can contain newline bytes anyway.</li><li>A single read returns whatever has arrived: maybe half a message, maybe two.</li><li>Then the connection could carry only one message, and the reader couldn't reply on it.</li><li><code>readInt</code> gives the length, and <code>readFully</code> keeps reading until all of it has arrived.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>The protobuf wire format by hand</h2><span class="t">~22 min</span></div>
+
+<h3>Records: tag, then payload</h3>
+<p>A protobuf message on the wire is just a sequence of records. Field names never travel: "When a message is encoded, each key-value pair is turned into a record consisting of the field number, a wire type and a payload. The wire type tells the parser how big the payload after it is. This allows old parsers to skip over new fields they don't understand" (<a href="https://protobuf.dev/programming-guides/encoding/">Protocol Buffers: Encoding</a>). The tag is a varint, <code>(field_number &lt;&lt; 3) | wire_type</code>, and there are six wire types, of which four are in use today:</p>
+<table class="cmds">
+  <tr><th>ID</th><th>Name</th><th>Used for</th><th>Payload</th></tr>
+  <tr><td>0</td><td>VARINT</td><td>int32, int64, uint32, uint64, sint32, sint64, bool, enum</td><td>one varint</td></tr>
+  <tr><td>1</td><td>I64</td><td>fixed64, sfixed64, double</td><td>exactly 8 bytes</td></tr>
+  <tr><td>2</td><td>LEN</td><td>string, bytes, embedded messages, packed repeated fields</td><td>a varint length, then that many bytes</td></tr>
+  <tr><td>5</td><td>I32</td><td>fixed32, sfixed32, float</td><td>exactly 4 bytes</td></tr>
+</table>
+<p>(IDs 3 and 4, SGROUP and EGROUP, are listed as "deprecated".) A <dfn>varint</dfn> stores 7 bits per byte, low bits first, with the top bit meaning "another byte follows", so values below 128 take one byte. Three consequences worth knowing:</p>
+<ul>
+  <li><b>Small field numbers are cheaper.</b> "Field numbers in the range 1 through 15 take one byte to encode. Field numbers in the range 16 through 2047 take two bytes" (<a href="https://protobuf.dev/programming-guides/proto3/#assigning">proto3 guide</a>). Give the most frequent fields 1–15.</li>
+  <li><b>Negative <code>int32</code>s are expensive.</b> They're sign-extended to 64 bits, so "all ten bytes must be used". <code>sint32</code> fixes it with <dfn>ZigZag</dfn>: "Positive integers p are encoded as 2 * p (the even numbers), while negative integers n are encoded as 2 * |n| - 1 (the odd numbers)", computed as <code>(n &lt;&lt; 1) ^ (n &gt;&gt; 31)</code>.</li>
+  <li><b>A nested message is just bytes in a LEN record</b>, encoded "exactly the same way as strings are encoded". So is a packed repeated field: one LEN record holding every element back to back.</li>
+</ul>
+<p>Here is a writer and a reader in about 60 lines, checked against the examples on the protobuf.dev encoding page:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Proto.kt</figcaption>
+<pre><code class="language-kotlin">import java.io.ByteArrayOutputStream
+import java.util.HexFormat
+
+// The protobuf wire format by hand: a tiny writer, a tiny reader, checked against protobuf.dev's examples.
+const val VARINT = 0
+const val I64 = 1
+const val LEN = 2
+const val I32 = 5
+
+class Writer {
+    private val out = ByteArrayOutputStream()
+    fun varint(value: Long): Writer {                   // 7 bits per byte, low bits first, top bit = "more"
+        var v = value
+        while (v and 0x7FL.inv() != 0L) { out.write(((v and 0x7F) or 0x80).toInt()); v = v ushr 7 }
+        out.write(v.toInt())
+        return this
+    }
+    fun tag(field: Int, wireType: Int) = varint((field.toLong() shl 3) or wireType.toLong())
+    fun int32(field: Int, v: Int) = tag(field, VARINT).varint(v.toLong())       // negative: sign-extended to 64 bits
+    fun sint32(field: Int, v: Int) = tag(field, VARINT).varint(((v shl 1) xor (v shr 31)).toUInt().toLong()) // ZigZag
+    fun bytes(field: Int, b: ByteArray): Writer { tag(field, LEN).varint(b.size.toLong()); out.writeBytes(b); return this }
+    fun string(field: Int, s: String) = bytes(field, s.toByteArray())
+    fun packed(field: Int, vararg vs: Int) = bytes(field, Writer().apply { vs.forEach { varint(it.toLong()) } }.toBytes())
+    fun toBytes(): ByteArray = out.toByteArray()
+}
+
+class Field(val number: Int, val wireType: Int, val varint: Long = 0, val bytes: ByteArray? = null)
+
+fun read(b: ByteArray): List&lt;Field&gt; {                    // every record, known or not: the wire type says how to skip it
+    var pos = 0
+    fun readVarint(): Long {
+        var result = 0L
+        var shift = 0
+        while (true) {
+            val x = b[pos++].toInt() and 0xFF
+            result = result or ((x and 0x7F).toLong() shl shift)
+            if (x and 0x80 == 0) return result
+            shift += 7
+        }
+    }
+    fun take(n: Int) = b.copyOfRange(pos, pos + n).also { pos += n }
+    return buildList {
+        while (pos &lt; b.size) {
+            val tag = readVarint()
+            val number = (tag ushr 3).toInt()
+            when (val wt = (tag and 7).toInt()) {
+                VARINT -&gt; add(Field(number, wt, varint = readVarint()))
+                LEN -&gt; add(Field(number, wt, bytes = take(readVarint().toInt())))
+                I64 -&gt; add(Field(number, wt, bytes = take(8)))
+                I32 -&gt; add(Field(number, wt, bytes = take(4)))
+                else -&gt; throw IllegalArgumentException("unsupported wire type $wt")
+            }
+        }
+    }
+}
+
+fun hex(b: ByteArray): String = HexFormat.ofDelimiter(" ").formatHex(b)
+
+fun show(label: String, b: ByteArray, docs: String) =
+    println("%-33s %-36s %s".format(label, hex(b), if (hex(b).replace(" ", "") == docs) "= protobuf.dev" else "DIFFERS from $docs"))
+
+fun main() {
+    show("Test1 { a: 150 }", Writer().int32(1, 150).toBytes(), "089601")
+    show("Test2 { b: \"testing\" }", Writer().string(2, "testing").toBytes(), "120774657374696e67")
+    show("Test3 { c: { a: 150 } }", Writer().bytes(3, Writer().int32(1, 150).toBytes()).toBytes(), "1a03089601")
+    show("Test4 { d: \"hello\", e: [1,2,3] }", Writer().string(4, "hello").packed(5, 1, 2, 3).toBytes(), "220568656c6c6f2a03010203")
+    println("int32  -2 -&gt; " + hex(Writer().varint(-2).toBytes()))
+    println("sint32 -2 -&gt; " + hex(Writer().sint32(1, -2).toBytes()) + "   (tag 08, then ZigZag(-2) = 3)")
+
+    // A newer server added field 3. An older reader that only knows fields 1 and 2 still parses it.
+    val fromNewServer = Writer().int32(1, 7).string(2, "Dune").int32(3, 1965).toBytes()
+    println("v2 bytes: " + hex(fromNewServer))
+    for (f in read(fromNewServer)) {
+        val known = when (f.number) {
+            1 -&gt; "id = ${f.varint}"
+            2 -&gt; "title = ${f.bytes!!.decodeToString()}"
+            else -&gt; "unknown field ${f.number} (wire type ${f.wireType}), kept, value ${f.varint}"
+        }
+        println("  v1 reader: $known")
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Proto.java</figcaption>
+<pre><code class="language-java">import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+
+// The protobuf wire format by hand: a tiny writer, a tiny reader, checked against protobuf.dev's examples.
+public class Proto {
+    static final int VARINT = 0, I64 = 1, LEN = 2, I32 = 5;
+
+    static class Writer {
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        Writer varint(long v) {                          // 7 bits per byte, low bits first, top bit = "more"
+            while ((v &amp; ~0x7FL) != 0) { out.write((int) ((v &amp; 0x7F) | 0x80)); v &gt;&gt;&gt;= 7; }
+            out.write((int) v);
+            return this;
+        }
+        Writer tag(int field, int wireType) { return varint((long) field &lt;&lt; 3 | wireType); }
+        Writer int32(int field, int v) { return tag(field, VARINT).varint(v); }            // negative: sign-extended to 64 bits
+        Writer sint32(int field, int v) { return tag(field, VARINT).varint(Integer.toUnsignedLong((v &lt;&lt; 1) ^ (v &gt;&gt; 31))); } // ZigZag
+        Writer bytes(int field, byte[] b) { tag(field, LEN).varint(b.length); out.writeBytes(b); return this; }
+        Writer string(int field, String s) { return bytes(field, s.getBytes(StandardCharsets.UTF_8)); }
+        Writer packed(int field, int... vs) {
+            Writer inner = new Writer();
+            for (int v : vs) inner.varint(v);
+            return bytes(field, inner.toBytes());
+        }
+        byte[] toBytes() { return out.toByteArray(); }
+    }
+
+    record Field(int number, int wireType, long varint, byte[] bytes) {}
+
+    static List&lt;Field&gt; read(byte[] b) {                  // every record, known or not: the wire type says how to skip it
+        List&lt;Field&gt; fields = new ArrayList&lt;&gt;();
+        int[] pos = {0};
+        while (pos[0] &lt; b.length) {
+            long tag = readVarint(b, pos);
+            int number = (int) (tag &gt;&gt;&gt; 3), wt = (int) (tag &amp; 7);
+            switch (wt) {
+                case VARINT -&gt; fields.add(new Field(number, wt, readVarint(b, pos), null));
+                case LEN -&gt; {
+                    int n = (int) readVarint(b, pos);
+                    fields.add(new Field(number, wt, 0, java.util.Arrays.copyOfRange(b, pos[0], pos[0] + n)));
+                    pos[0] += n;
+                }
+                case I64, I32 -&gt; {
+                    int n = wt == I64 ? 8 : 4;
+                    fields.add(new Field(number, wt, 0, java.util.Arrays.copyOfRange(b, pos[0], pos[0] + n)));
+                    pos[0] += n;
+                }
+                default -&gt; throw new IllegalArgumentException("unsupported wire type " + wt);
+            }
+        }
+        return fields;
+    }
+
+    static long readVarint(byte[] b, int[] pos) {
+        long result = 0;
+        for (int shift = 0; ; shift += 7) {
+            int x = b[pos[0]++] &amp; 0xFF;
+            result |= (long) (x &amp; 0x7F) &lt;&lt; shift;
+            if ((x &amp; 0x80) == 0) return result;
+        }
+    }
+
+    static String hex(byte[] b) { return HexFormat.ofDelimiter(" ").formatHex(b); }
+
+    static void show(String label, byte[] b, String docs) {
+        System.out.printf("%-33s %-36s %s%n", label, hex(b), hex(b).replace(" ", "").equals(docs) ? "= protobuf.dev" : "DIFFERS from " + docs);
+    }
+
+    public static void main(String[] args) {
+        show("Test1 { a: 150 }", new Writer().int32(1, 150).toBytes(), "089601");
+        show("Test2 { b: \"testing\" }", new Writer().string(2, "testing").toBytes(), "120774657374696e67");
+        show("Test3 { c: { a: 150 } }", new Writer().bytes(3, new Writer().int32(1, 150).toBytes()).toBytes(), "1a03089601");
+        show("Test4 { d: \"hello\", e: [1,2,3] }", new Writer().string(4, "hello").packed(5, 1, 2, 3).toBytes(), "220568656c6c6f2a03010203");
+        System.out.println("int32  -2 -&gt; " + hex(new Writer().varint(-2).toBytes()));
+        System.out.println("sint32 -2 -&gt; " + hex(new Writer().sint32(1, -2).toBytes()) + "   (tag 08, then ZigZag(-2) = 3)");
+
+        // A newer server added field 3. An older reader that only knows fields 1 and 2 still parses it.
+        byte[] fromNewServer = new Writer().int32(1, 7).string(2, "Dune").int32(3, 1965).toBytes();
+        System.out.println("v2 bytes: " + hex(fromNewServer));
+        for (Field f : read(fromNewServer)) {
+            String known = switch (f.number()) {
+                case 1 -&gt; "id = " + f.varint();
+                case 2 -&gt; "title = " + new String(f.bytes(), StandardCharsets.UTF_8);
+                default -&gt; "unknown field " + f.number() + " (wire type " + f.wireType() + "), kept, value " + f.varint();
+            };
+            System.out.println("  v1 reader: " + known);
+        }
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">Test1 { a: 150 }                  08 96 01                             = protobuf.dev
+Test2 { b: "testing" }            12 07 74 65 73 74 69 6e 67           = protobuf.dev
+Test3 { c: { a: 150 } }           1a 03 08 96 01                       = protobuf.dev
+Test4 { d: "hello", e: [1,2,3] }  22 05 68 65 6c 6c 6f 2a 03 01 02 03  = protobuf.dev
+int32  -2 -> fe ff ff ff ff ff ff ff ff 01
+sint32 -2 -> 08 03   (tag 08, then ZigZag(-2) = 3)
+v2 bytes: 08 07 12 04 44 75 6e 65 18 ad 0f
+  v1 reader: id = 7
+  v1 reader: title = Dune
+  v1 reader: unknown field 3 (wire type 0), kept, value 1965</pre>
+<p>(Both languages print exactly this.) All four messages match the bytes printed in the docs, byte for byte. Read them:</p>
+<ul>
+  <li><b><code>12 07 …</code></b>: <code>0x12</code> is <code>2 &lt;&lt; 3 | 2</code>, field 2, LEN. Then the length 7, then the UTF-8 bytes of "testing".</li>
+  <li><b><code>1a 03 [08 96 01]</code></b>: field 3, LEN, length 3, and the three bytes inside are Test1, unchanged. Nesting costs two bytes.</li>
+  <li><b><code>2a 03 01 02 03</code></b>: the repeated field 5 is packed, so <code>[1, 2, 3]</code> costs one tag and one length, not three tags.</li>
+  <li><b>−2 as <code>int32</code> is ten bytes; as <code>sint32</code> it's one</b> (after the tag). The docs' table agrees: −2 ZigZags to 3. Choose <code>sint32</code> for fields that are often negative.</li>
+  <li><b>The last four lines are backward compatibility.</b> A v2 writer added field 3 (<code>18 ad 0f</code>: tag 3/VARINT, then 1965). The v1 reader has never heard of field 3, but the wire type says "a varint", so it reads past it and carries on.</li>
+</ul>
+
+<h3>Schema evolution: the rules</h3>
+<p>Because records are identified only by number and wire type, evolving a schema comes down to a few rules from the <a href="https://protobuf.dev/programming-guides/proto3/#updating">proto3 guide</a>:</p>
+<ul>
+  <li><b>Adding fields is safe.</b> "Messages created by your new code can be parsed by your old code: old binaries simply ignore the new field when parsing." Going the other way, a field the old writer never set reads as its default (0, "", false).</li>
+  <li><b>Unknown fields survive.</b> "Proto3 messages preserve unknown fields and include them during parsing and in the serialized output." So a v1 service that reads a v2 message and passes it on doesn't strip the v2 data.</li>
+  <li><b>Removing a field is safe, but its number is gone forever.</b> "Field numbers should never be reused." Mark it <code>reserved</code>, because "Reusing a field number makes decoding wire-format messages ambiguous", and the consequences listed include "Leaked PII/SPII" and "Data corruption". Changing a field's number counts as deleting it and adding a new one.</li>
+</ul>
+<p class="callout"><b>Bridge.</b> This is why Android apps can talk to a backend that deploys every day: an app version from six months ago still parses today's responses. JSON has the same property only if every client ignores unknown keys, which is a library setting (L32's "when the JSON doesn't match"), not a guarantee of the format.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li>A local function, <code>fun readVarint()</code> inside <code>read</code>, can update the enclosing <code>var pos</code>. Java lambdas and local classes can't assign captured locals, so the Java version passes an <code>int[] pos</code> around: a one-element array as a mutable box.</li>
+    <li><code>buildList { }</code> and <code>when</code> as an expression build the record list. Default and named arguments (<code>Field(number, wt, bytes = take(8))</code>) replace Java's record constructor with <code>null</code> placeholders.</li>
+    <li>The bit fiddling is identical, just spelled <code>shl</code>, <code>ushr</code>, <code>and</code>, <code>or</code>. Both languages need <code>and 0xFF</code> on every byte, because the JVM's <code>byte</code> is signed in both.</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: evolve a schema three ways</div>
+  <p>Write a v1 reader for <code>Book { uint32 id = 1; string title = 2; }</code> that returns the proto3 defaults for missing fields and skips unknown ones. Feed it three byte strings, built with your own writer: (1) from an old writer that never set the title, (2) from v2, which added <code>uint32 year = 3</code>, (3) from a v3 that deleted <code>title</code> and reused number 2 for <code>string isbn = 2</code>. Predict each result before running.</p>
+  <details class="solution"><summary>Reference solutions and output</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · Ex1.kt</figcaption>
+<pre><code class="language-kotlin">import java.io.ByteArrayOutputStream
+
+// Schema evolution, three ways. Book v1 { uint32 id = 1; string title = 2; }
+fun ByteArrayOutputStream.varint(value: Long) {
+    var v = value
+    while (v and 0x7FL.inv() != 0L) { write(((v and 0x7F) or 0x80).toInt()); v = v ushr 7 }
+    write(v.toInt())
+}
+fun ByteArrayOutputStream.uint(field: Int, v: Long) { varint(field.toLong() shl 3); varint(v) }
+fun ByteArrayOutputStream.string(field: Int, s: String) {
+    val b = s.toByteArray()
+    varint((field.toLong() shl 3) or 2); varint(b.size.toLong()); writeBytes(b)
+}
+
+// A v1 reader: field 1 is the id, field 2 is the title, anything else is skipped.
+fun readV1(b: ByteArray): Map&lt;String, Any&gt; {
+    val book = linkedMapOf&lt;String, Any&gt;("id" to 0L, "title" to "")   // proto3 defaults: 0 and ""
+    var pos = 0
+    fun readVarint(): Long {
+        var result = 0L
+        var shift = 0
+        while (true) {
+            val x = b[pos++].toInt() and 0xFF
+            result = result or ((x and 0x7F).toLong() shl shift)
+            if (x and 0x80 == 0) return result
+            shift += 7
+        }
+    }
+    while (pos &lt; b.size) {
+        val tag = readVarint()
+        val field = (tag ushr 3).toInt()
+        when ((tag and 7).toInt()) {
+            0 -&gt; { val v = readVarint(); if (field == 1) book["id"] = v }
+            2 -&gt; {
+                val n = readVarint().toInt()
+                val s = String(b, pos, n)
+                pos += n
+                if (field == 2) book["title"] = s
+            }
+        }
+    }
+    return book
+}
+
+fun main() {
+    val v0 = ByteArrayOutputStream().apply { uint(1, 7) }                  // an old writer that never set the title
+    println("field missing     -&gt; " + readV1(v0.toByteArray()))
+    val v2 = ByteArrayOutputStream().apply { uint(1, 7); string(2, "Dune"); uint(3, 1965) }   // v2 added uint32 year = 3
+    println("field added (3)   -&gt; " + readV1(v2.toByteArray()))
+    val v3 = ByteArrayOutputStream().apply { uint(1, 7); string(2, "978-0441013593") }        // v3 REUSED 2 for string isbn
+    println("number 2 reused   -&gt; " + readV1(v3.toByteArray()))
+}</code></pre></figure>
+      <figure class="java"><figcaption>JAVA · Ex1.java</figcaption>
+<pre><code class="language-java">import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+// Schema evolution, three ways. Book v1 { uint32 id = 1; string title = 2; }
+public class Ex1 {
+    static void varint(ByteArrayOutputStream out, long v) {
+        while ((v &amp; ~0x7FL) != 0) { out.write((int) ((v &amp; 0x7F) | 0x80)); v &gt;&gt;&gt;= 7; }
+        out.write((int) v);
+    }
+    static void uint(ByteArrayOutputStream out, int field, long v) { varint(out, (long) field &lt;&lt; 3); varint(out, v); }
+    static void string(ByteArrayOutputStream out, int field, String s) {
+        byte[] b = s.getBytes(StandardCharsets.UTF_8);
+        varint(out, (long) field &lt;&lt; 3 | 2); varint(out, b.length); out.writeBytes(b);
+    }
+
+    // A v1 reader: field 1 is the id, field 2 is the title, anything else is skipped.
+    static Map&lt;String, Object&gt; readV1(byte[] b) {
+        Map&lt;String, Object&gt; book = new LinkedHashMap&lt;&gt;();
+        book.put("id", 0L);                                       // proto3 defaults: 0 and ""
+        book.put("title", "");
+        int[] pos = {0};
+        while (pos[0] &lt; b.length) {
+            long tag = readVarint(b, pos);
+            int field = (int) (tag &gt;&gt;&gt; 3), wt = (int) (tag &amp; 7);
+            if (wt == 0) { long v = readVarint(b, pos); if (field == 1) book.put("id", v); }
+            else if (wt == 2) {
+                int n = (int) readVarint(b, pos);
+                String s = new String(b, pos[0], n, StandardCharsets.UTF_8);
+                pos[0] += n;
+                if (field == 2) book.put("title", s);
+            }
+        }
+        return book;
+    }
+
+    static long readVarint(byte[] b, int[] pos) {
+        long result = 0;
+        for (int shift = 0; ; shift += 7) {
+            int x = b[pos[0]++] &amp; 0xFF;
+            result |= (long) (x &amp; 0x7F) &lt;&lt; shift;
+            if ((x &amp; 0x80) == 0) return result;
+        }
+    }
+
+    public static void main(String[] args) {
+        ByteArrayOutputStream v0 = new ByteArrayOutputStream();          // an old writer that never set the title
+        uint(v0, 1, 7);
+        System.out.println("field missing     -&gt; " + readV1(v0.toByteArray()));
+
+        ByteArrayOutputStream v2 = new ByteArrayOutputStream();          // v2 added uint32 year = 3
+        uint(v2, 1, 7); string(v2, 2, "Dune"); uint(v2, 3, 1965);
+        System.out.println("field added (3)   -&gt; " + readV1(v2.toByteArray()));
+
+        ByteArrayOutputStream v3 = new ByteArrayOutputStream();          // v3 deleted title and REUSED 2 for string isbn
+        uint(v3, 1, 7); string(v3, 2, "978-0441013593");
+        System.out.println("number 2 reused   -&gt; " + readV1(v3.toByteArray()));
+    }
+}</code></pre></figure>
+    </div>
+<pre class="out">field missing     -> {id=7, title=}
+field added (3)   -> {id=7, title=Dune}
+number 2 reused   -> {id=7, title=978-0441013593}</pre>
+    <p>The first two are the safe changes. The third is the danger the guide describes: same number, same wire type, so nothing fails. The old reader confidently shows an ISBN as the book's title, and nothing in the bytes can tell it otherwise. That's why deleted numbers go into <code>reserved</code>.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p1">
+  <div class="label">Practice · ZigZag, varints and skipping what you don't know</div>
+<p>Three small pieces of a protobuf decoder:</p>
+<ul>
+  <li><code>zigzag(n)</code> and <code>unzigzag(z)</code>: the sint32 mapping 0→0, −1→1, 1→2, −2→3 … and back, for every <code>Int</code>, including <code>Int.MIN_VALUE</code>.</li>
+  <li><code>varint(v)</code>: encode a non-negative <code>Long</code> as a base-128 varint, low 7 bits first, top bit set on every byte except the last.</li>
+  <li><code>records(bytes)</code>: list every record as <code>"field:WIRETYPE"</code> (VARINT, I64, LEN or I32), skipping each payload correctly even if you don't know the field.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">fun zigzag(n: Int): Int = TODO("(n shl 1) xor (n shr 31)")
+
+fun unzigzag(z: Int): Int = TODO("undo it: shift right without sign extension, then flip if the low bit was 1")
+
+fun varint(v: Long): ByteArray = TODO("7 bits per byte, low bits first, 0x80 on every byte but the last")
+
+fun records(b: ByteArray): List&lt;String&gt; = TODO("read tag varints; skip VARINT, I64 (8), LEN (length + bytes), I32 (4)")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class WireTest {
+    private fun bytes(vararg xs: Int) = ByteArray(xs.size) { xs[it].toByte() }
+
+    @Test fun `zigzag interleaves negatives and positives`() {
+        assertEquals(listOf(0, 1, 2, 3, 4), listOf(0, -1, 1, -2, 2).map(::zigzag))
+        assertEquals("protobuf.dev: -0x80000000 encodes as 0xffffffff", -1, zigzag(Int.MIN_VALUE))
+    }
+
+    @Test fun `unzigzag undoes zigzag for extreme values too`() {
+        for (n in listOf(0, 1, -1, 150, -500, Int.MAX_VALUE, Int.MIN_VALUE))
+            assertEquals("round trip of $n", n, unzigzag(zigzag(n)))
+    }
+
+    @Test fun `varint of small and larger numbers`() {
+        assertArrayEquals(bytes(0x00), varint(0))
+        assertArrayEquals(bytes(0x96, 0x01), varint(150))
+        assertArrayEquals(bytes(0xac, 0x02), varint(300))
+    }
+
+    @Test fun `records skips every payload by its wire type`() {
+        val msg = bytes(0x08, 0x96, 0x01,                     // 1: VARINT 150
+            0x12, 0x02, 0x68, 0x69,                             // 2: LEN "hi"
+            0x1d, 1, 2, 3, 4,                                   // 3: I32
+            0x21, 1, 2, 3, 4, 5, 6, 7, 8,                       // 4: I64
+            0x28, 0x01)                                         // 5: VARINT 1
+        assertEquals(listOf("1:VARINT", "2:LEN", "3:I32", "4:I64", "5:VARINT"), records(msg))
+    }
+
+    @Test fun `records reads a two-byte tag`() {
+        assertEquals(listOf("16:LEN"), records(bytes(0x82, 0x01, 0x01, 0x41)))
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+
+public class Practice {
+    static int zigzag(int n) {
+        throw new UnsupportedOperationException("TODO: (n &lt;&lt; 1) ^ (n &gt;&gt; 31)");
+    }
+
+    static int unzigzag(int z) {
+        throw new UnsupportedOperationException("TODO: shift right without sign extension, then flip if the low bit was 1");
+    }
+
+    static byte[] varint(long v) {
+        throw new UnsupportedOperationException("TODO: 7 bits per byte, low bits first, 0x80 on every byte but the last");
+    }
+
+    static List&lt;String&gt; records(byte[] b) {
+        throw new UnsupportedOperationException("TODO: read tag varints; skip VARINT, I64 (8), LEN (length + bytes), I32 (4)");
+    }
+
+    // CHECKS
+    public static void main(String[] args) throws Exception {
+        check("zigzag interleaves", "[0, 1, 2, 3, 4]", () -&gt; Arrays.toString(new int[]{zigzag(0), zigzag(-1), zigzag(1), zigzag(-2), zigzag(2)}));
+        check("zigzag of MIN_VALUE", -1, () -&gt; zigzag(Integer.MIN_VALUE));
+        check("round trips", true, () -&gt; { for (int n : new int[]{0, 1, -1, 150, -500, Integer.MAX_VALUE, Integer.MIN_VALUE}) if (unzigzag(zigzag(n)) != n) return false; return true; });
+        check("varint 0", "[0]", () -&gt; Arrays.toString(varint(0)));
+        check("varint 150", "[-106, 1]", () -&gt; Arrays.toString(varint(150)));
+        check("varint 300", "[-84, 2]", () -&gt; Arrays.toString(varint(300)));
+        byte[] msg = bytes(0x08, 0x96, 0x01, 0x12, 0x02, 0x68, 0x69, 0x1d, 1, 2, 3, 4, 0x21, 1, 2, 3, 4, 5, 6, 7, 8, 0x28, 0x01);
+        check("records skips payloads", List.of("1:VARINT", "2:LEN", "3:I32", "4:I64", "5:VARINT"), () -&gt; records(msg));
+        check("two-byte tag", List.of("16:LEN"), () -&gt; records(bytes(0x82, 0x01, 0x01, 0x41)));
+    }
+
+    static byte[] bytes(int... xs) {
+        byte[] b = new byte[xs.length];
+        for (int i = 0; i &lt; xs.length; i++) b[i] = (byte) xs[i];
+        return b;
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p><code>zigzag</code> is one line from the protobuf docs: <code>(n shl 1) xor (n shr 31)</code>. For <code>varint</code>, loop while the value doesn't fit in 7 bits: emit <code>(x and 0x7F) or 0x80</code>, then <code>x = x ushr 7</code>; finally emit what's left.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p><code>unzigzag</code>: the original sign is now in the lowest bit. <code>z ushr 1</code> gets the magnitude back, and <code>-(z and 1)</code> is either 0 or all ones, so <code>xor</code> with it flips the bits only for negatives. Use <code>ushr</code>, not <code>shr</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p><code>records</code>: keep a position, read a varint tag, split it into <code>tag ushr 3</code> and <code>tag and 7</code>, then move past the payload: read another varint (0), add 8 (1), read a length and add it (2), add 4 (5). Java: the same with <code>&gt;&gt;&gt;</code> and <code>&amp;</code>, and a <code>byte</code> masked with <code>&amp; 0xFF</code>.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">fun zigzag(n: Int): Int = (n shl 1) xor (n shr 31)
+
+fun unzigzag(z: Int): Int = (z ushr 1) xor -(z and 1)      // ushr: the sign lives in the low bit now
+
+fun varint(v: Long): ByteArray {
+    val out = mutableListOf&lt;Byte&gt;()
+    var x = v
+    while (x and 0x7FL.inv() != 0L) {
+        out += ((x and 0x7F) or 0x80).toByte()
+        x = x ushr 7
+    }
+    out += x.toByte()
+    return out.toByteArray()
+}
+
+fun records(b: ByteArray): List&lt;String&gt; {
+    var pos = 0
+    fun readVarint(): Long {
+        var result = 0L
+        var shift = 0
+        while (true) {
+            val x = b[pos++].toInt() and 0xFF
+            result = result or ((x and 0x7F).toLong() shl shift)
+            if (x and 0x80 == 0) return result
+            shift += 7
+        }
+    }
+    val out = mutableListOf&lt;String&gt;()
+    while (pos &lt; b.size) {
+        val tag = readVarint()
+        val field = tag ushr 3
+        val name = when ((tag and 7).toInt()) {
+            0 -&gt; { readVarint(); "VARINT" }
+            1 -&gt; { pos += 8; "I64" }
+            2 -&gt; { val n = readVarint().toInt(); pos += n; "LEN" }
+            5 -&gt; { pos += 4; "I32" }
+            else -&gt; error("unsupported wire type ${tag and 7}")
+        }
+        out += "$field:$name"
+    }
+    return out
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+
+public class Practice {
+    static int zigzag(int n) { return (n &lt;&lt; 1) ^ (n &gt;&gt; 31); }
+
+    static int unzigzag(int z) { return (z &gt;&gt;&gt; 1) ^ -(z &amp; 1); }     // &gt;&gt;&gt;: the sign lives in the low bit now
+
+    static byte[] varint(long v) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        while ((v &amp; ~0x7FL) != 0) {
+            out.write((int) ((v &amp; 0x7F) | 0x80));
+            v &gt;&gt;&gt;= 7;
+        }
+        out.write((int) v);
+        return out.toByteArray();
+    }
+
+    static List&lt;String&gt; records(byte[] b) {
+        int[] pos = {0};
+        List&lt;String&gt; out = new ArrayList&lt;&gt;();
+        while (pos[0] &lt; b.length) {
+            long tag = readVarint(b, pos);
+            String name = switch ((int) (tag &amp; 7)) {
+                case 0 -&gt; { readVarint(b, pos); yield "VARINT"; }
+                case 1 -&gt; { pos[0] += 8; yield "I64"; }
+                case 2 -&gt; { int n = (int) readVarint(b, pos); pos[0] += n; yield "LEN"; }
+                case 5 -&gt; { pos[0] += 4; yield "I32"; }
+                default -&gt; throw new IllegalArgumentException("unsupported wire type " + (tag &amp; 7));
+            };
+            out.add((tag &gt;&gt;&gt; 3) + ":" + name);
+        }
+        return out;
+    }
+
+    static long readVarint(byte[] b, int[] pos) {
+        long result = 0;
+        for (int shift = 0; ; shift += 7) {
+            int x = b[pos[0]++] &amp; 0xFF;
+            result |= (long) (x &amp; 0x7F) &lt;&lt; shift;
+            if ((x &amp; 0x80) == 0) return result;
+        }
+    }
+
+    // CHECKS
+    public static void main(String[] args) throws Exception {
+        check("zigzag interleaves", "[0, 1, 2, 3, 4]", () -&gt; Arrays.toString(new int[]{zigzag(0), zigzag(-1), zigzag(1), zigzag(-2), zigzag(2)}));
+        check("zigzag of MIN_VALUE", -1, () -&gt; zigzag(Integer.MIN_VALUE));
+        check("round trips", true, () -&gt; { for (int n : new int[]{0, 1, -1, 150, -500, Integer.MAX_VALUE, Integer.MIN_VALUE}) if (unzigzag(zigzag(n)) != n) return false; return true; });
+        check("varint 0", "[0]", () -&gt; Arrays.toString(varint(0)));
+        check("varint 150", "[-106, 1]", () -&gt; Arrays.toString(varint(150)));
+        check("varint 300", "[-84, 2]", () -&gt; Arrays.toString(varint(300)));
+        byte[] msg = bytes(0x08, 0x96, 0x01, 0x12, 0x02, 0x68, 0x69, 0x1d, 1, 2, 3, 4, 0x21, 1, 2, 3, 4, 5, 6, 7, 8, 0x28, 0x01);
+        check("records skips payloads", List.of("1:VARINT", "2:LEN", "3:I32", "4:I64", "5:VARINT"), () -&gt; records(msg));
+        check("two-byte tag", List.of("16:LEN"), () -&gt; records(bytes(0x82, 0x01, 0x01, 0x41)));
+    }
+
+    static byte[] bytes(int... xs) {
+        byte[] b = new byte[xs.length];
+        for (int i = 0; i &lt; xs.length; i++) b[i] = (byte) xs[i];
+        return b;
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> ZigZag moves the sign into the lowest bit, so small negative numbers become small unsigned numbers and fit in one varint byte, where plain <code>int32 -2</code> takes ten. And because every record starts with a wire type, a reader can always find the end of a record it doesn't understand: that's what lets an old binary skip a field a newer schema added.</p>
+<p><b>Common mistake.</b> Using <code>shr</code> in <code>unzigzag</code>. For <code>zigzag(Int.MIN_VALUE)</code>, which is all ones, the sign bit gets copied back in and the round trip returns 0 instead of <code>Int.MIN_VALUE</code>.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1 · Protobuf wire format" data-answer="2">
+  <p class="q">An old binary parses a message containing a field number it has never seen. What lets it continue?</p>
+  <div class="opts"><button>A schema hash in every message</button><button>The field's name in the record</button><button>The wire type in the tag</button><button>A length prefix on every record</button></div>
+  <p class="why">"The wire type tells the parser how big the payload after it is. This allows old parsers to skip over new fields they don't understand" (protobuf.dev Encoding).</p>
+  <ol class="whyopts"><li>Protobuf sends no schema information at all. Both sides must already agree on the <code>.proto</code>.</li><li>Names never travel. Only the number and the wire type do.</li><li>From the wire type alone it knows whether to skip a varint, 8 bytes, 4 bytes or a length-prefixed block.</li><li>Only LEN records have a length. Varints and fixed-size values don't need one.</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1 · Protobuf wire format" data-answer="0">
+  <p class="q">You delete <code>string title = 2</code> from a message. What should you do with the number 2?</p>
+  <div class="opts"><button>Reserve it so it's never reused</button><button>Give it to the next field</button><button>Renumber other fields to close it</button><button>Nothing, numbers don't reach the wire</button></div>
+  <p class="why">"Field numbers should never be reused." Old data and old clients still use 2 to mean a title, and a new field 2 of the same wire type would be silently misread (Ex1's last line). Renumbering is worse still: every field changes meaning.</p>
+  <ol class="whyopts"><li>A <code>reserved</code> entry makes the compiler reject any future reuse.</li><li>Old readers would decode the new field as a title: silent data corruption.</li><li>Changing a number counts as deleting the field and adding a new one, for every field you touch.</li><li>Numbers are exactly what reaches the wire. Names are what stays behind.</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1 · Protobuf wire format" data-answer="3">
+  <div class="q"><p>Kotlin. Field 16 holds a string. What does this print?</p>
+<pre><code class="language-kotlin">fun main() {
+    val tag = (16 shl 3) or 2        // field 16, wire type LEN
+    println(tag)
+    println(if (tag &lt; 128) "1 byte" else "2 bytes")
+}</code></pre></div>
+  <div class="opts"><button><code>18</code> then <code>1 byte</code></button><button><code>130</code> then <code>1 byte</code></button><button><code>18</code> then <code>2 bytes</code></button><button><code>130</code> then <code>2 bytes</code></button></div>
+  <p class="why"><code>16 shl 3</code> is 128, <code>or 2</code> makes 130. A varint byte holds 7 bits, so anything from 128 up needs a second byte. That's the docs' rule: field numbers 16 to 2047 cost two bytes of tag.</p>
+  <ol class="whyopts"><li>18 is <code>16 + 2</code>: adding instead of shifting. The number must move left by 3 bits first.</li><li>The value is right, but 130 is above 127, so it needs a continuation byte.</li><li>18 would fit in one byte. It's the wrong value: the field number is shifted, not added.</li><li>128 + 2 = 130, and 130 needs two 7-bit varint bytes.</li></ol>
+</div>
+<div class="quiz" data-id="p1-4" data-group="Part 1 · Protobuf wire format" data-answer="1">
+  <div class="q"><p>Java. ZigZag for a <code>sint32</code>. What does this print?</p>
+<pre><code class="language-java">public class ZigZag {
+    public static void main(String[] args) {
+        int n = -3;
+        System.out.println((n &lt;&lt; 1) ^ (n &gt;&gt; 31));
+    }
+}</code></pre></div>
+  <div class="opts"><button>Prints 6</button><button>Prints 5</button><button>Prints -6</button><button>Prints 3</button></div>
+  <p class="why"><code>-3 &lt;&lt; 1</code> is -6, and <code>-3 &gt;&gt; 31</code> is -1 (all ones). <code>-6 ^ -1</code> flips every bit, giving 5. That matches the rule "negative integers n are encoded as 2 * |n| - 1": 2 × 3 − 1 = 5.</p>
+  <ol class="whyopts"><li>6 would be ZigZag(+3), an even number. Negatives map to odd numbers.</li><li>2 × 3 − 1 = 5: negatives become the odd numbers.</li><li>That's only the left shift. XOR with the all-ones sign mask flips it to 5.</li><li>3 is the original magnitude. ZigZag doubles it and then subtracts one.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>gRPC semantics without the framework</h2><span class="t">~18 min</span></div>
+
+<h3>What a gRPC call is on the wire</h3>
+<p>gRPC is protobuf messages plus a small set of rules, carried over HTTP/2. The <a href="https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md">gRPC over HTTP2</a> spec defines it in a grammar a page long:</p>
+<ul>
+  <li><b>A call is one HTTP/2 stream</b> (E13 Part 3): request headers (<code>:path</code> is <code>/Service/Method</code>), then any number of messages, then the end of the stream.</li>
+  <li><b>Each message is framed like L30's protocol</b>, plus one byte: "Length-Prefixed-Message → Compressed-Flag Message-Length Message", where the flag is "encoded as 1 byte unsigned integer" and the length is "encoded as 4 byte unsigned integer (big endian)".</li>
+  <li><b>The outcome comes last, in trailers</b>: <code>grpc-status</code> and <code>grpc-message</code>. "Status must be sent in Trailers even if the status code is OK." gRPC's spec is written for HTTP/2 because it relies on both: trailers at the end of every stream, and many concurrent streams on one connection. A failed call still gets HTTP <code>:status 200</code>; the spec warns that "a gRPC error response, which uses status 200 (OK)" would look successful to a non-gRPC client.</li>
+  <li><b>Metadata</b> is "information about a particular RPC call (such as authentication details) in the form of a list of key-value pairs" (<a href="https://grpc.io/docs/what-is-grpc/core-concepts/">core concepts</a>), sent as HTTP/2 headers. Binary values go in keys ending in <code>-bin</code>, base64-encoded.</li>
+</ul>
+<p>Streams also give gRPC its four kinds of method (core concepts): <b>unary</b> ("a single request … a single response back, just like a normal function call"), <b>server streaming</b>, <b>client streaming</b>, and <b>bidirectional streaming</b>, where "the two streams operate independently". In a <code>.proto</code> the difference is just the word <code>stream</code>: <code>rpc LotsOfReplies(HelloRequest) returns (stream HelloResponse);</code>.</p>
+
+<h3>Deadlines, and passing them on</h3>
+<p>"A deadline is used to specify a point in time past which a client is unwilling to wait for a response from a server", while "a timeout is the max duration of time that the call can take" (<a href="https://grpc.io/docs/guides/deadlines/">gRPC: Deadlines</a>). The guide is blunt about the default: "By default, gRPC does not set a deadline which means it is possible for a client to end up waiting for a response effectively forever" (L30's timeouts, again). The subtle part is a chain of services. If each hop picks its own timeout, the downstream services keep working long after the original caller has given up. With <dfn>deadline propagation</dfn>, each hop passes on what's left. Since clocks differ between machines (L57), "gRPC converts the deadline to a timeout from which the already elapsed time is already deducted", sent as the <code>grpc-timeout</code> header: a positive integer "of at most 8 digits" plus a unit, <code>H M S m u n</code>. In Java and Go the guide says propagation is "enabled by default". Here is the difference, simulated in virtual time:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Deadlines.kt</figcaption>
+<pre><code class="language-kotlin">// Client -&gt; A -&gt; B -&gt; C, in virtual time. Each service does some work, then calls the next one.
+// Per-hop timeouts: every caller waits up to 1000 ms from the moment it calls.
+// Propagated deadline: every hop passes on what's left of the client's 1000 ms, as gRPC's grpc-timeout header does.
+val NAME = listOf("A", "B", "C")
+val WORK = listOf(200, 300, 800)                         // ms of work in each service
+const val TIMEOUT = 1000
+var lastBusy = 0                                         // when the last service stopped working
+
+data class Reply(val status: String, val at: Int)
+
+fun serve(i: Int, start: Int, deadline: Int, propagate: Boolean): Reply {
+    val end = start + WORK[i]
+    if (propagate &amp;&amp; end &gt; deadline) {                   // the server checks its deadline and stops
+        lastBusy = maxOf(lastBusy, deadline)
+        println("  %s: started at %4d, deadline hit at %4d -&gt; DEADLINE_EXCEEDED, stops work".format(NAME[i], start, deadline))
+        return Reply("DEADLINE_EXCEEDED", deadline)
+    }
+    lastBusy = maxOf(lastBusy, end)
+    if (i == NAME.lastIndex) {
+        println("  %s: worked %4d-%4d -&gt; OK".format(NAME[i], start, end))
+        return Reply("OK", end)
+    }
+    val downstreamDeadline = if (propagate) deadline else end + TIMEOUT
+    println("  %s: worked %4d-%4d, calls %s with grpc-timeout: %dm".format(NAME[i], start, end, NAME[i + 1], downstreamDeadline - end))
+    val r = serve(i + 1, end, downstreamDeadline, propagate)
+    if (r.at &gt; downstreamDeadline) {
+        println("  %s: gave up on %s at %4d -&gt; DEADLINE_EXCEEDED".format(NAME[i], NAME[i + 1], downstreamDeadline))
+        return Reply("DEADLINE_EXCEEDED", downstreamDeadline)
+    }
+    println("  %s: got %s from %s at %4d, replies".format(NAME[i], r.status, NAME[i + 1], r.at))
+    return r
+}
+
+fun run(propagate: Boolean) {
+    println(if (propagate) "Propagated deadline:" else "Per-hop timeouts:")
+    lastBusy = 0
+    val r = serve(0, 0, TIMEOUT, propagate)
+    val client = if (r.at &lt;= TIMEOUT) "${r.status} at ${r.at}" else "DEADLINE_EXCEEDED at $TIMEOUT (gave up)"
+    println("  client: %s; servers busy until %d, %d ms after the client stopped waiting".format(
+        client, lastBusy, maxOf(0, lastBusy - TIMEOUT)))
+}
+
+fun main() {
+    run(false)
+    run(true)
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Deadlines.java</figcaption>
+<pre><code class="language-java">// Client -&gt; A -&gt; B -&gt; C, in virtual time. Each service does some work, then calls the next one.
+// Per-hop timeouts: every caller waits up to 1000 ms from the moment it calls.
+// Propagated deadline: every hop passes on what's left of the client's 1000 ms, as gRPC's grpc-timeout header does.
+public class Deadlines {
+    static final String[] NAME = {"A", "B", "C"};
+    static final int[] WORK = {200, 300, 800};           // ms of work in each service
+    static final int TIMEOUT = 1000;
+    static int lastBusy;                                 // when the last service stopped working
+
+    record Reply(String status, int at) {}
+
+    static Reply serve(int i, int start, int deadline, boolean propagate) {
+        int end = start + WORK[i];
+        if (propagate &amp;&amp; end &gt; deadline) {               // the server checks its deadline and stops
+            lastBusy = Math.max(lastBusy, deadline);
+            System.out.printf("  %s: started at %4d, deadline hit at %4d -&gt; DEADLINE_EXCEEDED, stops work%n", NAME[i], start, deadline);
+            return new Reply("DEADLINE_EXCEEDED", deadline);
+        }
+        lastBusy = Math.max(lastBusy, end);
+        if (i == NAME.length - 1) {
+            System.out.printf("  %s: worked %4d-%4d -&gt; OK%n", NAME[i], start, end);
+            return new Reply("OK", end);
+        }
+        int downstreamDeadline = propagate ? deadline : end + TIMEOUT;
+        System.out.printf("  %s: worked %4d-%4d, calls %s with grpc-timeout: %dm%n", NAME[i], start, end, NAME[i + 1], downstreamDeadline - end);
+        Reply r = serve(i + 1, end, downstreamDeadline, propagate);
+        if (r.at() &gt; downstreamDeadline) {
+            System.out.printf("  %s: gave up on %s at %4d -&gt; DEADLINE_EXCEEDED%n", NAME[i], NAME[i + 1], downstreamDeadline);
+            return new Reply("DEADLINE_EXCEEDED", downstreamDeadline);
+        }
+        System.out.printf("  %s: got %s from %s at %4d, replies%n", NAME[i], r.status(), NAME[i + 1], r.at());
+        return r;
+    }
+
+    static void run(boolean propagate) {
+        System.out.println(propagate ? "Propagated deadline:" : "Per-hop timeouts:");
+        lastBusy = 0;
+        Reply r = serve(0, 0, TIMEOUT, propagate);
+        String client = r.at() &lt;= TIMEOUT ? r.status() + " at " + r.at() : "DEADLINE_EXCEEDED at " + TIMEOUT + " (gave up)";
+        System.out.printf("  client: %s; servers busy until %d, %d ms after the client stopped waiting%n",
+                client, lastBusy, Math.max(0, lastBusy - TIMEOUT));
+    }
+
+    public static void main(String[] args) {
+        run(false);
+        run(true);
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">Per-hop timeouts:
+  A: worked    0- 200, calls B with grpc-timeout: 1000m
+  B: worked  200- 500, calls C with grpc-timeout: 1000m
+  C: worked  500-1300 -> OK
+  B: got OK from C at 1300, replies
+  A: gave up on B at 1200 -> DEADLINE_EXCEEDED
+  client: DEADLINE_EXCEEDED at 1000 (gave up); servers busy until 1300, 300 ms after the client stopped waiting
+Propagated deadline:
+  A: worked    0- 200, calls B with grpc-timeout: 800m
+  B: worked  200- 500, calls C with grpc-timeout: 500m
+  C: started at  500, deadline hit at 1000 -> DEADLINE_EXCEEDED, stops work
+  B: got DEADLINE_EXCEEDED from C at 1000, replies
+  A: got DEADLINE_EXCEEDED from B at 1000, replies
+  client: DEADLINE_EXCEEDED at 1000; servers busy until 1000, 0 ms after the client stopped waiting</pre>
+<p>(Both languages print exactly this. Lines appear in call order, so in the first run B's reply at 1300 is printed before A's give-up at 1200.) The client fails at 1000 ms either way: no algorithm makes C faster. The difference is waste. With per-hop timeouts, C finishes work nobody will read, B delivers a reply to a caller that has left, and A answers a client that has gone. With propagation, everyone stops at 1000. The server half matters too: the guide says the server application "is responsible for stopping any activity it has spawned", so long-running handlers should check their deadline, as C does here.</p>
+
+<h3>Status codes, and which ones to retry</h3>
+<p>gRPC doesn't use HTTP status codes for outcomes. It has its own 17, from <code>OK 0</code> to <code>UNAUTHENTICATED 16</code> (<a href="https://grpc.io/docs/guides/status-codes/">gRPC: Status codes</a>). The ones you'll use most, with the docs' wording:</p>
+<table class="cmds">
+  <tr><th>Code</th><th>Meaning</th><th>Retry?</th></tr>
+  <tr><td><code>INVALID_ARGUMENT 3</code></td><td>"arguments that are problematic regardless of the state of the system"</td><td>no: the same request fails again</td></tr>
+  <tr><td><code>DEADLINE_EXCEEDED 4</code></td><td>"The deadline expired before the operation could complete"; for writes, it "may be returned even if the operation has completed successfully"</td><td>only if idempotent (L32)</td></tr>
+  <tr><td><code>NOT_FOUND 5</code></td><td>"Some requested entity … was not found"</td><td>no</td></tr>
+  <tr><td><code>UNIMPLEMENTED 12</code></td><td>"The operation is not implemented or is not supported/enabled in this service"</td><td>no</td></tr>
+  <tr><td><code>INTERNAL 13</code></td><td>"some invariants expected by the underlying system have been broken"</td><td>no</td></tr>
+  <tr><td><code>UNAVAILABLE 14</code></td><td>"most likely a transient condition, which can be corrected by retrying with a backoff. Note that it is not always safe to retry non-idempotent operations"</td><td>yes, with backoff, inside the deadline</td></tr>
+</table>
+<p>The docs also say when to pick between three close cousins: "Use UNAVAILABLE if the client can retry just the failing call", ABORTED "if the client should retry at a higher level", and FAILED_PRECONDITION "if the client should not retry until the system state has been explicitly fixed".</p>
+
+<h3>When not to use gRPC</h3>
+<p>L32's table still holds: browsers can't drive raw HTTP/2 frames, so a web client needs <b>gRPC-Web</b> and a translating proxy such as Envoy (<a href="https://grpc.io/docs/platforms/web/basics/">gRPC-Web basics</a>), or a library like <b>Connect</b>, whose servers "support three protocols: gRPC, gRPC-Web, and Connect's own protocol", the last a "straightforward HTTP-based protocol that works over HTTP/1.1, HTTP/2, and HTTP/3" (<a href="https://connectrpc.com/docs/introduction/">Connect</a>). Skip gRPC for public APIs whose callers want <code>curl</code> and JSON, for anything that should sit behind ordinary HTTP caches, and for small systems where generated code and a <code>.proto</code> toolchain cost more than they save.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> Honestly, very little in this part: the simulation is plain arithmetic, and both versions have the same shape. Kotlin's <code>data class Reply</code> and Java's <code>record Reply</code> are equivalent here; <code>maxOf</code> and <code>String.format</code>-style <code>"…".format()</code> mirror <code>Math.max</code> and <code>printf</code>. Where Kotlin helps a real gRPC service is coroutines: in the <a href="https://grpc.io/docs/languages/kotlin/basics/">gRPC Kotlin tutorial</a>, a unary method is an <code>override suspend fun</code> and streaming methods take and return <code>Flow</code>s (L29), so a cancelled call can cancel its coroutine.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: retries that respect the deadline</div>
+  <p>In virtual time, each attempt takes 50 ms. Retry only <code>UNAVAILABLE</code>, with a backoff that starts at 100 ms and doubles, and never start an attempt that couldn't finish before the deadline. Run a server that answers UNAVAILABLE, UNAVAILABLE, OK with a 1000 ms and a 300 ms deadline, and a server that answers NOT_FOUND.</p>
+  <details class="solution"><summary>Reference solutions and output</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · Ex2.kt</figcaption>
+<pre><code class="language-kotlin">// Retries inside a deadline, in virtual time. Each attempt takes 50 ms.
+// Only UNAVAILABLE is retried; the backoff doubles from 100 ms; no attempt starts if the deadline would pass first.
+fun run(label: String, replies: List&lt;String&gt;, deadline: Int) {
+    println("$label (deadline $deadline ms):")
+    var now = 0
+    var backoff = 100
+    var attempt = 0
+    while (true) {
+        val status = replies[minOf(attempt, replies.lastIndex)]
+        now += 50
+        println("  attempt %d ends at %3d ms: %s".format(attempt + 1, now, status))
+        if (status != "UNAVAILABLE") { println("  -&gt; $status"); return }
+        if (now + backoff + 50 &gt; deadline) {
+            println("  -&gt; UNAVAILABLE: no time for another attempt (next would end at ${now + backoff + 50} ms)")
+            return
+        }
+        now += backoff
+        backoff *= 2
+        attempt++
+    }
+}
+
+fun main() {
+    val flaky = listOf("UNAVAILABLE", "UNAVAILABLE", "OK")
+    run("flaky server", flaky, 1000)
+    run("flaky server", flaky, 300)
+    run("missing book", listOf("NOT_FOUND"), 1000)
+}</code></pre></figure>
+      <figure class="java"><figcaption>JAVA · Ex2.java</figcaption>
+<pre><code class="language-java">import java.util.List;
+
+// Retries inside a deadline, in virtual time. Each attempt takes 50 ms.
+// Only UNAVAILABLE is retried; the backoff doubles from 100 ms; no attempt starts if the deadline would pass first.
+public class Ex2 {
+    static void run(String label, List&lt;String&gt; replies, int deadline) {
+        System.out.println(label + " (deadline " + deadline + " ms):");
+        int now = 0, backoff = 100;
+        for (int attempt = 0; ; attempt++) {
+            String status = replies.get(Math.min(attempt, replies.size() - 1));
+            now += 50;
+            System.out.printf("  attempt %d ends at %3d ms: %s%n", attempt + 1, now, status);
+            if (!status.equals("UNAVAILABLE")) { System.out.println("  -&gt; " + status); return; }
+            if (now + backoff + 50 &gt; deadline) {
+                System.out.printf("  -&gt; UNAVAILABLE: no time for another attempt (next would end at %d ms)%n", now + backoff + 50);
+                return;
+            }
+            now += backoff;
+            backoff *= 2;
+        }
+    }
+
+    public static void main(String[] args) {
+        List&lt;String&gt; flaky = List.of("UNAVAILABLE", "UNAVAILABLE", "OK");
+        run("flaky server", flaky, 1000);
+        run("flaky server", flaky, 300);
+        run("missing book", List.of("NOT_FOUND"), 1000);
+    }
+}</code></pre></figure>
+    </div>
+<pre class="out">flaky server (deadline 1000 ms):
+  attempt 1 ends at  50 ms: UNAVAILABLE
+  attempt 2 ends at 200 ms: UNAVAILABLE
+  attempt 3 ends at 450 ms: OK
+  -> OK
+flaky server (deadline 300 ms):
+  attempt 1 ends at  50 ms: UNAVAILABLE
+  attempt 2 ends at 200 ms: UNAVAILABLE
+  -> UNAVAILABLE: no time for another attempt (next would end at 450 ms)
+missing book (deadline 1000 ms):
+  attempt 1 ends at  50 ms: NOT_FOUND
+  -> NOT_FOUND</pre>
+    <p>The deadline is the retry budget: with 300 ms, a third attempt can't fit, so the client stops early and honestly instead of overrunning. <code>NOT_FOUND</code> is never retried: asking again changes nothing. Real gRPC libraries can do this for you through a retry policy in the service config, and production retry code adds random jitter to the backoff so that many clients don't retry in lockstep (L43 comes back to this).</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p2">
+  <div class="label">Practice · Deadlines on the wire: the grpc-timeout header</div>
+<p>gRPC sends a call's remaining time as <code>grpc-timeout: &lt;value&gt;&lt;unit&gt;</code>, where the value is a positive integer of <b>at most 8 digits</b> and the unit is <code>H</code>, <code>M</code>, <code>S</code>, <code>m</code>, <code>u</code> or <code>n</code> (hours down to nanoseconds).</p>
+<ul>
+  <li><code>timeoutHeader(deadlineMs, nowMs)</code>: the header value for the time left, in milliseconds if it fits in 8 digits, otherwise in seconds, then minutes, then hours. Round <em>down</em>. If no time is left, return <code>null</code>: the call should fail locally with DEADLINE_EXCEEDED.</li>
+  <li><code>parseTimeout(value)</code>: the timeout in nanoseconds. Throw <code>IllegalArgumentException</code> for more than 8 digits, no digits, or an unknown unit.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">fun timeoutHeader(deadlineMs: Long, nowMs: Long): String? =
+    TODO("remaining = deadline - now; null if &lt;= 0; pick the finest unit whose value fits in 8 digits")
+
+fun parseTimeout(value: String): Long =
+    TODO("split digits from the unit letter; validate; convert to nanoseconds")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TimeoutTest {
+    @Test fun `remaining time goes out in milliseconds`() {
+        assertEquals("250m", timeoutHeader(1_250, 1_000))
+    }
+
+    @Test fun `no time left means no call`() {
+        assertNull("deadline already passed", timeoutHeader(1_000, 1_200))
+        assertNull("exactly at the deadline", timeoutHeader(1_000, 1_000))
+    }
+
+    @Test fun `more than 8 digits switches to a coarser unit, rounding down`() {
+        assertEquals("123456S", timeoutHeader(123_456_789, 0))
+        assertEquals("99999999m", timeoutHeader(99_999_999, 0))
+    }
+
+    @Test fun `every unit parses to nanoseconds`() {
+        assertEquals(listOf(3_600_000_000_000L, 120_000_000_000L, 1_000_000_000L, 500_000_000L, 1_500_000L, 7L),
+            listOf("1H", "2M", "1S", "500m", "1500u", "7n").map(::parseTimeout))
+    }
+
+    @Test fun `bad values are rejected`() {
+        assertThrows(IllegalArgumentException::class.java) { parseTimeout("123456789m") }
+        assertThrows(IllegalArgumentException::class.java) { parseTimeout("10x") }
+        assertThrows(IllegalArgumentException::class.java) { parseTimeout("S") }
+    }
+
+    @Test fun `a round trip never grants more time than was left`() {
+        val header = timeoutHeader(500_000_123_456, 0)!!
+        assertTrue("$header is too generous", parseTimeout(header) &lt;= 500_000_123_456L * 1_000_000)
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.List;
+import java.util.Objects;
+
+public class Practice {
+    static String timeoutHeader(long deadlineMs, long nowMs) {
+        throw new UnsupportedOperationException("TODO: remaining = deadline - now; null if &lt;= 0; finest unit whose value fits in 8 digits");
+    }
+
+    static long parseTimeout(String value) {
+        throw new UnsupportedOperationException("TODO: split digits from the unit letter; validate; convert to nanoseconds");
+    }
+
+    // CHECKS
+    public static void main(String[] args) throws Exception {
+        check("milliseconds", "250m", () -&gt; timeoutHeader(1_250, 1_000));
+        check("deadline passed", null, () -&gt; timeoutHeader(1_000, 1_200));
+        check("exactly at the deadline", null, () -&gt; timeoutHeader(1_000, 1_000));
+        check("coarser unit, rounded down", "123456S", () -&gt; timeoutHeader(123_456_789, 0));
+        check("8 digits still fit", "99999999m", () -&gt; timeoutHeader(99_999_999, 0));
+        check("every unit parses", List.of(3_600_000_000_000L, 120_000_000_000L, 1_000_000_000L, 500_000_000L, 1_500_000L, 7L),
+                () -&gt; List.of(parseTimeout("1H"), parseTimeout("2M"), parseTimeout("1S"), parseTimeout("500m"), parseTimeout("1500u"), parseTimeout("7n")));
+        check("9 digits rejected", "rejected", () -&gt; rejects("123456789m"));
+        check("bad unit rejected", "rejected", () -&gt; rejects("10x"));
+        check("no digits rejected", "rejected", () -&gt; rejects("S"));
+    }
+
+    static String rejects(String value) {
+        try { parseTimeout(value); return "accepted"; } catch (IllegalArgumentException e) { return "rejected"; }
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>Try the units from finest to coarsest: milliseconds, then seconds (÷1,000), minutes (÷60,000), hours (÷3,600,000). Return the first one whose value is at most <code>99_999_999</code>. Integer division already rounds down.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>For parsing, the unit is the last character and everything before it must be 1 to 8 digits: <code>value.dropLast(1)</code> and <code>require(...)</code>, which throws <code>IllegalArgumentException</code> for you. Map the unit with a <code>when</code> to nanoseconds per unit.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>Nanoseconds per unit: H 3,600,000,000,000, M 60,000,000,000, S 1,000,000,000, m 1,000,000, u 1,000, n 1. Use <code>Long</code> literals. In Java, <code>value.substring(0, value.length() - 1)</code> and a <code>switch</code> on <code>value.charAt(value.length() - 1)</code>.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">const val MAX = 99_999_999L                                   // 8 digits
+
+fun timeoutHeader(deadlineMs: Long, nowMs: Long): String? {
+    val ms = deadlineMs - nowMs
+    if (ms &lt;= 0) return null                                  // already late: don't even send the call
+    val units = listOf("m" to 1L, "S" to 1_000L, "M" to 60_000L, "H" to 3_600_000L)
+    for ((unit, size) in units) {
+        val value = ms / size                                 // rounds down: never promise more time than we'll wait
+        if (value &lt;= MAX) return "$value$unit"
+    }
+    error("deadline too far away")
+}
+
+fun parseTimeout(value: String): Long {
+    val digits = value.dropLast(1)
+    require(digits.length in 1..8 &amp;&amp; digits.all { it.isDigit() }) { "bad timeout value: $value" }
+    val nanosPerUnit = when (value.last()) {
+        'H' -&gt; 3_600_000_000_000L
+        'M' -&gt; 60_000_000_000L
+        'S' -&gt; 1_000_000_000L
+        'm' -&gt; 1_000_000L
+        'u' -&gt; 1_000L
+        'n' -&gt; 1L
+        else -&gt; throw IllegalArgumentException("bad timeout unit: $value")
+    }
+    return digits.toLong() * nanosPerUnit
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.List;
+import java.util.Objects;
+
+public class Practice {
+    static final long MAX = 99_999_999L;                          // 8 digits
+
+    static String timeoutHeader(long deadlineMs, long nowMs) {
+        long ms = deadlineMs - nowMs;
+        if (ms &lt;= 0) return null;                                 // already late: don't even send the call
+        String[] units = {"m", "S", "M", "H"};
+        long[] sizes = {1, 1_000, 60_000, 3_600_000};
+        for (int i = 0; i &lt; units.length; i++) {
+            long value = ms / sizes[i];                           // rounds down: never promise more time than we'll wait
+            if (value &lt;= MAX) return value + units[i];
+        }
+        throw new IllegalStateException("deadline too far away");
+    }
+
+    static long parseTimeout(String value) {
+        String digits = value.isEmpty() ? "" : value.substring(0, value.length() - 1);
+        if (digits.isEmpty() || digits.length() &gt; 8 || !digits.chars().allMatch(Character::isDigit))
+            throw new IllegalArgumentException("bad timeout value: " + value);
+        long nanosPerUnit = switch (value.charAt(value.length() - 1)) {
+            case 'H' -&gt; 3_600_000_000_000L;
+            case 'M' -&gt; 60_000_000_000L;
+            case 'S' -&gt; 1_000_000_000L;
+            case 'm' -&gt; 1_000_000L;
+            case 'u' -&gt; 1_000L;
+            case 'n' -&gt; 1L;
+            default -&gt; throw new IllegalArgumentException("bad timeout unit: " + value);
+        };
+        return Long.parseLong(digits) * nanosPerUnit;
+    }
+
+    // CHECKS
+    public static void main(String[] args) throws Exception {
+        check("milliseconds", "250m", () -&gt; timeoutHeader(1_250, 1_000));
+        check("deadline passed", null, () -&gt; timeoutHeader(1_000, 1_200));
+        check("exactly at the deadline", null, () -&gt; timeoutHeader(1_000, 1_000));
+        check("coarser unit, rounded down", "123456S", () -&gt; timeoutHeader(123_456_789, 0));
+        check("8 digits still fit", "99999999m", () -&gt; timeoutHeader(99_999_999, 0));
+        check("every unit parses", List.of(3_600_000_000_000L, 120_000_000_000L, 1_000_000_000L, 500_000_000L, 1_500_000L, 7L),
+                () -&gt; List.of(parseTimeout("1H"), parseTimeout("2M"), parseTimeout("1S"), parseTimeout("500m"), parseTimeout("1500u"), parseTimeout("7n")));
+        check("9 digits rejected", "rejected", () -&gt; rejects("123456789m"));
+        check("bad unit rejected", "rejected", () -&gt; rejects("10x"));
+        check("no digits rejected", "rejected", () -&gt; rejects("S"));
+    }
+
+    static String rejects(String value) {
+        try { parseTimeout(value); return "accepted"; } catch (IllegalArgumentException e) { return "rejected"; }
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> A timeout is relative, so each hop can convert "deadline minus now" into a header without the machines' clocks agreeing: gRPC "converts the deadline to a timeout from which the already elapsed time is already deducted". Rounding down means a server is never told it has more time than the client will actually wait.</p>
+<p><b>Common mistake.</b> Always sending milliseconds. A long deadline (a day is 86,400,000 ms) still fits, but anything past about 27.7 hours needs 9 digits, which the spec forbids, so a strict server rejects the call.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2 · gRPC semantics" data-answer="2">
+  <p class="q">Service A got a call with 800 ms left and spends 300 ms before calling B. What should A send B?</p>
+  <div class="opts"><button>A fresh timeout of 1000 ms</button><button>The client's absolute deadline as timestamp</button><button>A timeout of about 500 ms</button><button>No timeout, so B can finish</button></div>
+  <p class="why">Propagation passes on what's left: 800 − 300 = 500 ms, as a relative <code>grpc-timeout</code> so that clock differences between machines don't matter.</p>
+  <ol class="whyopts"><li>A fresh timeout outlives the client: B and anything after it keep working for nobody.</li><li>gRPC sends a relative timeout because two servers' clocks may disagree.</li><li>500 ms is exactly the client's remaining budget, minus what A already used.</li><li>Without a timeout, B could wait forever. That's the default the guide warns about.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2 · gRPC semantics" data-answer="0">
+  <p class="q">Which status code tells a client that retrying the same call, after a backoff, may succeed?</p>
+  <div class="opts"><button><code>UNAVAILABLE</code></button><button><code>INVALID_ARGUMENT</code></button><button><code>NOT_FOUND</code></button><button><code>FAILED_PRECONDITION</code></button></div>
+  <p class="why">"Use UNAVAILABLE if the client can retry just the failing call" (gRPC status codes), still only for idempotent operations.</p>
+  <ol class="whyopts"><li>A transient condition that "can be corrected by retrying with a backoff".</li><li>The arguments are wrong "regardless of the state of the system", so a retry fails the same way.</li><li>The entity isn't there. Asking again won't create it.</li><li>The docs say: don't retry "until the system state has been explicitly fixed".</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2 · gRPC semantics" data-answer="3">
+  <div class="q"><p>Java. Each hop passes on the remaining time. What does this print?</p>
+<pre><code class="language-java">import java.util.List;
+
+public class Remaining {
+    public static void main(String[] args) {
+        long deadline = 1_000;           // ms, set once by the client
+        long now = 0;
+        StringBuilder sent = new StringBuilder();
+        for (String hop : List.of("A", "B", "C")) {
+            now += 300;                  // each hop works 300 ms before calling the next
+            sent.append(hop).append('=').append(deadline - now).append(' ');
+        }
+        System.out.println(sent.toString().trim());
+    }
+}</code></pre></div>
+  <div class="opts"><button><code>A=1000 B=700 C=400</code></button><button><code>A=1000 B=1000 C=1000</code></button><button><code>A=700 B=700 C=700</code></button><button><code>A=700 B=400 C=100</code></button></div>
+  <p class="why"><code>now</code> grows by 300 before each send, so the hops see 1000 − 300, 1000 − 600 and 1000 − 900. The budget shrinks as the call travels.</p>
+  <ol class="whyopts"><li>That subtracts before adding: the code adds 300 to <code>now</code> before it computes the remainder.</li><li>That's per-hop timeouts: a fresh budget at every hop, which the code doesn't do.</li><li>That would need <code>now</code> to reset at each hop. It keeps accumulating.</li><li>300, 600 and 900 ms have passed at the three sends.</li></ol>
+</div>
+<div class="quiz" data-id="p2-4" data-group="Part 2 · gRPC semantics" data-answer="1">
+  <p class="q">Where does a gRPC server put the call's final status, even when it's OK?</p>
+  <div class="opts"><button>In the HTTP status line</button><button>In trailers after the messages</button><button>In the first response message</button><button>In a separate follow-up call</button></div>
+  <p class="why">"Status must be sent in Trailers even if the status code is OK" (gRPC over HTTP2). A streaming call only knows its outcome at the end, which is why trailers, and so HTTP/2, matter.</p>
+  <ol class="whyopts"><li>The HTTP status is <code>200</code> even for failed calls. The gRPC outcome lives elsewhere.</li><li><code>grpc-status</code> and <code>grpc-message</code> come in trailers, after the last message.</li><li>Messages carry application data only. A call may also fail before sending any.</li><li>The status belongs to the same stream. No second call is involved.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>GraphQL execution, N+1 and batching</h2><span class="t">~22 min</span></div>
+
+<h3>Resolvers, all the way down</h3>
+<p>A GraphQL server is surprisingly small at its core. "Each field on each type is backed by a resolver function that is written by the GraphQL server developer. When a field is executed, the corresponding resolver is called to produce the next value. If a field produces a scalar value like a string or number, then the execution completes. However, if a field produces an object value then the query will contain another selection of fields that apply to that object" (<a href="https://graphql.org/learn/execution/">GraphQL: Execution</a>). So executing <code>{ books { title author { name } } }</code> means: call <code>Query.books</code>, then for each book call <code>Book.title</code> and <code>Book.author</code>, then for each author call <code>Author.name</code>.</p>
+<p>That clean design has a cost graphql.org names directly: "a naive GraphQL service could be very 'chatty' or repeatedly load data from your databases". One query for the list, then one per item: <dfn>N+1</dfn>. The standard fix is "a batching technique, where multiple requests for data from a backend are collected over a short period and then dispatched in a single request … by using a tool like Facebook's DataLoader" (<a href="https://graphql.org/learn/performance/">GraphQL: Performance</a>). DataLoader's own README describes the trick: it "will coalesce all individual loads which occur within a single frame of execution (a single tick of the event loop) and then call your batch function with all requested keys" (<a href="https://github.com/graphql/dataloader">graphql/dataloader</a>).</p>
+<p>Here is all of it, with no library: a parser for names and braces, a breadth-first executor that resolves one level at a time, a fake database that records its SQL, and a <code>DataLoader</code> whose "tick" is one level of the query:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Gql.kt</figcaption>
+<pre><code class="language-kotlin">// A tiny GraphQL-style executor: a query parser, resolvers per field, the N+1 problem, and a DataLoader fix.
+data class Sel(val name: String, val children: List&lt;Sel&gt;)
+
+fun parse(query: String): Sel {                           // only names and braces: { books { title } }
+    val tokens = Regex("[{}]|\\w+").findAll(query).map { it.value }.toList()
+    var pos = 0
+    fun selections(): List&lt;Sel&gt; {
+        check(tokens[pos++] == "{")
+        val out = mutableListOf&lt;Sel&gt;()
+        while (tokens[pos] != "}") {
+            val name = tokens[pos++]
+            out += Sel(name, if (pos &lt; tokens.size &amp;&amp; tokens[pos] == "{") selections() else emptyList())
+        }
+        pos++
+        return out
+    }
+    return Sel("query", selections())
+}
+
+fun depth(s: Sel): Int = if (s.children.isEmpty()) 0 else 1 + s.children.maxOf { depth(it) }
+
+// ---- the "database" ----
+data class Book(val title: String, val authorId: Int)
+data class Author(val id: Int, val name: String)
+object Query
+
+val authors = mapOf(1 to Author(1, "Ursula K. Le Guin"), 2 to Author(2, "Frank Herbert"))
+val books = listOf(Book("A Wizard of Earthsea", 1), Book("Dune", 2), Book("The Dispossessed", 1))
+val sql = mutableListOf&lt;String&gt;()
+fun allBooks(): List&lt;Book&gt; { sql += "SELECT * FROM books"; return books }
+fun authorById(id: Int): Author? { sql += "SELECT * FROM authors WHERE id = $id"; return authors[id] }
+fun authorsByIds(ids: List&lt;Int&gt;): Map&lt;Int, Author&gt; { sql += "SELECT * FROM authors WHERE id IN (${ids.joinToString()})"; return ids.associateWith { authors.getValue(it) } }
+
+// ---- DataLoader: collect keys during one level ("tick"), fetch them in one batch ----
+class Later&lt;T&gt;(val get: () -&gt; T)
+
+class DataLoader&lt;K, V&gt;(private val batch: (List&lt;K&gt;) -&gt; Map&lt;K, V&gt;) {
+    private val queue = LinkedHashSet&lt;K&gt;()               // a set: the same key is fetched once
+    private val cache = HashMap&lt;K, V&gt;()
+    fun load(key: K): Later&lt;V?&gt; { if (key !in cache) queue += key; return Later { cache[key] } }
+    fun dispatch() { if (queue.isNotEmpty()) { cache += batch(queue.toList()); queue.clear() } }
+}
+
+// ---- the executor: breadth-first, one level at a time ----
+class Task(val parent: Any, val sel: Sel, val out: MutableMap&lt;String, Any?&gt;)
+
+fun execute(query: Sel, resolvers: Map&lt;String, (Any) -&gt; Any?&gt;, loaders: List&lt;DataLoader&lt;*, *&gt;&gt;): Map&lt;String, Any?&gt; {
+    val result = linkedMapOf&lt;String, Any?&gt;()
+    var level = query.children.map { Task(Query, it, result) }
+    while (level.isNotEmpty()) {
+        val raw = level.map { t -&gt; resolvers.getValue("${t.parent::class.simpleName}.${t.sel.name}")(t.parent) }
+        loaders.forEach { it.dispatch() }                // end of the tick: one batch per loader
+        val next = mutableListOf&lt;Task&gt;()
+        level.forEachIndexed { i, t -&gt;
+            val v = raw[i].let { if (it is Later&lt;*&gt;) it.get() else it }
+            t.out[t.sel.name] = shape(v, t.sel, next)
+        }
+        level = next
+    }
+    return result
+}
+
+fun shape(v: Any?, sel: Sel, next: MutableList&lt;Task&gt;): Any? = when {
+    sel.children.isEmpty() || v == null -&gt; v             // a scalar: execution ends here
+    v is List&lt;*&gt; -&gt; v.map { shape(it, sel, next) }
+    else -&gt; linkedMapOf&lt;String, Any?&gt;().also { m -&gt; sel.children.forEach { next += Task(v, it, m) } }
+}
+
+fun json(v: Any?): String = when (v) {
+    is Map&lt;*, *&gt; -&gt; v.entries.joinToString(",", "{", "}") { "\"${it.key}\":${json(it.value)}" }
+    is List&lt;*&gt; -&gt; v.joinToString(",", "[", "]") { json(it) }
+    is String -&gt; "\"$v\""
+    else -&gt; v.toString()
+}
+
+fun main() {
+    val common = mapOf&lt;String, (Any) -&gt; Any?&gt;(
+        "Query.books" to { _ -&gt; allBooks() },
+        "Book.title" to { b -&gt; (b as Book).title },
+        "Author.name" to { a -&gt; (a as Author).name },
+        "Author.books" to { a -&gt; books.filter { it.authorId == (a as Author).id } })
+    val query = parse("{ books { title author { name } } }")
+
+    sql.clear()
+    val naive = execute(query, common + ("Book.author" to { b -&gt; authorById((b as Book).authorId) }), emptyList())
+    println("naive resolvers: ${sql.size} queries"); sql.forEach { println("  $it") }
+
+    sql.clear()
+    val loader = DataLoader&lt;Int, Author&gt;(::authorsByIds)
+    val batched = execute(query, common + ("Book.author" to { b -&gt; loader.load((b as Book).authorId) }), listOf(loader))
+    println("with a DataLoader: ${sql.size} queries"); sql.forEach { println("  $it") }
+    println("same result: ${naive == batched}")
+    println(json(batched))
+
+    val evil = parse("{ books { author { books { author { books { title } } } } } }")
+    for (q in listOf(query, evil))                       // nesting depth = how many { levels
+        println("depth ${depth(q)}: " + if (depth(q) &gt; 4) "rejected before execution (limit 4)" else "allowed")
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Gql.java</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+// A tiny GraphQL-style executor: a query parser, resolvers per field, the N+1 problem, and a DataLoader fix.
+public class Gql {
+    record Sel(String name, List&lt;Sel&gt; children) {}
+
+    static Sel parse(String query) {                         // only names and braces: { books { title } }
+        List&lt;String&gt; tokens = new ArrayList&lt;&gt;();
+        Matcher m = Pattern.compile("[{}]|\\w+").matcher(query);
+        while (m.find()) tokens.add(m.group());
+        int[] pos = {0};
+        return new Sel("query", selections(tokens, pos));
+    }
+
+    static List&lt;Sel&gt; selections(List&lt;String&gt; tokens, int[] pos) {
+        if (!tokens.get(pos[0]++).equals("{")) throw new IllegalStateException("expected {");
+        List&lt;Sel&gt; out = new ArrayList&lt;&gt;();
+        while (!tokens.get(pos[0]).equals("}")) {
+            String name = tokens.get(pos[0]++);
+            boolean nested = pos[0] &lt; tokens.size() &amp;&amp; tokens.get(pos[0]).equals("{");
+            out.add(new Sel(name, nested ? selections(tokens, pos) : List.of()));
+        }
+        pos[0]++;
+        return out;
+    }
+
+    static int depth(Sel s) {
+        return s.children().isEmpty() ? 0 : 1 + s.children().stream().mapToInt(Gql::depth).max().getAsInt();
+    }
+
+    // ---- the "database" ----
+    record Book(String title, int authorId) {}
+    record Author(int id, String name) {}
+    static final class Query {}
+    static final Query QUERY = new Query();
+
+    static final Map&lt;Integer, Author&gt; AUTHORS = Map.of(1, new Author(1, "Ursula K. Le Guin"), 2, new Author(2, "Frank Herbert"));
+    static final List&lt;Book&gt; BOOKS = List.of(new Book("A Wizard of Earthsea", 1), new Book("Dune", 2), new Book("The Dispossessed", 1));
+    static final List&lt;String&gt; sql = new ArrayList&lt;&gt;();
+    static List&lt;Book&gt; allBooks() { sql.add("SELECT * FROM books"); return BOOKS; }
+    static Author authorById(int id) { sql.add("SELECT * FROM authors WHERE id = " + id); return AUTHORS.get(id); }
+    static Map&lt;Integer, Author&gt; authorsByIds(List&lt;Integer&gt; ids) {
+        sql.add("SELECT * FROM authors WHERE id IN (" + ids.stream().map(String::valueOf).collect(Collectors.joining(", ")) + ")");
+        Map&lt;Integer, Author&gt; found = new HashMap&lt;&gt;();
+        for (int id : ids) found.put(id, AUTHORS.get(id));
+        return found;
+    }
+
+    // ---- DataLoader: collect keys during one level ("tick"), fetch them in one batch ----
+    record Later(Supplier&lt;Object&gt; get) {}
+
+    static class DataLoader&lt;K, V&gt; {
+        private final Function&lt;List&lt;K&gt;, Map&lt;K, V&gt;&gt; batch;
+        private final LinkedHashSet&lt;K&gt; queue = new LinkedHashSet&lt;&gt;();   // a set: the same key is fetched once
+        private final Map&lt;K, V&gt; cache = new HashMap&lt;&gt;();
+        DataLoader(Function&lt;List&lt;K&gt;, Map&lt;K, V&gt;&gt; batch) { this.batch = batch; }
+        Later load(K key) { if (!cache.containsKey(key)) queue.add(key); return new Later(() -&gt; cache.get(key)); }
+        void dispatch() { if (!queue.isEmpty()) { cache.putAll(batch.apply(new ArrayList&lt;&gt;(queue))); queue.clear(); } }
+    }
+
+    // ---- the executor: breadth-first, one level at a time ----
+    record Task(Object parent, Sel sel, Map&lt;String, Object&gt; out) {}
+
+    static Map&lt;String, Object&gt; execute(Sel query, Map&lt;String, Function&lt;Object, Object&gt;&gt; resolvers, List&lt;DataLoader&lt;?, ?&gt;&gt; loaders) {
+        Map&lt;String, Object&gt; result = new LinkedHashMap&lt;&gt;();
+        List&lt;Task&gt; level = new ArrayList&lt;&gt;();
+        for (Sel s : query.children()) level.add(new Task(QUERY, s, result));
+        while (!level.isEmpty()) {
+            List&lt;Object&gt; raw = new ArrayList&lt;&gt;();
+            for (Task t : level) raw.add(resolvers.get(t.parent().getClass().getSimpleName() + "." + t.sel().name()).apply(t.parent()));
+            loaders.forEach(DataLoader::dispatch);               // end of the tick: one batch per loader
+            List&lt;Task&gt; next = new ArrayList&lt;&gt;();
+            for (int i = 0; i &lt; level.size(); i++) {
+                Object v = raw.get(i) instanceof Later later ? later.get().get() : raw.get(i);
+                level.get(i).out().put(level.get(i).sel().name(), shape(v, level.get(i).sel(), next));
+            }
+            level = next;
+        }
+        return result;
+    }
+
+    static Object shape(Object v, Sel sel, List&lt;Task&gt; next) {
+        if (sel.children().isEmpty() || v == null) return v;    // a scalar: execution ends here
+        if (v instanceof List&lt;?&gt; list) return list.stream().map(x -&gt; shape(x, sel, next)).toList();
+        Map&lt;String, Object&gt; m = new LinkedHashMap&lt;&gt;();
+        for (Sel child : sel.children()) next.add(new Task(v, child, m));
+        return m;
+    }
+
+    static String json(Object v) {
+        if (v instanceof Map&lt;?, ?&gt; m) return m.entrySet().stream().map(e -&gt; "\"" + e.getKey() + "\":" + json(e.getValue())).collect(Collectors.joining(",", "{", "}"));
+        if (v instanceof List&lt;?&gt; l) return l.stream().map(Gql::json).collect(Collectors.joining(",", "[", "]"));
+        if (v instanceof String s) return "\"" + s + "\"";
+        return String.valueOf(v);
+    }
+
+    public static void main(String[] args) {
+        Map&lt;String, Function&lt;Object, Object&gt;&gt; common = new HashMap&lt;&gt;(Map.of(
+                "Query.books", q -&gt; allBooks(),
+                "Book.title", b -&gt; ((Book) b).title(),
+                "Author.name", a -&gt; ((Author) a).name(),
+                "Author.books", a -&gt; BOOKS.stream().filter(b -&gt; b.authorId() == ((Author) a).id()).toList()));
+        Sel query = parse("{ books { title author { name } } }");
+
+        sql.clear();
+        Map&lt;String, Function&lt;Object, Object&gt;&gt; naiveResolvers = new HashMap&lt;&gt;(common);
+        naiveResolvers.put("Book.author", b -&gt; authorById(((Book) b).authorId()));
+        Map&lt;String, Object&gt; naive = execute(query, naiveResolvers, List.of());
+        System.out.println("naive resolvers: " + sql.size() + " queries");
+        sql.forEach(s -&gt; System.out.println("  " + s));
+
+        sql.clear();
+        DataLoader&lt;Integer, Author&gt; loader = new DataLoader&lt;&gt;(Gql::authorsByIds);
+        Map&lt;String, Function&lt;Object, Object&gt;&gt; batchedResolvers = new HashMap&lt;&gt;(common);
+        batchedResolvers.put("Book.author", b -&gt; loader.load(((Book) b).authorId()));
+        Map&lt;String, Object&gt; batched = execute(query, batchedResolvers, List.of(loader));
+        System.out.println("with a DataLoader: " + sql.size() + " queries");
+        sql.forEach(s -&gt; System.out.println("  " + s));
+        System.out.println("same result: " + naive.equals(batched));
+        System.out.println(json(batched));
+
+        Sel evil = parse("{ books { author { books { author { books { title } } } } } }");
+        for (Sel q : List.of(query, evil))                       // nesting depth = how many { levels
+            System.out.println("depth " + depth(q) + ": " + (depth(q) &gt; 4 ? "rejected before execution (limit 4)" : "allowed"));
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">naive resolvers: 4 queries
+  SELECT * FROM books
+  SELECT * FROM authors WHERE id = 1
+  SELECT * FROM authors WHERE id = 2
+  SELECT * FROM authors WHERE id = 1
+with a DataLoader: 2 queries
+  SELECT * FROM books
+  SELECT * FROM authors WHERE id IN (1, 2)
+same result: true
+{"books":[{"title":"A Wizard of Earthsea","author":{"name":"Ursula K. Le Guin"}},{"title":"Dune","author":{"name":"Frank Herbert"}},{"title":"The Dispossessed","author":{"name":"Ursula K. Le Guin"}}]}
+depth 3: allowed
+depth 6: rejected before execution (limit 4)</pre>
+<p>(Both languages print exactly this.) What changed between the two runs is <em>one resolver</em>:</p>
+<ul>
+  <li><b>Naive</b>: <code>Book.author</code> queries the database directly. Three books, three author queries, and author 1 is fetched twice. With 100 books, that's 101 queries for one screen. L34 shows the same shape in SQL.</li>
+  <li><b>Batched</b>: <code>Book.author</code> only calls <code>loader.load(id)</code>, which records the key and returns a promise (<code>Later</code>). The executor resolves a whole level first, calls <code>dispatch()</code> once ("end of the tick"), and only then reads the values. The <code>LinkedHashSet</code> queue removes the duplicate, so it's one <code>IN (1, 2)</code> query, whatever the number of books.</li>
+  <li><b>Breadth-first is what makes batching possible.</b> A depth-first executor would need the first author before it even looked at the second book. Real servers get the same effect from asynchronous resolvers and an event loop; the shape is the same.</li>
+</ul>
+
+<h3>Query cost limits</h3>
+<p>Batching makes each level cheap, but a client chooses the levels. "It's a good idea to limit the maximum depth of fields that a single operation can have", and "since nesting list fields can result in exponential increases to the amount of data returned, it's recommended to apply a separate smaller limit to how deeply lists can be nested" (<a href="https://graphql.org/learn/security/">GraphQL: Security</a>). The last line above rejects a six-level <code>books → author → books → …</code> query before a single resolver runs. A depth limit is blunt, though: a shallow query over two big lists can still be enormous. <dfn>Query complexity analysis</dfn> gives each field a weight and multiplies by list sizes; "If the combination of fields included in a request exceeds a maximum allowable cost per request, you may choose to reject the request outright". That's this part's practice.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li>Resolvers are lambdas in a <code>Map&lt;String, (Any) -&gt; Any?&gt;</code>, and <code>common + ("Book.author" to { … })</code> builds a new map with one resolver swapped. Java needs a mutable <code>HashMap</code> copy and a <code>put</code>.</li>
+    <li><code>t.parent::class.simpleName</code> and a <code>when</code> with <code>is</code> checks shape results; Java uses <code>getClass().getSimpleName()</code> and pattern-matching <code>instanceof</code> (JEP 394), which reads almost the same.</li>
+    <li><code>joinToString(",", "{", "}")</code> builds the JSON in one call per level, where Java uses <code>Collectors.joining</code>. The executor's logic is identical in both.</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: a second list, a second loader</div>
+  <p>Add <code>Review(book, stars)</code> data and a <code>Book.reviews</code> list field. Write a naive resolver and a batched one with its own <code>DataLoader</code> keyed by title, then run <code>{ books { title author { name } reviews { stars } } }</code> both ways. How many queries does each make? Do the two loaders need separate ticks?</p>
+  <details class="solution"><summary>Reference solutions and output</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · Ex3.kt</figcaption>
+<pre><code class="language-kotlin">// Exercise: Gql plus a second list field, reviews, and a second DataLoader.
+data class Sel(val name: String, val children: List&lt;Sel&gt;)
+
+fun parse(query: String): Sel {                           // only names and braces: { books { title } }
+    val tokens = Regex("[{}]|\\w+").findAll(query).map { it.value }.toList()
+    var pos = 0
+    fun selections(): List&lt;Sel&gt; {
+        check(tokens[pos++] == "{")
+        val out = mutableListOf&lt;Sel&gt;()
+        while (tokens[pos] != "}") {
+            val name = tokens[pos++]
+            out += Sel(name, if (pos &lt; tokens.size &amp;&amp; tokens[pos] == "{") selections() else emptyList())
+        }
+        pos++
+        return out
+    }
+    return Sel("query", selections())
+}
+
+fun depth(s: Sel): Int = if (s.children.isEmpty()) 0 else 1 + s.children.maxOf { depth(it) }
+
+// ---- the "database" ----
+data class Book(val title: String, val authorId: Int)
+data class Author(val id: Int, val name: String)
+object Query
+
+val authors = mapOf(1 to Author(1, "Ursula K. Le Guin"), 2 to Author(2, "Frank Herbert"))
+val books = listOf(Book("A Wizard of Earthsea", 1), Book("Dune", 2), Book("The Dispossessed", 1))
+val sql = mutableListOf&lt;String&gt;()
+fun allBooks(): List&lt;Book&gt; { sql += "SELECT * FROM books"; return books }
+fun authorById(id: Int): Author? { sql += "SELECT * FROM authors WHERE id = $id"; return authors[id] }
+data class Review(val book: String, val stars: Int)
+val reviews = listOf(Review("Dune", 5), Review("Dune", 4), Review("The Dispossessed", 5))
+fun reviewsFor(title: String): List&lt;Review&gt; { sql += "SELECT * FROM reviews WHERE book = '$title'"; return reviews.filter { it.book == title } }
+fun reviewsForAll(titles: List&lt;String&gt;): Map&lt;String, List&lt;Review&gt;&gt; {
+    sql += "SELECT * FROM reviews WHERE book IN (${titles.joinToString { "'$it'" }})"
+    return titles.associateWith { t -&gt; reviews.filter { it.book == t } }
+}
+fun authorsByIds(ids: List&lt;Int&gt;): Map&lt;Int, Author&gt; { sql += "SELECT * FROM authors WHERE id IN (${ids.joinToString()})"; return ids.associateWith { authors.getValue(it) } }
+
+// ---- DataLoader: collect keys during one level ("tick"), fetch them in one batch ----
+class Later&lt;T&gt;(val get: () -&gt; T)
+
+class DataLoader&lt;K, V&gt;(private val batch: (List&lt;K&gt;) -&gt; Map&lt;K, V&gt;) {
+    private val queue = LinkedHashSet&lt;K&gt;()               // a set: the same key is fetched once
+    private val cache = HashMap&lt;K, V&gt;()
+    fun load(key: K): Later&lt;V?&gt; { if (key !in cache) queue += key; return Later { cache[key] } }
+    fun dispatch() { if (queue.isNotEmpty()) { cache += batch(queue.toList()); queue.clear() } }
+}
+
+// ---- the executor: breadth-first, one level at a time ----
+class Task(val parent: Any, val sel: Sel, val out: MutableMap&lt;String, Any?&gt;)
+
+fun execute(query: Sel, resolvers: Map&lt;String, (Any) -&gt; Any?&gt;, loaders: List&lt;DataLoader&lt;*, *&gt;&gt;): Map&lt;String, Any?&gt; {
+    val result = linkedMapOf&lt;String, Any?&gt;()
+    var level = query.children.map { Task(Query, it, result) }
+    while (level.isNotEmpty()) {
+        val raw = level.map { t -&gt; resolvers.getValue("${t.parent::class.simpleName}.${t.sel.name}")(t.parent) }
+        loaders.forEach { it.dispatch() }                // end of the tick: one batch per loader
+        val next = mutableListOf&lt;Task&gt;()
+        level.forEachIndexed { i, t -&gt;
+            val v = raw[i].let { if (it is Later&lt;*&gt;) it.get() else it }
+            t.out[t.sel.name] = shape(v, t.sel, next)
+        }
+        level = next
+    }
+    return result
+}
+
+fun shape(v: Any?, sel: Sel, next: MutableList&lt;Task&gt;): Any? = when {
+    sel.children.isEmpty() || v == null -&gt; v             // a scalar: execution ends here
+    v is List&lt;*&gt; -&gt; v.map { shape(it, sel, next) }
+    else -&gt; linkedMapOf&lt;String, Any?&gt;().also { m -&gt; sel.children.forEach { next += Task(v, it, m) } }
+}
+
+fun json(v: Any?): String = when (v) {
+    is Map&lt;*, *&gt; -&gt; v.entries.joinToString(",", "{", "}") { "\"${it.key}\":${json(it.value)}" }
+    is List&lt;*&gt; -&gt; v.joinToString(",", "[", "]") { json(it) }
+    is String -&gt; "\"$v\""
+    else -&gt; v.toString()
+}
+
+fun main() {
+    val common = mapOf&lt;String, (Any) -&gt; Any?&gt;(
+        "Query.books" to { _ -&gt; allBooks() },
+        "Book.title" to { b -&gt; (b as Book).title },
+        "Author.name" to { a -&gt; (a as Author).name },
+        "Review.stars" to { r -&gt; (r as Review).stars })
+    val query = parse("{ books { title author { name } reviews { stars } } }")
+
+    sql.clear()
+    val naive = execute(query, common + mapOf(
+        "Book.author" to { b -&gt; authorById((b as Book).authorId) },
+        "Book.reviews" to { b -&gt; reviewsFor((b as Book).title) }), emptyList())
+    println("naive resolvers: ${sql.size} queries")
+
+    sql.clear()
+    val authorLoader = DataLoader&lt;Int, Author&gt;(::authorsByIds)
+    val reviewLoader = DataLoader&lt;String, List&lt;Review&gt;&gt;(::reviewsForAll)
+    val batched = execute(query, common + mapOf(
+        "Book.author" to { b -&gt; authorLoader.load((b as Book).authorId) },
+        "Book.reviews" to { b -&gt; reviewLoader.load((b as Book).title) }), listOf(authorLoader, reviewLoader))
+    println("with two DataLoaders: ${sql.size} queries"); sql.forEach { println("  $it") }
+    println("same result: ${naive == batched}")
+    println(json(batched))
+}</code></pre></figure>
+      <figure class="java"><figcaption>JAVA · Ex3.java</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+// Exercise: Gql plus a second list field, reviews, and a second DataLoader.
+public class Ex3 {
+    record Sel(String name, List&lt;Sel&gt; children) {}
+
+    static Sel parse(String query) {                         // only names and braces: { books { title } }
+        List&lt;String&gt; tokens = new ArrayList&lt;&gt;();
+        Matcher m = Pattern.compile("[{}]|\\w+").matcher(query);
+        while (m.find()) tokens.add(m.group());
+        int[] pos = {0};
+        return new Sel("query", selections(tokens, pos));
+    }
+
+    static List&lt;Sel&gt; selections(List&lt;String&gt; tokens, int[] pos) {
+        if (!tokens.get(pos[0]++).equals("{")) throw new IllegalStateException("expected {");
+        List&lt;Sel&gt; out = new ArrayList&lt;&gt;();
+        while (!tokens.get(pos[0]).equals("}")) {
+            String name = tokens.get(pos[0]++);
+            boolean nested = pos[0] &lt; tokens.size() &amp;&amp; tokens.get(pos[0]).equals("{");
+            out.add(new Sel(name, nested ? selections(tokens, pos) : List.of()));
+        }
+        pos[0]++;
+        return out;
+    }
+
+    static int depth(Sel s) {
+        return s.children().isEmpty() ? 0 : 1 + s.children().stream().mapToInt(Ex3::depth).max().getAsInt();
+    }
+
+    // ---- the "database" ----
+    record Book(String title, int authorId) {}
+    record Author(int id, String name) {}
+    static final class Query {}
+    static final Query QUERY = new Query();
+
+    static final Map&lt;Integer, Author&gt; AUTHORS = Map.of(1, new Author(1, "Ursula K. Le Guin"), 2, new Author(2, "Frank Herbert"));
+    static final List&lt;Book&gt; BOOKS = List.of(new Book("A Wizard of Earthsea", 1), new Book("Dune", 2), new Book("The Dispossessed", 1));
+    static final List&lt;String&gt; sql = new ArrayList&lt;&gt;();
+    static List&lt;Book&gt; allBooks() { sql.add("SELECT * FROM books"); return BOOKS; }
+    static Author authorById(int id) { sql.add("SELECT * FROM authors WHERE id = " + id); return AUTHORS.get(id); }
+    record Review(String book, int stars) {}
+    static final List&lt;Review&gt; REVIEWS = List.of(new Review("Dune", 5), new Review("Dune", 4), new Review("The Dispossessed", 5));
+    static List&lt;Review&gt; reviewsFor(String title) {
+        sql.add("SELECT * FROM reviews WHERE book = '" + title + "'");
+        return REVIEWS.stream().filter(r -&gt; r.book().equals(title)).toList();
+    }
+    static Map&lt;String, List&lt;Review&gt;&gt; reviewsForAll(List&lt;String&gt; titles) {
+        sql.add("SELECT * FROM reviews WHERE book IN (" + titles.stream().map(t -&gt; "'" + t + "'").collect(Collectors.joining(", ")) + ")");
+        Map&lt;String, List&lt;Review&gt;&gt; found = new HashMap&lt;&gt;();
+        for (String t : titles) found.put(t, REVIEWS.stream().filter(r -&gt; r.book().equals(t)).toList());
+        return found;
+    }
+    static Map&lt;Integer, Author&gt; authorsByIds(List&lt;Integer&gt; ids) {
+        sql.add("SELECT * FROM authors WHERE id IN (" + ids.stream().map(String::valueOf).collect(Collectors.joining(", ")) + ")");
+        Map&lt;Integer, Author&gt; found = new HashMap&lt;&gt;();
+        for (int id : ids) found.put(id, AUTHORS.get(id));
+        return found;
+    }
+
+    // ---- DataLoader: collect keys during one level ("tick"), fetch them in one batch ----
+    record Later(Supplier&lt;Object&gt; get) {}
+
+    static class DataLoader&lt;K, V&gt; {
+        private final Function&lt;List&lt;K&gt;, Map&lt;K, V&gt;&gt; batch;
+        private final LinkedHashSet&lt;K&gt; queue = new LinkedHashSet&lt;&gt;();   // a set: the same key is fetched once
+        private final Map&lt;K, V&gt; cache = new HashMap&lt;&gt;();
+        DataLoader(Function&lt;List&lt;K&gt;, Map&lt;K, V&gt;&gt; batch) { this.batch = batch; }
+        Later load(K key) { if (!cache.containsKey(key)) queue.add(key); return new Later(() -&gt; cache.get(key)); }
+        void dispatch() { if (!queue.isEmpty()) { cache.putAll(batch.apply(new ArrayList&lt;&gt;(queue))); queue.clear(); } }
+    }
+
+    // ---- the executor: breadth-first, one level at a time ----
+    record Task(Object parent, Sel sel, Map&lt;String, Object&gt; out) {}
+
+    static Map&lt;String, Object&gt; execute(Sel query, Map&lt;String, Function&lt;Object, Object&gt;&gt; resolvers, List&lt;DataLoader&lt;?, ?&gt;&gt; loaders) {
+        Map&lt;String, Object&gt; result = new LinkedHashMap&lt;&gt;();
+        List&lt;Task&gt; level = new ArrayList&lt;&gt;();
+        for (Sel s : query.children()) level.add(new Task(QUERY, s, result));
+        while (!level.isEmpty()) {
+            List&lt;Object&gt; raw = new ArrayList&lt;&gt;();
+            for (Task t : level) raw.add(resolvers.get(t.parent().getClass().getSimpleName() + "." + t.sel().name()).apply(t.parent()));
+            loaders.forEach(DataLoader::dispatch);               // end of the tick: one batch per loader
+            List&lt;Task&gt; next = new ArrayList&lt;&gt;();
+            for (int i = 0; i &lt; level.size(); i++) {
+                Object v = raw.get(i) instanceof Later later ? later.get().get() : raw.get(i);
+                level.get(i).out().put(level.get(i).sel().name(), shape(v, level.get(i).sel(), next));
+            }
+            level = next;
+        }
+        return result;
+    }
+
+    static Object shape(Object v, Sel sel, List&lt;Task&gt; next) {
+        if (sel.children().isEmpty() || v == null) return v;    // a scalar: execution ends here
+        if (v instanceof List&lt;?&gt; list) return list.stream().map(x -&gt; shape(x, sel, next)).toList();
+        Map&lt;String, Object&gt; m = new LinkedHashMap&lt;&gt;();
+        for (Sel child : sel.children()) next.add(new Task(v, child, m));
+        return m;
+    }
+
+    static String json(Object v) {
+        if (v instanceof Map&lt;?, ?&gt; m) return m.entrySet().stream().map(e -&gt; "\"" + e.getKey() + "\":" + json(e.getValue())).collect(Collectors.joining(",", "{", "}"));
+        if (v instanceof List&lt;?&gt; l) return l.stream().map(Ex3::json).collect(Collectors.joining(",", "[", "]"));
+        if (v instanceof String s) return "\"" + s + "\"";
+        return String.valueOf(v);
+    }
+
+    public static void main(String[] args) {
+        Map&lt;String, Function&lt;Object, Object&gt;&gt; common = new HashMap&lt;&gt;(Map.of(
+                "Query.books", q -&gt; allBooks(),
+                "Book.title", b -&gt; ((Book) b).title(),
+                "Author.name", a -&gt; ((Author) a).name(),
+                "Review.stars", r -&gt; ((Review) r).stars()));
+        Sel query = parse("{ books { title author { name } reviews { stars } } }");
+
+        sql.clear();
+        Map&lt;String, Function&lt;Object, Object&gt;&gt; naiveResolvers = new HashMap&lt;&gt;(common);
+        naiveResolvers.put("Book.author", b -&gt; authorById(((Book) b).authorId()));
+        naiveResolvers.put("Book.reviews", b -&gt; reviewsFor(((Book) b).title()));
+        Map&lt;String, Object&gt; naive = execute(query, naiveResolvers, List.of());
+        System.out.println("naive resolvers: " + sql.size() + " queries");
+
+        sql.clear();
+        DataLoader&lt;Integer, Author&gt; authorLoader = new DataLoader&lt;&gt;(Ex3::authorsByIds);
+        DataLoader&lt;String, List&lt;Review&gt;&gt; reviewLoader = new DataLoader&lt;&gt;(Ex3::reviewsForAll);
+        Map&lt;String, Function&lt;Object, Object&gt;&gt; batchedResolvers = new HashMap&lt;&gt;(common);
+        batchedResolvers.put("Book.author", b -&gt; authorLoader.load(((Book) b).authorId()));
+        batchedResolvers.put("Book.reviews", b -&gt; reviewLoader.load(((Book) b).title()));
+        Map&lt;String, Object&gt; batched = execute(query, batchedResolvers, List.of(authorLoader, reviewLoader));
+        System.out.println("with two DataLoaders: " + sql.size() + " queries");
+        sql.forEach(s -&gt; System.out.println("  " + s));
+        System.out.println("same result: " + naive.equals(batched));
+        System.out.println(json(batched));
+    }
+}</code></pre></figure>
+    </div>
+<pre class="out">naive resolvers: 7 queries
+with two DataLoaders: 3 queries
+  SELECT * FROM books
+  SELECT * FROM authors WHERE id IN (1, 2)
+  SELECT * FROM reviews WHERE book IN ('A Wizard of Earthsea', 'Dune', 'The Dispossessed')
+same result: true
+{"books":[{"title":"A Wizard of Earthsea","author":{"name":"Ursula K. Le Guin"},"reviews":[]},{"title":"Dune","author":{"name":"Frank Herbert"},"reviews":[{"stars":5},{"stars":4}]},{"title":"The Dispossessed","author":{"name":"Ursula K. Le Guin"},"reviews":[{"stars":5}]}]}</pre>
+    <p>Naive: 1 + 3 + 3 = 7, growing as 2N + 1. Batched: 3, one per level-and-loader, whatever N is. Both loaders fill up during the same level and dispatch at the same tick. Note that the batch function must return an empty list for a book with no reviews, or the resolver gets <code>null</code> instead of <code>[]</code>.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p3">
+  <div class="label">Practice · Price a query before you run it</div>
+<p>A depth limit stops deep queries, but a shallow query over big lists can still be huge. Write a <b>query cost</b> estimate, as in GraphQL's query complexity analysis. <code>parse</code> is given.</p>
+<ul>
+  <li>A field costs <code>1 + cost of its own selection</code>, multiplied by <code>listSize[field]</code> if the field is a list (its maximum page size), otherwise by 1.</li>
+  <li>The cost of a selection is the sum of its fields' costs. The query's cost is the cost of the outer selection.</li>
+  <li><code>allowed(query, listSize, limit)</code> is true when the cost is at most <code>limit</code>.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">data class Sel(val name: String, val children: List&lt;Sel&gt;)
+
+fun parse(query: String): Sel {                           // given: names and braces only
+    val tokens = Regex("[{}]|\\w+").findAll(query).map { it.value }.toList()
+    var pos = 0
+    fun selections(): List&lt;Sel&gt; {
+        check(tokens[pos++] == "{")
+        val out = mutableListOf&lt;Sel&gt;()
+        while (tokens[pos] != "}") {
+            val name = tokens[pos++]
+            out += Sel(name, if (pos &lt; tokens.size &amp;&amp; tokens[pos] == "{") selections() else emptyList())
+        }
+        pos++
+        return out
+    }
+    return Sel("query", selections())
+}
+
+fun cost(sel: Sel, listSize: Map&lt;String, Int&gt;): Int =
+    TODO("sum over sel.children of (1 + cost(child)) * (listSize[child.name] ?: 1)")
+
+fun allowed(query: Sel, listSize: Map&lt;String, Int&gt;, limit: Int): Boolean = TODO("cost at most limit")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CostTest {
+    @Test fun `each scalar field costs one`() {
+        assertEquals(2, cost(parse("{ title year }"), emptyMap()))
+    }
+
+    @Test fun `an object field costs itself plus its selection`() {
+        assertEquals(4, cost(parse("{ book { title author { name } } }"), emptyMap()))
+    }
+
+    @Test fun `a list multiplies everything beneath it`() {
+        assertEquals(40, cost(parse("{ books { title author { name } } }"), mapOf("books" to 10)))
+    }
+
+    @Test fun `nested lists multiply together`() {
+        val q = parse("{ authors { books { title } } }")
+        assertEquals("10 authors x (1 + 20 books x 2)", 410, cost(q, mapOf("authors" to 10, "books" to 20)))
+    }
+
+    @Test fun `allowed compares the cost with the limit`() {
+        val q = parse("{ authors { books { title } } }")
+        val sizes = mapOf("authors" to 10, "books" to 20)
+        assertTrue(allowed(q, sizes, 410))
+        assertFalse(allowed(q, sizes, 409))
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class Practice {
+    record Sel(String name, List&lt;Sel&gt; children) {}
+
+    static Sel parse(String query) {                         // given: names and braces only
+        List&lt;String&gt; tokens = new ArrayList&lt;&gt;();
+        Matcher m = Pattern.compile("[{}]|\\w+").matcher(query);
+        while (m.find()) tokens.add(m.group());
+        return new Sel("query", selections(tokens, new int[]{0}));
+    }
+
+    static List&lt;Sel&gt; selections(List&lt;String&gt; tokens, int[] pos) {
+        if (!tokens.get(pos[0]++).equals("{")) throw new IllegalStateException("expected {");
+        List&lt;Sel&gt; out = new ArrayList&lt;&gt;();
+        while (!tokens.get(pos[0]).equals("}")) {
+            String name = tokens.get(pos[0]++);
+            boolean nested = pos[0] &lt; tokens.size() &amp;&amp; tokens.get(pos[0]).equals("{");
+            out.add(new Sel(name, nested ? selections(tokens, pos) : List.of()));
+        }
+        pos[0]++;
+        return out;
+    }
+
+    static int cost(Sel sel, Map&lt;String, Integer&gt; listSize) {
+        throw new UnsupportedOperationException("TODO: sum over children of (1 + cost(child)) * listSize.getOrDefault(name, 1)");
+    }
+
+    static boolean allowed(Sel query, Map&lt;String, Integer&gt; listSize, int limit) {
+        throw new UnsupportedOperationException("TODO: cost at most limit");
+    }
+
+    // CHECKS
+    public static void main(String[] args) throws Exception {
+        check("scalars cost one", 2, () -&gt; cost(parse("{ title year }"), Map.of()));
+        check("object plus selection", 4, () -&gt; cost(parse("{ book { title author { name } } }"), Map.of()));
+        check("a list multiplies", 40, () -&gt; cost(parse("{ books { title author { name } } }"), Map.of("books", 10)));
+        check("nested lists multiply", 410, () -&gt; cost(parse("{ authors { books { title } } }"), Map.of("authors", 10, "books", 20)));
+        check("allowed at the limit", true, () -&gt; allowed(parse("{ authors { books { title } } }"), Map.of("authors", 10, "books", 20), 410));
+        check("rejected over the limit", false, () -&gt; allowed(parse("{ authors { books { title } } }"), Map.of("authors", 10, "books", 20), 409));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>It's recursive, like L18's tree functions: the cost of a selection is a sum over its children, and each child's cost needs the cost of <em>its</em> selection. A scalar has no children, so its own selection costs 0 and the field costs 1.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>For each child: <code>(1 + cost(child, listSize))</code> is one element of it, field included. Multiply that by <code>listSize[child.name] ?: 1</code>, then add the children up with <code>sumOf</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>Check a case by hand: <code>{ books { title author { name } } }</code> with 10 books: one book costs 1 + (title 1 + author 2) = 4, times 10 is 40. In Java, loop over <code>sel.children()</code>, use <code>listSize.getOrDefault(child.name(), 1)</code>, and accumulate an <code>int</code>.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">data class Sel(val name: String, val children: List&lt;Sel&gt;)
+
+fun parse(query: String): Sel {                           // given: names and braces only
+    val tokens = Regex("[{}]|\\w+").findAll(query).map { it.value }.toList()
+    var pos = 0
+    fun selections(): List&lt;Sel&gt; {
+        check(tokens[pos++] == "{")
+        val out = mutableListOf&lt;Sel&gt;()
+        while (tokens[pos] != "}") {
+            val name = tokens[pos++]
+            out += Sel(name, if (pos &lt; tokens.size &amp;&amp; tokens[pos] == "{") selections() else emptyList())
+        }
+        pos++
+        return out
+    }
+    return Sel("query", selections())
+}
+
+fun cost(sel: Sel, listSize: Map&lt;String, Int&gt;): Int =
+    sel.children.sumOf { (1 + cost(it, listSize)) * (listSize[it.name] ?: 1) }   // a list pays per element
+
+fun allowed(query: Sel, listSize: Map&lt;String, Int&gt;, limit: Int): Boolean = cost(query, listSize) &lt;= limit</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class Practice {
+    record Sel(String name, List&lt;Sel&gt; children) {}
+
+    static Sel parse(String query) {                         // given: names and braces only
+        List&lt;String&gt; tokens = new ArrayList&lt;&gt;();
+        Matcher m = Pattern.compile("[{}]|\\w+").matcher(query);
+        while (m.find()) tokens.add(m.group());
+        return new Sel("query", selections(tokens, new int[]{0}));
+    }
+
+    static List&lt;Sel&gt; selections(List&lt;String&gt; tokens, int[] pos) {
+        if (!tokens.get(pos[0]++).equals("{")) throw new IllegalStateException("expected {");
+        List&lt;Sel&gt; out = new ArrayList&lt;&gt;();
+        while (!tokens.get(pos[0]).equals("}")) {
+            String name = tokens.get(pos[0]++);
+            boolean nested = pos[0] &lt; tokens.size() &amp;&amp; tokens.get(pos[0]).equals("{");
+            out.add(new Sel(name, nested ? selections(tokens, pos) : List.of()));
+        }
+        pos[0]++;
+        return out;
+    }
+
+    static int cost(Sel sel, Map&lt;String, Integer&gt; listSize) {
+        int total = 0;
+        for (Sel child : sel.children())
+            total += (1 + cost(child, listSize)) * listSize.getOrDefault(child.name(), 1);   // a list pays per element
+        return total;
+    }
+
+    static boolean allowed(Sel query, Map&lt;String, Integer&gt; listSize, int limit) {
+        return cost(query, listSize) &lt;= limit;
+    }
+
+    // CHECKS
+    public static void main(String[] args) throws Exception {
+        check("scalars cost one", 2, () -&gt; cost(parse("{ title year }"), Map.of()));
+        check("object plus selection", 4, () -&gt; cost(parse("{ book { title author { name } } }"), Map.of()));
+        check("a list multiplies", 40, () -&gt; cost(parse("{ books { title author { name } } }"), Map.of("books", 10)));
+        check("nested lists multiply", 410, () -&gt; cost(parse("{ authors { books { title } } }"), Map.of("authors", 10, "books", 20)));
+        check("allowed at the limit", true, () -&gt; allowed(parse("{ authors { books { title } } }"), Map.of("authors", 10, "books", 20), 410));
+        check("rejected over the limit", false, () -&gt; allowed(parse("{ authors { books { title } } }"), Map.of("authors", 10, "books", 20), 409));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> Every element of a list repeats the whole selection under it, so a list field multiplies its entire subtree, and two nested lists multiply together: 10 authors × 20 books already prices at 410 before anything runs. That's why graphql.org recommends a separate, smaller limit for nested lists, and why servers cap page sizes: the estimate only works if <code>listSize</code> is a real upper bound.</p>
+<p><b>Common mistake.</b> Multiplying only the selection and not the field itself, <code>1 + cost × size</code>. Each of the 10 book objects is itself a resolved value, so the 1 belongs inside the multiplication.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3 · GraphQL execution" data-answer="1">
+  <p class="q">A query lists 50 posts, each with its author, and every resolver hits the database directly. How many queries run?</p>
+  <div class="opts"><button>Exactly one, as a SQL join</button><button>51: one, then one per post</button><button>Two: the posts, then all authors</button><button>50: one per post, nothing else</button></div>
+  <p class="why">One query for the list, then <code>Post.author</code> runs once per post: N+1 = 51. Batching brings it down to two.</p>
+  <ol class="whyopts"><li>Resolvers run independently, so nothing builds a join unless you write one.</li><li>The list costs one query and each of the 50 author resolvers costs another.</li><li>That's the batched result, with a DataLoader collecting the author keys.</li><li>The list itself needs a query too: that's the "+1".</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3 · GraphQL execution" data-answer="3">
+  <p class="q">What does a DataLoader's <code>load(key)</code> do the moment a resolver calls it?</p>
+  <div class="opts"><button>Runs a query for that key</button><button>Blocks until the whole batch completes</button><button>Clears the cache for that key</button><button>Records the key, returns a promise</button></div>
+  <p class="why">Loads are collected during the tick and fetched in one batch at the end; the promise is fulfilled after <code>dispatch</code> (in <code>Gql</code>, <code>Later.get()</code>).</p>
+  <ol class="whyopts"><li>Querying per key would be the N+1 problem all over again.</li><li>Blocking would stop the other resolvers from adding their keys to the batch.</li><li>The cache is what makes a repeated key free. <code>load</code> reads it, never clears it.</li><li>It queues the key and hands back a value to be filled in after the batch runs.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3 · GraphQL execution" data-answer="2">
+  <div class="q"><p>Kotlin. Books by authors 1, 2, 1 and 3. What does this print?</p>
+<pre><code class="language-kotlin">var queries = 0
+
+fun author(id: Int): String { queries++; return "a$id" }
+
+fun main() {
+    val books = listOf(1, 2, 1, 3)              // the author id of each book
+    val names = books.map { author(it) }
+    val unique = books.distinct().associateWith { author(it) }
+    println("$queries ${names.size} ${unique.size}")
+}</code></pre></div>
+  <div class="opts"><button><code>4 4 3</code></button><button><code>3 4 3</code></button><button><code>7 4 3</code></button><button><code>7 4 4</code></button></div>
+  <p class="why"><code>map</code> calls <code>author</code> for every book: 4 queries. <code>distinct()</code> leaves 3 ids, and <code>associateWith</code> calls it 3 more times: 7 in total. <code>names</code> has 4 entries, <code>unique</code> has 3 keys. Deduplicating keys is half of what a DataLoader saves.</p>
+  <ol class="whyopts"><li>That counts only the first pass. The <code>associateWith</code> line queries again.</li><li>That counts only the deduplicated pass. <code>map</code> queried once per book first.</li><li>4 queries plus 3 queries, 4 names, 3 unique authors.</li><li>A map from <code>associateWith</code> has one key per distinct id: 3, not 4.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p4" data-title="Final exercise"><h2>A mini RPC with deadlines and versions</h2><span class="t">~20 min</span></div>
+
+<p>Put the three parts' ideas into one small system, from a blank file, with a server and a client in the same program:</p>
+<ol>
+  <li><b>Framing:</b> every message is L30's frame, a 4-byte big-endian length and then the bytes. (gRPC adds a compression flag byte; you may skip it.)</li>
+  <li><b>Messages, encoded by hand as in Part 1:</b>
+<pre><code class="language-kotlin">// Request  { string method = 1; uint32 timeout_ms = 2; bytes body = 3; }
+// Response { uint32 code = 1; string message = 2; bytes body = 3; }
+// GetBook  { uint32 id = 1; }
+// Book v1  { uint32 id = 1; string title = 2; }   the server is v2: { …; uint32 year = 3; }</code></pre></li>
+  <li><b>The server</b> handles <code>Books/Get</code> (OK for id 7, <code>NOT_FOUND</code> for other ids, <code>INVALID_ARGUMENT</code> for id ≤ 0), <code>Books/Slow</code> (300 ms of work that checks the deadline every 10 ms and stops with <code>DEADLINE_EXCEEDED</code>), and <code>UNIMPLEMENTED</code> for anything else. Its deadline is the time it received the request plus <code>timeout_ms</code>.</li>
+  <li><b>The client</b> knows only Book v1. It sets <code>soTimeout</code> to its timeout and turns <code>SocketTimeoutException</code> into <code>DEADLINE_EXCEEDED</code>.</li>
+  <li><b>Compatibility test:</b> the v1 client decodes the v2 server's Book, gets id 7 and title "Dune", and reports field 3 as skipped. Print PASS or FAIL.</li>
+</ol>
+<pre class="out">Books/Get id=7   -> OK (0) BookV1[id=7, title=Dune, unknownFields=[3]]
+Books/Get id=99  -> NOT_FOUND (5): no book 99
+Books/Get id=0   -> INVALID_ARGUMENT (3): id must be positive
+Books/Delete     -> UNIMPLEMENTED (12): unknown method Books/Delete
+Books/Slow       -> DEADLINE_EXCEEDED (4): no reply within 100 ms, after 101 ms
+server: Books/Slow passed its deadline after 80 of 300 ms of work and stopped
+compat: v1 client read a v2 Book with a new field 3 -> PASS</pre>
+<p class="note">That's the Java run. Kotlin prints <code>BookV1(id=7, …)</code> (a data class) instead of <code>BookV1[id=7, …]</code> (a record). The timing lines vary slightly from run to run: I've seen the server stop after 80 and after 90 of its 300 ms, because <code>Thread.sleep(10)</code> sleeps at least 10 ms, not exactly 10.</p>
+<div class="rating-group">
+  <div class="rating" data-id="final-kt" data-label="Final: mini RPC (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-jv" data-label="Final: mini RPC (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+</div>
+<details class="solution"><summary>Reference solutions</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · MiniRpc.kt</figcaption>
+<pre><code class="language-kotlin">import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.concurrent.CopyOnWriteArrayList
+
+// A mini RPC: length-prefixed frames over TCP (L30), protobuf-style messages by hand,
+// deadlines sent with every call, gRPC's status codes, and a v1 client talking to a v2 server.
+
+// ---- wire format (Part 1) ----
+const val VARINT = 0
+const val LEN = 2
+
+class Writer {
+    private val out = ByteArrayOutputStream()
+    fun varint(value: Long): Writer {
+        var v = value
+        while (v and 0x7FL.inv() != 0L) { out.write(((v and 0x7F) or 0x80).toInt()); v = v ushr 7 }
+        out.write(v.toInt())
+        return this
+    }
+    fun uint(field: Int, v: Long) = varint((field.toLong() shl 3) or VARINT.toLong()).varint(v)
+    fun bytes(field: Int, b: ByteArray): Writer { varint((field.toLong() shl 3) or LEN.toLong()).varint(b.size.toLong()); out.writeBytes(b); return this }
+    fun string(field: Int, s: String) = bytes(field, s.toByteArray())
+    fun toBytes(): ByteArray = out.toByteArray()
+}
+
+class Field(val number: Int, val varint: Long = 0, val bytes: ByteArray = ByteArray(0)) {
+    fun text() = bytes.decodeToString()
+}
+
+fun read(b: ByteArray): List&lt;Field&gt; {
+    var pos = 0
+    fun varint(): Long {
+        var result = 0L
+        var shift = 0
+        while (true) {
+            val x = b[pos++].toInt() and 0xFF
+            result = result or ((x and 0x7F).toLong() shl shift)
+            if (x and 0x80 == 0) return result
+            shift += 7
+        }
+    }
+    return buildList {
+        while (pos &lt; b.size) {
+            val tag = varint()
+            val number = (tag ushr 3).toInt()
+            when ((tag and 7).toInt()) {
+                VARINT -&gt; add(Field(number, varint = varint()))
+                LEN -&gt; { val n = varint().toInt(); add(Field(number, bytes = b.copyOfRange(pos, pos + n))); pos += n }
+                else -&gt; throw IllegalArgumentException("wire type ${tag and 7} not used here")
+            }
+        }
+    }
+}
+
+// ---- framing (L30): 4-byte big-endian length, then the bytes ----
+fun writeFrame(out: DataOutputStream, payload: ByteArray) {
+    out.writeInt(payload.size)
+    out.write(payload)
+    out.flush()
+}
+
+fun readFrame(input: DataInputStream): ByteArray = ByteArray(input.readInt()).also { input.readFully(it) }
+
+// Request  { string method = 1; uint32 timeout_ms = 2; bytes body = 3; }
+// Response { uint32 code = 1; string message = 2; bytes body = 3; }
+// GetBook  { uint32 id = 1; }
+// Book v1  { uint32 id = 1; string title = 2; }   v2 adds { uint32 year = 3; }
+enum class Code(val number: Int) { OK(0), INVALID_ARGUMENT(3), DEADLINE_EXCEEDED(4), NOT_FOUND(5), UNIMPLEMENTED(12) }
+
+// ---- the v2 server ----
+val serverLog = CopyOnWriteArrayList&lt;String&gt;()
+
+fun reply(code: Code, message: String = "", body: ByteArray = ByteArray(0)) =
+    Writer().uint(1, code.number.toLong()).string(2, message).bytes(3, body).toBytes()
+
+fun handle(method: String, deadline: Long, body: ByteArray): ByteArray {
+    val id = read(body).firstOrNull { it.number == 1 }?.varint ?: 0
+    return when (method) {
+        "Books/Get" -&gt; when {
+            id &lt;= 0 -&gt; reply(Code.INVALID_ARGUMENT, "id must be positive")
+            id != 7L -&gt; reply(Code.NOT_FOUND, "no book $id")
+            else -&gt; reply(Code.OK, body = Writer().uint(1, 7).string(2, "Dune").uint(3, 1965).toBytes())
+        }
+        "Books/Slow" -&gt; {
+            for (done in 0 until 300 step 10) {          // 300 ms of work, checking the deadline as it goes
+                if (System.nanoTime() &gt; deadline) {
+                    serverLog += "server: Books/Slow passed its deadline after $done of 300 ms of work and stopped"
+                    return reply(Code.DEADLINE_EXCEEDED, "deadline passed on the server")
+                }
+                Thread.sleep(10)
+            }
+            reply(Code.OK)
+        }
+        else -&gt; reply(Code.UNIMPLEMENTED, "unknown method $method")
+    }
+}
+
+fun serve(s: Socket) {
+    try {
+        s.use {
+            val input = DataInputStream(s.getInputStream())
+            val out = DataOutputStream(s.getOutputStream())
+            while (true) {
+                val req = read(readFrame(input))
+                val received = System.nanoTime()
+                val method = req.firstOrNull { it.number == 1 }?.text() ?: ""
+                val timeoutMs = req.firstOrNull { it.number == 2 }?.varint ?: 0
+                val body = req.firstOrNull { it.number == 3 }?.bytes ?: ByteArray(0)
+                writeFrame(out, handle(method, received + timeoutMs * 1_000_000, body))
+            }
+        }
+    } catch (e: IOException) { /* client closed the connection */ }
+}
+
+// ---- a v1 client ----
+class Status(val code: Code, val message: String, val body: ByteArray) {
+    override fun toString() = "$code (${code.number})" + if (message.isEmpty()) "" else ": $message"
+}
+
+fun call(port: Int, method: String, body: ByteArray, timeoutMs: Int): Status = try {
+    Socket(InetAddress.getLoopbackAddress(), port).use { s -&gt;
+        s.soTimeout = timeoutMs                          // the client stops waiting at its deadline
+        writeFrame(DataOutputStream(s.getOutputStream()),
+            Writer().string(1, method).uint(2, timeoutMs.toLong()).bytes(3, body).toBytes())
+        val fields = read(readFrame(DataInputStream(s.getInputStream())))
+        val number = fields.firstOrNull { it.number == 1 }?.varint?.toInt() ?: 0
+        Status(Code.entries.first { it.number == number },
+            fields.firstOrNull { it.number == 2 }?.text() ?: "",
+            fields.firstOrNull { it.number == 3 }?.bytes ?: ByteArray(0))
+    }
+} catch (e: SocketTimeoutException) {
+    Status(Code.DEADLINE_EXCEEDED, "no reply within $timeoutMs ms", ByteArray(0))
+}
+
+data class BookV1(val id: Long, val title: String, val unknownFields: List&lt;Int&gt;)
+
+fun decodeBookV1(b: ByteArray): BookV1 {
+    var id = 0L
+    var title = ""
+    val unknown = mutableListOf&lt;Int&gt;()
+    for (f in read(b)) when (f.number) {
+        1 -&gt; id = f.varint
+        2 -&gt; title = f.text()
+        else -&gt; unknown += f.number                      // a newer field: skip it, don't fail
+    }
+    return BookV1(id, title, unknown)
+}
+
+fun getBook(id: Int) = Writer().uint(1, id.toLong()).toBytes()
+
+fun main() {
+    ServerSocket(0, 50, InetAddress.getLoopbackAddress()).use { server -&gt;
+        Thread.ofPlatform().daemon().start {
+            while (true) {
+                val s = try { server.accept() } catch (e: IOException) { break }
+                Thread.ofVirtual().start { serve(s) }
+            }
+        }
+        val port = server.localPort
+
+        val ok = call(port, "Books/Get", getBook(7), 1000)
+        val book = decodeBookV1(ok.body)
+        println("Books/Get id=7   -&gt; $ok $book")
+        println("Books/Get id=99  -&gt; ${call(port, "Books/Get", getBook(99), 1000)}")
+        println("Books/Get id=0   -&gt; ${call(port, "Books/Get", getBook(0), 1000)}")
+        println("Books/Delete     -&gt; ${call(port, "Books/Delete", getBook(7), 1000)}")
+        val start = System.nanoTime()
+        val slow = call(port, "Books/Slow", ByteArray(0), 100)
+        println("Books/Slow       -&gt; $slow, after ${(System.nanoTime() - start) / 1_000_000} ms")
+        Thread.sleep(200)                                // let the server notice its deadline too
+        serverLog.forEach(::println)
+
+        // Compatibility: the v1 client must read the v2 server's Book, which has an extra field.
+        val compatible = ok.code == Code.OK &amp;&amp; book == BookV1(7, "Dune", listOf(3))
+        println("compat: v1 client read a v2 Book with a new field 3 -&gt; " + if (compatible) "PASS" else "FAIL")
+    }
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · MiniRpc.java</figcaption>
+<pre><code class="language-java">import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+// A mini RPC: length-prefixed frames over TCP (L30), protobuf-style messages by hand,
+// deadlines sent with every call, gRPC's status codes, and a v1 client talking to a v2 server.
+public class MiniRpc {
+    // ---- wire format (Part 1) ----
+    static final int VARINT = 0, LEN = 2;
+
+    static class Writer {
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        Writer varint(long v) {
+            while ((v &amp; ~0x7FL) != 0) { out.write((int) ((v &amp; 0x7F) | 0x80)); v &gt;&gt;&gt;= 7; }
+            out.write((int) v);
+            return this;
+        }
+        Writer uint(int field, long v) { return varint((long) field &lt;&lt; 3 | VARINT).varint(v); }
+        Writer bytes(int field, byte[] b) { varint((long) field &lt;&lt; 3 | LEN).varint(b.length); out.writeBytes(b); return this; }
+        Writer string(int field, String s) { return bytes(field, s.getBytes(StandardCharsets.UTF_8)); }
+        byte[] toBytes() { return out.toByteArray(); }
+    }
+
+    record Field(int number, long varint, byte[] bytes) {
+        String text() { return new String(bytes, StandardCharsets.UTF_8); }
+    }
+
+    static List&lt;Field&gt; read(byte[] b) {
+        List&lt;Field&gt; fields = new ArrayList&lt;&gt;();
+        int[] pos = {0};
+        while (pos[0] &lt; b.length) {
+            long tag = varint(b, pos);
+            int number = (int) (tag &gt;&gt;&gt; 3);
+            switch ((int) (tag &amp; 7)) {
+                case VARINT -&gt; fields.add(new Field(number, varint(b, pos), null));
+                case LEN -&gt; {
+                    int n = (int) varint(b, pos);
+                    fields.add(new Field(number, 0, Arrays.copyOfRange(b, pos[0], pos[0] + n)));
+                    pos[0] += n;
+                }
+                default -&gt; throw new IllegalArgumentException("wire type " + (tag &amp; 7) + " not used here");
+            }
+        }
+        return fields;
+    }
+
+    static long varint(byte[] b, int[] pos) {
+        long result = 0;
+        for (int shift = 0; ; shift += 7) {
+            int x = b[pos[0]++] &amp; 0xFF;
+            result |= (long) (x &amp; 0x7F) &lt;&lt; shift;
+            if ((x &amp; 0x80) == 0) return result;
+        }
+    }
+
+    // ---- framing (L30): 4-byte big-endian length, then the bytes ----
+    static void writeFrame(DataOutputStream out, byte[] payload) throws IOException {
+        out.writeInt(payload.length);
+        out.write(payload);
+        out.flush();
+    }
+
+    static byte[] readFrame(DataInputStream in) throws IOException {
+        byte[] payload = new byte[in.readInt()];
+        in.readFully(payload);
+        return payload;
+    }
+
+    // Request  { string method = 1; uint32 timeout_ms = 2; bytes body = 3; }
+    // Response { uint32 code = 1; string message = 2; bytes body = 3; }
+    // GetBook  { uint32 id = 1; }
+    // Book v1  { uint32 id = 1; string title = 2; }   v2 adds { uint32 year = 3; }
+    static final int OK = 0, INVALID_ARGUMENT = 3, DEADLINE_EXCEEDED = 4, NOT_FOUND = 5, UNIMPLEMENTED = 12;
+    static final Map&lt;Integer, String&gt; NAMES = Map.of(OK, "OK", INVALID_ARGUMENT, "INVALID_ARGUMENT",
+            DEADLINE_EXCEEDED, "DEADLINE_EXCEEDED", NOT_FOUND, "NOT_FOUND", UNIMPLEMENTED, "UNIMPLEMENTED");
+
+    // ---- the v2 server ----
+    static final List&lt;String&gt; serverLog = new CopyOnWriteArrayList&lt;&gt;();
+
+    static byte[] reply(int code, String message, byte[] body) {
+        return new Writer().uint(1, code).string(2, message).bytes(3, body).toBytes();
+    }
+
+    static byte[] handle(String method, long deadline, byte[] body) throws InterruptedException {
+        long id = read(body).stream().filter(f -&gt; f.number() == 1).mapToLong(Field::varint).findFirst().orElse(0);
+        switch (method) {
+            case "Books/Get" -&gt; {
+                if (id &lt;= 0) return reply(INVALID_ARGUMENT, "id must be positive", new byte[0]);
+                if (id != 7) return reply(NOT_FOUND, "no book " + id, new byte[0]);
+                return reply(OK, "", new Writer().uint(1, 7).string(2, "Dune").uint(3, 1965).toBytes());
+            }
+            case "Books/Slow" -&gt; {
+                for (int done = 0; done &lt; 300; done += 10) {         // 300 ms of work, checking the deadline as it goes
+                    if (System.nanoTime() &gt; deadline) {
+                        serverLog.add("server: Books/Slow passed its deadline after " + done + " of 300 ms of work and stopped");
+                        return reply(DEADLINE_EXCEEDED, "deadline passed on the server", new byte[0]);
+                    }
+                    Thread.sleep(10);
+                }
+                return reply(OK, "", new byte[0]);
+            }
+            default -&gt; { return reply(UNIMPLEMENTED, "unknown method " + method, new byte[0]); }
+        }
+    }
+
+    static void serve(Socket s) {
+        try (s; DataInputStream in = new DataInputStream(s.getInputStream());
+             DataOutputStream out = new DataOutputStream(s.getOutputStream())) {
+            while (true) {
+                List&lt;Field&gt; req = read(readFrame(in));
+                long received = System.nanoTime();
+                String method = ""; long timeoutMs = 0; byte[] body = new byte[0];
+                for (Field f : req) {
+                    switch (f.number()) {
+                        case 1 -&gt; method = f.text();
+                        case 2 -&gt; timeoutMs = f.varint();
+                        case 3 -&gt; body = f.bytes();
+                        default -&gt; { }                               // unknown request fields: ignore
+                    }
+                }
+                writeFrame(out, handle(method, received + timeoutMs * 1_000_000, body));
+            }
+        } catch (IOException | InterruptedException e) { /* client closed the connection */ }
+    }
+
+    // ---- a v1 client ----
+    record Status(int code, String message, byte[] body) {
+        public String toString() { return NAMES.get(code) + " (" + code + ")" + (message.isEmpty() ? "" : ": " + message); }
+    }
+
+    static Status call(int port, String method, byte[] body, int timeoutMs) throws IOException {
+        try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port)) {
+            s.setSoTimeout(timeoutMs);                              // the client stops waiting at its deadline
+            writeFrame(new DataOutputStream(s.getOutputStream()),
+                    new Writer().string(1, method).uint(2, timeoutMs).bytes(3, body).toBytes());
+            int code = 0; String message = ""; byte[] result = new byte[0];
+            for (Field f : read(readFrame(new DataInputStream(s.getInputStream())))) {
+                switch (f.number()) {
+                    case 1 -&gt; code = (int) f.varint();
+                    case 2 -&gt; message = f.text();
+                    case 3 -&gt; result = f.bytes();
+                    default -&gt; { }
+                }
+            }
+            return new Status(code, message, result);
+        } catch (SocketTimeoutException e) {
+            return new Status(DEADLINE_EXCEEDED, "no reply within " + timeoutMs + " ms", new byte[0]);
+        }
+    }
+
+    record BookV1(long id, String title, List&lt;Integer&gt; unknownFields) {}
+
+    static BookV1 decodeBookV1(byte[] b) {
+        long id = 0; String title = ""; List&lt;Integer&gt; unknown = new ArrayList&lt;&gt;();
+        for (Field f : read(b)) {
+            switch (f.number()) {
+                case 1 -&gt; id = f.varint();
+                case 2 -&gt; title = f.text();
+                default -&gt; unknown.add(f.number());                  // a newer field: skip it, don't fail
+            }
+        }
+        return new BookV1(id, title, unknown);
+    }
+
+    static byte[] getBook(int id) { return new Writer().uint(1, id).toBytes(); }
+
+    public static void main(String[] args) throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            Thread.ofPlatform().daemon().start(() -&gt; {
+                while (true) {
+                    try { Socket s = server.accept(); Thread.ofVirtual().start(() -&gt; serve(s)); } catch (IOException e) { return; }
+                }
+            });
+            int port = server.getLocalPort();
+
+            Status ok = call(port, "Books/Get", getBook(7), 1000);
+            BookV1 book = decodeBookV1(ok.body());
+            System.out.println("Books/Get id=7   -&gt; " + ok + " " + book);
+            System.out.println("Books/Get id=99  -&gt; " + call(port, "Books/Get", getBook(99), 1000));
+            System.out.println("Books/Get id=0   -&gt; " + call(port, "Books/Get", getBook(0), 1000));
+            System.out.println("Books/Delete     -&gt; " + call(port, "Books/Delete", getBook(7), 1000));
+            long start = System.nanoTime();
+            Status slow = call(port, "Books/Slow", new byte[0], 100);
+            System.out.printf("Books/Slow       -&gt; %s, after %d ms%n", slow, (System.nanoTime() - start) / 1_000_000);
+            Thread.sleep(200);                                      // let the server notice its deadline too
+            serverLog.forEach(System.out::println);
+
+            // Compatibility: the v1 client must read the v2 server's Book, which has an extra field.
+            boolean compatible = ok.code() == OK &amp;&amp; book.id() == 7 &amp;&amp; book.title().equals("Dune") &amp;&amp; book.unknownFields().equals(List.of(3));
+            System.out.println("compat: v1 client read a v2 Book with a new field 3 -&gt; " + (compatible ? "PASS" : "FAIL"));
+        }
+    }
+}</code></pre></figure>
+  </div>
+  <p><b>Design notes:</b></p>
+  <ul>
+    <li><b>Both sides enforce the deadline.</b> The client stops waiting at 100 ms; the server, told <code>timeout_ms = 100</code>, stops working at about the same time instead of finishing 300 ms of work nobody will read. That's Part 2's propagation, one hop deep.</li>
+    <li><b>One connection per call</b> keeps the client simple: after a timeout, a late reply could still arrive on the connection and be mistaken for the next call's answer, so the client just closes it. Real gRPC avoids that by giving each call its own HTTP/2 stream and cancelling the stream.</li>
+    <li><b>The server ignores unknown request fields too</b> (<code>default -&gt; { }</code>), so a newer client can add fields to <code>Request</code> without breaking an older server: compatibility in both directions.</li>
+    <li><b>Stretch:</b> add a <code>Books/List</code> server-streaming method that writes several Book frames and then a final Response frame carrying only the status, like gRPC's trailers.</li>
+  </ul>
+</details>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p4"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="0">
+  <p class="q">Why can't an ordinary HTTP cache (L31) serve repeated gRPC calls, even for read-only methods?</p>
+  <div class="opts"><button>Every call is a POST to /Service/Method</button><button>Protobuf bytes can't be stored on disk</button><button>gRPC responses never carry any HTTP headers</button><button>Caching is forbidden for all HTTP/2 responses</button></div>
+  <p class="why">gRPC calls are POSTs (L32), whose responses shared HTTP caches don't reuse by URL. Caching gRPC means caching in your own code. L32's table: "Not via HTTP caches".</p>
+  <ol class="whyopts"><li>The request is a POST with a binary body, so URL-keyed HTTP caches don't apply.</li><li>Bytes are bytes: caches store binary images all the time.</li><li>gRPC responses have headers and trailers, including <code>grpc-status</code>.</li><li>HTTP/2 caches GET responses like HTTP/1.1 does. The method is the problem.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="2">
+  <p class="q">Your Android app from last year receives a response with a field added this year. With protobuf, what happens?</p>
+  <div class="opts"><button>The app crashes on the unknown field</button><button>The server must detect the old version</button><button>The app skips it and keeps working</button><button>The new field overwrites an old one</button></div>
+  <p class="why">"Old binaries simply ignore the new field when parsing" (proto3 guide), using the wire type to skip it: exactly the final's compatibility test.</p>
+  <ol class="whyopts"><li>The wire type tells the old parser how to skip the record, so nothing fails.</li><li>No version detection is needed. The format itself makes additions safe.</li><li>The new field is treated as unknown and preserved or ignored.</li><li>Fields are matched by number, and a new field gets a new, unused number.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="1">
+  <p class="q">A GraphQL endpoint must survive hostile clients. Which pair of protections do this elective and graphql.org recommend?</p>
+  <div class="opts"><button>HTTPS and a longer server timeout</button><button>Batching, plus depth or cost limits</button><button>Caching every query result in memory</button><button>Disabling nested fields in the schema</button></div>
+  <p class="why">Batching removes N+1 inside a query; depth and cost limits stop clients from asking for an unbounded amount of work in the first place.</p>
+  <ol class="whyopts"><li>HTTPS protects the transport, and longer timeouts let expensive queries run longer.</li><li>DataLoader keeps each level cheap; limits cap how many levels and elements a query may request.</li><li>Hostile queries can vary endlessly, so a cache never sees the same one twice.</li><li>Nesting is GraphQL's main feature. Limits bound it without removing it.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>Encode <code>Test2 { b: "hi" }</code> by hand, byte by byte, and explain each byte.</li>
+    <li>List three schema changes that are safe and one that isn't, and say why number reuse corrupts data silently.</li>
+    <li>Explain the difference between a deadline and a timeout, and why gRPC sends a timeout between servers.</li>
+    <li>Name three status codes you would never retry and the one you would, with its condition.</li>
+    <li>Sketch DataLoader in ten lines: <code>load</code>, <code>dispatch</code>, and where the "tick" ends in a breadth-first executor.</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary sources for this elective</b>
+  <a href="https://protobuf.dev/programming-guides/encoding/">Protocol Buffers: Encoding</a> (read it with a hex dump open) and the <a href="https://protobuf.dev/programming-guides/proto3/">proto3 Language Guide</a>'s sections on field numbers and updating a message type. For gRPC, the one-page <a href="https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md">gRPC over HTTP2</a> spec, plus the <a href="https://grpc.io/docs/guides/deadlines/">Deadlines</a> and <a href="https://grpc.io/docs/guides/status-codes/">Status codes</a> guides. For GraphQL, graphql.org's <a href="https://graphql.org/learn/execution/">Execution</a>, <a href="https://graphql.org/learn/performance/">Performance</a> and <a href="https://graphql.org/learn/security/">Security</a> pages, and the <a href="https://github.com/graphql/dataloader">DataLoader README</a>.
+</div>
+
+<p><b>Reference sheet:</b> <a href="../reference/networks-and-web.html">Networks &amp; the Web</a>.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "how would I version a gRPC service that's already public?" or "where does DataLoader live in a Spring for GraphQL app?" are exactly the right kind.</p>
+
+<div class="lesson-nav">
+  <a href="0032-json-and-rest.html">← L32 · JSON &amp; REST</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

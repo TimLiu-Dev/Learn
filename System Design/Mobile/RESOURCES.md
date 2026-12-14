@@ -3,37 +3,41 @@
 ## Knowledge
 
 - [Google Android Guide to App Architecture](https://developer.android.com/topic/architecture)
-  Official standard for Modern Android Architecture. Use for: Unidirectional Data Flow (UDF), UI state modeling, and clean domain/data boundary definitions.
-- [Kotlin Coroutines and Flow: Deep Dive & Structured Concurrency](https://kotlinlang.org/docs/coroutines-overview.html)
-  Authoritative concurrency mechanics. Use for: non-blocking thread scheduling, structured lifecycle cancellation, cold vs hot stream semantics.
-- [Designing Data-Intensive Applications — Martin Kleppmann](https://dataintensive.net/)
-  Foundational text on distributed systems. Use for: client-side replication, conflict resolution (CRDTs vs LWW), write-ahead logs, and causal consistency.
-- [Meta Engineering Blog: Mobile Architecture & Performance](https://engineering.fb.com/category/open-source/)
-  Real-world FAANG scale mobile designs. Use for: prefetching heuristics, memory allocation limits, mobile metric instrumentation, and zero-overhead telemetry.
-- [Uber Engineering: Real-Time Location & Network Reliability](https://www.uber.com/blog/engineering/)
-  Mission-critical edge resilience. Use for: battery-aware GPS polling algorithms, binary protocol streaming over QUIC, and connection retry backoff state machines.
-- [Google AI Edge & LiteRT / MediaPipe Documentation](https://ai.google.dev/edge)
-  2027 on-device machine learning standard. Use for: running quantized models (Gemini Nano) locally, NPU vs CPU dispatch, and hybrid client-cloud inference architectures.
-- [Apple Developer Documentation: Background Tasks & Swift Concurrency](https://developer.apple.com/documentation/backgroundtasks)
-  Official iOS systems reference. Use for: cross-platform parity comparisons against Android WorkManager and Coroutines.
-- [AndroidX Media3 & ExoPlayer Developer Guide](https://developer.android.com/media/media3/exoplayer)
-  The official standard for video playback and streaming. Use for: player instance pooling, CacheDataSource chunk buffering, and Adaptive Bitrate (ABR) streaming.
-- [Android Developers: Keystore & BiometricPrompt Security Architecture](https://developer.android.com/privacy-and-security/keystore)
-  Bank-grade mobile client security. Use for: TEE / StrongBox hardware key storage, CryptoObject authentication, and OAuth token refresh synchronization.
-- [Meta Engineering: Mobile Experimentation & Feature Flagging](https://engineering.fb.com/2016/09/20/core-infra/under-the-hood-mobile-systems-scale/)
-  A/B testing at extreme scale. Use for: local flag rule evaluation, sticky bucketing via consistent hashing, and zero-bias exposure telemetry.
-- [Android Developers: Full-Text Search (FTS) in Room SQLite](https://developer.android.com/training/data-storage/room/defining-data#fts)
-  Sub-millisecond offline local search. Use for: inverted indexes, Porter stemmer tokenization, and BM25 relevance ranking.
-- [Android Developers: Media3 Transformer & On-Device Transcoding](https://developer.android.com/media/media3/transformer)
-  Client media compression pipeline. Use for: hardware silicon HEVC transcoding and resumable S3/TUS chunked uploads.
-- [Android Developers: Background Audio Playback with MediaSessionService](https://developer.android.com/media/media3/session/background-playback)
-  Spotify-grade audio streaming. Use for: Foreground Service MEDIA_PLAYBACK, lock screen controls, and Audio Focus state machines.
+  Official standard for Modern Android Architecture. Use for: Unidirectional Data Flow (UDF), UI state production, offline-first Single Source of Truth (SSOT), and modularization boundaries.
+- [Android Developers: Adaptive Apps, Window Size Classes & Android 16+ Large Screen Changes](https://developer.android.com/develop/ui/compose/layouts/adaptive)
+  Authoritative reference for multi-form-factor design. Use for: Android 16/17 removal of orientation/resizability locks on `sw >= 600dp`, foldable `HALF_OPENED` postures, and `ListDetailPaneScaffold`.
+- [Android Developers: Jetpack Navigation 3](https://developer.android.com/guide/navigation/navigation-3)
+  2027 Compose-native navigation standard. Use for: user-owned `@Serializable` `NavKey` state-list backstacks, `NavDisplay`, and multi-pane adaptive scene strategies.
+- [Kotlin Multiplatform (KMP) & Room Multiplatform Documentation](https://kotlinlang.org/docs/multiplatform.html)
+  Official cross-platform sharing guide. Use for: sharing `commonMain` data/domain layers (Room KMP, Ktor, DataStore) while bridging `Flow` cancellation and sealed types to Swift via SKIE.
+- [Designing Data-Intensive Applications — Martin Kleppmann](https://dataintensive.net/) & [Local-First Software (Ink & Switch)](https://www.inkandswitch.com/local-first/)
+  Foundational distributed systems texts. Use for: client-side replication, CRDTs vs OT, Hybrid Logical Clocks (HLC), and lexicographic fractional indexing.
+- [RFC 9000: QUIC — A UDP-Based Multiplexed and Secure Transport](https://www.rfc-editor.org/rfc/rfc9000.html)
+  IETF HTTP/3 transport specification. Use for: 0-RTT handshakes, independent stream multiplexing (eliminating TCP Head-of-Line blocking), and Connection ID Wi-Fi/5G migration.
+- [Google AI Edge: AICore, ML Kit GenAI APIs & LiteRT-LM](https://ai.google.dev/edge)
+  2027 on-device AI stack. Use for: choosing between OS-managed Gemini Nano via AICore/ML Kit GenAI (0 MB APK overhead) and custom INT4 `mmap` SLMs via LiteRT-LM on NPU.
+- [Android Developers: Support 16 KB Page Sizes](https://developer.android.com/guide/practices/page-sizes)
+  Mandatory 2026/2027 OS kernel memory architecture guide. Use for: NDK ELF alignment, `sysconf(_SC_PAGESIZE)` `mmap` ring buffers, and TLB cold-start acceleration.
+- [Android Developers: Baseline Profiles, Startup Profiles & Macrobenchmark](https://developer.android.com/topic/performance/baselineprofiles/overview)
+  Client performance engineering reference. Use for: Ahead-Of-Time (AOT) ART compilation, DEX layout optimization, `JankStats` frame-budget tracking, and `reportFullyDrawn()`.
+- [Android Security: Keystore, Passkeys (CredentialManager), Google Tink & Play Integrity API](https://developer.android.com/privacy-and-security/keystore)
+  2027 zero-trust mobile security stack. Use for: replacing deprecated `EncryptedSharedPreferences` with Proto DataStore + Tink, hardware StrongBox keys, WebAuthn Passkeys, and nonce-bound device attestation.
+- [Airbnb Engineering: A Deep Dive into Airbnb's Server-Driven UI System (Ghost Platform)](https://medium.com/airbnb-engineering/a-deep-dive-into-airbnbs-server-driven-ui-system-842244c5f5)
+  Industry benchmark for SDUI. Use for: polymorphic component schemas, backward-compatible fallback rendering on older APKs, local SDUI caching, and generic action dispatch.
+- [Android Developers: Progress-Centric Notifications (Live Updates), Glance & App Links](https://developer.android.com/develop/ui/views/notifications/live-update)
+  System surface integration guides. Use for: real-time lock-screen delivery tracking (`Notification.ProgressStyle` / iOS `ActivityKit`), `GlanceAppWidget`, and verified `assetlinks.json` routing.
+- [AndroidX Media3: ExoPlayer, Transformer & MediaSessionService](https://developer.android.com/media/media3)
+  End-to-end mobile media stack. Use for: 2-player codec pooling, `SimpleCache` 2-second chunk prefetching, ABR, HEVC hardware transcoding, and background audio ducking.
+- [Uber Engineering: Reliable Mobile Logging (`mmap`) & Driver Location Tracking](https://www.uber.com/blog/engineering/)
+  Extreme-scale client resilience case studies. Use for: crash-surviving POSIX `mmap` ring buffers, `ActivityTransitionClient` GNSS gating, Kalman filtering, and IMU dead reckoning.
+- [Apple Developer Documentation: Swift Concurrency, BGTaskScheduler & ActivityKit](https://developer.apple.com/documentation/)
+  Authoritative iOS system references. Use for: cross-platform architectural parity in multi-stack Senior/Staff interviews.
 
 ## Wisdom (Communities)
 
-- [r/androiddev](https://reddit.com/r/androiddev)
-  High-signal developer community with active Google Developer Experts and core Android team members. Use for: platform bug edge cases and real-world trade-off debates.
-- [Kotlinlang Public Slack (#android, #coroutines, #kmp)](https://kotlinlang.slack.com/)
-  Direct access to JetBrains and Kotlin maintainers. Use for: advanced coroutines patterns and multiplatform boundary decisions.
 - [Mobile Native Foundation](https://mobilenativefoundation.org/)
-  Industry coalition (Slack, Uber, Pinterest, Robinhood, etc.) discussing large-scale mobile development, build times, CI/CD, and architecture.
+  Linux Foundation coalition led by Staff/Principal engineers from Uber, Slack, Airbnb, Robinhood, and Lyft. High-signal discussions on monorepos, SDUI, startup performance, and crash guardrails.
+- [Kotlinlang Slack (`#android`, `#coroutines`, `#multiplatform`, `#compose`)](https://kotlinlang.slack.com/)
+  Direct practitioner discussions with JetBrains and Google engineers on KMP boundaries, Compose Strong Skipping, and Coroutines edge cases.
+- [r/androiddev](https://reddit.com/r/androiddev)
+  Active practitioner forum with Google Developer Experts (GDEs) and AOSP engineers debating real-world OEM quirks, Play Integrity, and background work limits.

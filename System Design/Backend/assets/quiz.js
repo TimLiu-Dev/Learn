@@ -49,21 +49,6 @@ class QuizEngine {
       </div>
     `;
 
-    const options = this.container.querySelectorAll('.quiz-option');
-    options.forEach(opt => {
-      opt.addEventListener('click', (e) => {
-        if (this.isSubmitted) return;
-        const input = opt.querySelector('input');
-        if (e.target !== input) {
-          if (isMulti) {
-            input.checked = !input.checked;
-          } else {
-            input.checked = true;
-          }
-        }
-      });
-    });
-
     const submitBtn = this.container.querySelector('.submit-btn');
     submitBtn.addEventListener('click', () => this.checkAnswer());
 
@@ -79,6 +64,7 @@ class QuizEngine {
     }
 
     this.isSubmitted = true;
+    this.container.querySelectorAll('input').forEach(inp => { inp.disabled = true; });
     const selectedIndices = Array.from(inputs).map(i => parseInt(i.value, 10));
     const q = this.quizData;
     const explanationBox = this.container.querySelector('.quiz-explanation');
@@ -147,7 +133,10 @@ class QuizEngine {
     optionCards.forEach(c => {
       c.classList.remove('correct', 'incorrect');
       const input = c.querySelector('input');
-      if (input) input.checked = false;
+      if (input) {
+        input.disabled = false;
+        input.checked = false;
+      }
     });
 
     const explanationBox = this.container.querySelector('.quiz-explanation');

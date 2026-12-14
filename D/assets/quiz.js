@@ -1,13 +1,18 @@
 /**
  * Reusable Multiple-Choice Quiz Engine for End-to-End Dating Lessons.
  * Reads JSON from <script type="application/json" id="quiz-data"> inside the lesson.
- * Displays immediate feedback explaining BOTH why the correct option is right
- * AND why every incorrect option is wrong.
+ * Features:
+ * - Deterministic/fresh Fisher-Yates option shuffling (stored per lesson in localStorage
+ *   so answer order stays stable across reloads, and re-shuffles cleanly on Reset Quiz)
+ * - Persists user answers & score per lesson in localStorage
+ * - Displays immediate feedback explaining BOTH why the correct option is right
+ *   AND why every incorrect option is wrong.
  */
 (function () {
   "use strict";
 
   const LETTERS = ["A", "B", "C", "D", "E", "F"];
+  const QUIZ_STORAGE_PREFIX = "dating_mastery_quiz_v2:";
 
   function escapeHtml(str) {
     return String(str)
@@ -18,41 +23,116 @@
       .replace(/'/g, "&#39;");
   }
 
+  function getLessonKey() {
+    const bodyId = document.body && document.body.getAttribute("data-lesson-id");
+    if (bodyId) return bodyId;
+    const path = window.location.pathname || "default";
+    const file = path.split("/").pop() || "default";
+    return file.replace(/\.html$/i, "");
+  }
+
+  function makeShuffledOrder(len) {
+    const arr = Array.from({ length: len }, (_, i) => i);
+    for (let i = arr.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = arr[i];
+      arr[i] = arr[j];
+      arr[j] = tmp;
+    }
+    return arr;
+  }
+
+  function loadSavedState(storageKey, rawQuestions) {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (
+        !parsed ||
+        !Array.isArray(parsed.orders) ||
+        !Array.isArray(parsed.answers) ||
+        parsed.orders.length !== rawQuestions.length ||
+        parsed.answers.length !== rawQuestions.length
+      ) {
+        return null;
+      }
+      for (let i = 0; i < rawQuestions.length; i += 1) {
+        const expectedLen = rawQuestions[i].options.length;
+        if (
+          !Array.isArray(parsed.orders[i]) ||
+          parsed.orders[i].length !== expectedLen
+        ) {
+          return null;
+        }
+      }
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveState(storageKey, state) {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(state));
+    } catch (_) {}
+  }
+
   function initQuiz() {
     const dataEl = document.getElementById("quiz-data");
     const root = document.getElementById("quiz-root");
     if (!dataEl || !root) return;
 
-    let questions;
+    let rawQuestions;
     try {
-      questions = JSON.parse(dataEl.textContent);
+      rawQuestions = JSON.parse(dataEl.textContent);
     } catch (err) {
       root.innerHTML = "<p>Quiz configuration error.</p>";
       return;
     }
 
-    const state = {
-      answers: new Array(questions.length).fill(null)
-    };
+    const storageKey = QUIZ_STORAGE_PREFIX + getLessonKey();
+    let state = loadSavedState(storageKey, rawQuestions);
+    if (!state) {
+      state = {
+        orders: rawQuestions.map((q) => makeShuffledOrder(q.options.length)),
+        answers: new Array(rawQuestions.length).fill(null)
+      };
+      saveState(storageKey, state);
+    }
+
+    function getDisplayQuestion(qIdx) {
+      const raw = rawQuestions[qIdx];
+      const order = state.orders[qIdx];
+      const options = order.map((origIdx) => raw.options[origIdx]);
+      const explanations = order.map((origIdx) => raw.explanations[origIdx]);
+      const correctIndex = order.indexOf(raw.correctIndex);
+      return {
+        prompt: raw.prompt,
+        options,
+        explanations,
+        correctIndex
+      };
+    }
 
     function render() {
+      const displayQuestions = rawQuestions.map((_, idx) => getDisplayQuestion(idx));
       const answeredCount = state.answers.filter((a) => a !== null).length;
       const correctCount = state.answers.reduce((acc, ans, idx) => {
         if (ans === null) return acc;
-        return acc + (ans === questions[idx].correctIndex ? 1 : 0);
+        return acc + (ans === displayQuestions[idx].correctIndex ? 1 : 0);
       }, 0);
 
       let html = `
         <div class="quiz-header">
           <h3 class="quiz-title">Retrieval Check — Scenario Quiz</h3>
           <div class="quiz-controls">
-            <span class="quiz-score">Score: ${correctCount} / ${questions.length}</span>
-            <button type="button" class="btn" id="quiz-reset-btn">Reset Quiz</button>
+            <span class="quiz-score">Score: ${correctCount} / ${displayQuestions.length}</span>
+            <button type="button" class="btn" id="quiz-reset-btn" title="Clears answers and re-randomizes option order">Reset &amp; Shuffle</button>
           </div>
         </div>
       `;
 
-      questions.forEach((q, qIdx) => {
+      displayQuestions.forEach((q, qIdx) => {
         const chosen = state.answers[qIdx];
         const isAnswered = chosen !== null;
         const isCorrect = chosen === q.correctIndex;
@@ -106,15 +186,15 @@
         html += `</div>`;
       });
 
-      if (answeredCount === questions.length) {
-        const pct = Math.round((correctCount / questions.length) * 100);
+      if (answeredCount === displayQuestions.length) {
+        const pct = Math.round((correctCount / displayQuestions.length) * 100);
         const verdict =
           pct >= 80
-            ? "Strong calibration. You are ready for the Field Micro-Rep below."
-            : "Review the highlighted breakdowns and click Reset Quiz before doing the Field Micro-Rep.";
+            ? "Strong calibration. Complete the Field Micro-Rep below, then click 'Mark Lesson Complete' to update your Master Plan progress."
+            : "Review the highlighted breakdowns and click 'Reset & Shuffle' to re-test before doing the Field Micro-Rep.";
         html += `
           <div class="quiz-summary">
-            <strong>Final Score: ${correctCount} / ${questions.length} (${pct}%).</strong> ${escapeHtml(verdict)}
+            <strong>Final Score: ${correctCount} / ${displayQuestions.length} (${pct}%).</strong> ${escapeHtml(verdict)}
           </div>
         `;
       }
@@ -127,6 +207,7 @@
           const oIdx = Number(this.getAttribute("data-o"));
           if (state.answers[qIdx] === null) {
             state.answers[qIdx] = oIdx;
+            saveState(storageKey, state);
             render();
           }
         });
@@ -135,7 +216,11 @@
       const resetBtn = document.getElementById("quiz-reset-btn");
       if (resetBtn) {
         resetBtn.addEventListener("click", function () {
-          state.answers = new Array(questions.length).fill(null);
+          state = {
+            orders: rawQuestions.map((q) => makeShuffledOrder(q.options.length)),
+            answers: new Array(rawQuestions.length).fill(null)
+          };
+          saveState(storageKey, state);
           render();
         });
       }

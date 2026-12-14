@@ -1,4 +1,4 @@
-# Salary Negotiation Resources
+# Salary Negotiation Resources (2027 Edition)
 
 ## Knowledge
 
@@ -11,24 +11,24 @@
 - [Article: "The Trimodal Nature of Software Engineering Salaries" — Gergely Orosz (The Pragmatic Engineer)](https://blog.pragmaticengineer.com/software-engineering-salaries-in-the-netherlands-and-europe/)
   Explains why identical engineering titles pay 2x–5x differently across Tier 1 (local/traditional), Tier 2 (mid-tech/scale-ups), and Tier 3 (Big Tech/top-paying global firms). Use for: market tiering and band expectations.
 - [Data Platform: Levels.fyi Compensation & Leveling Data](https://www.levels.fyi/)
-  Crowdsourced, verified leveling equivalencies (e.g., Google L3–L7, Meta E3–E7, Amazon L4–L7, Microsoft 59–67), geographic pay-tier differentials, and base/equity/bonus/refresher breakdowns. Use for: up-to-date pay bands across Junior, Mid, Senior, Staff, and Principal engineers.
-- [Tax Reference: IRS Publication 15 (Circular E) — Supplemental Wages](https://www.irs.gov/publications/p15)
-  Official federal payroll rule establishing the 22% optional flat withholding rate on supplemental wages (RSU vests, bonuses, sign-on up to $1M) and 37% mandatory rate above $1M. Use for: RSU tax-withholding planning and avoiding April tax surprises.
+  Crowdsourced, verified leveling equivalencies (Google L3–L7, Meta E3–E7, Amazon L4–L7/L8, Microsoft 59–67), 2027 RSU vesting schedules (front-loaded, even, back-loaded), geographic pay-tier differentials, and refresher breakdowns. Use for: live 2027 pay bands across Junior, Mid, Senior, Staff, and Principal engineers.
+- [Tax Reference: IRS Publication 15 (Circular E) & 2027 Rev. Proc. 2026-35 Thresholds](https://www.irs.gov/publications/p15)
+  Official federal payroll rule establishing the 22% flat withholding rate on supplemental wages (RSU vests, bonuses, sign-on up to $1M; 37% above $1M), alongside 2027 retirement caps ($25,500 401k, $75,000 §415(c) total additions, $4,500/$9,000 HSA) and $192,300 Social Security wage base. Use for: RSU tax-withholding planning and Mega Backdoor Roth sizing.
 - [Equity Reference: Carta Equity & Stock Option Guides (409A, ISOs, AMT, 83(b), PTEW)](https://carta.com/learn/equity/stock-options/)
-  Authoritative breakdown of ISO/NSO exercise mechanics, 90-day post-termination exercise windows (PTEW), Alternative Minimum Tax (AMT) phantom-income triggers, and 83(b) deadlines. Use for: startup option diligence and avoiding golden handcuffs.
+  Authoritative breakdown of ISO/NSO exercise mechanics, 90-day post-termination exercise windows (PTEW), Alternative Minimum Tax (AMT) phantom-income triggers, tender offers, and 83(b) deadlines. Use for: startup/decacorn equity diligence and avoiding golden handcuffs.
 
 ## Wisdom (Communities)
 
 - [r/ExperiencedDevs](https://www.reddit.com/r/ExperiencedDevs/)
-  High-signal community for software engineers (3+ YoE) discussing leveling, down-leveling, promo cycles, retention counter-offers, and compensation strategy. Use for: Senior/Staff/Principal calibration and real-world offer reviews.
+  High-signal community for software engineers (3+ YoE) discussing leveling, down-leveling, Team Match, promo cycles, retention counter-offers, and compensation strategy. Use for: L4–L7+ calibration and real-world offer reviews.
 - [r/cscareerquestions](https://www.reddit.com/r/cscareerquestions/)
-  Large community focused on entry-level/new-grad and early-career software engineering recruiting, timelines, and offer comparisons. Use for: 2027 Junior SWE/Android market pulse.
+  Large community focused on early-career software engineering recruiting, timelines, and offer comparisons. Use for: 2027 L3/L4 SWE market pulse.
 - [r/androiddev](https://www.reddit.com/r/androiddev/)
-  Active Android developer community covering Kotlin, Jetpack Compose, interview loops, and mobile career progression. Use for: Android-specific market signals and portfolio feedback.
+  Active Android developer community covering Kotlin, Jetpack Compose, KMP, interview loops, and mobile career progression. Use for: 2027 Android-specific market signals.
 - [TeamBlind](https://www.teamblind.com/)
-  Verified-employer anonymous forum heavily used by Mid-Tech and Big Tech engineers for live TC data points, recruiter tactics, refresher ratings, and offer evaluations. Use for: verifying current Tier 2 / Tier 3 band ceilings (filter out cynicism).
+  Verified-employer anonymous forum heavily used by Mid-Tech and Big Tech engineers for live TC data points, Team Match intel, refresher ratings, and offer evaluations. Use for: verifying live 2027 Tier 2 / Tier 3 band ceilings (filter out cynicism).
 
 ## Gaps
 
-- Specific 2027 new-grad/junior Android-only band spreads outside FAANG (many companies pay generalist SWE bands for Android; verify company-by-company and geo-tier on Levels.fyi closer to Q3/Q4 2026 recruiting).
-- Individual state-specific salary-history ban nuances and marginal state tax tables (model exact marginal rates in OfferLedger once target city/remote state is known).
+- Company-by-company 2027 Android remote eligibility vs. 3–5 day hub RTO mandates (verify current remote vs. single-band policy per target company on Levels.fyi before applying).
+- State-specific marginal income tax tables and state non-compete enforceability nuances once your exact 2027 target metro or remote state (e.g., WI, IL, MN, WA, CA, NY) is finalized.

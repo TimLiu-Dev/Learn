@@ -1,0 +1,2359 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E23 · Columnar Storage &amp; Analytics</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  /* keep code in table headers as typed (th is uppercased by course.css) */
+  .vs th code { text-transform: none; letter-spacing: 0; }
+</style>
+</head>
+<body data-lesson="e23">
+<main>
+
+<div class="kicker">Elective E23 · Databases &amp; data · take after L56 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>Columnar Storage &amp; Analytics</h1>
+<p class="subtitle">Why analytics databases store a table column by column: measured scans, the five encodings that make columns small, min/max statistics that skip whole blocks, and the Parquet-and-warehouse world built on top.</p>
+
+<div class="lesson-meta">
+  <span><b>~90–105 min</b> · warm-up + 3 parts + final</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<p class="note">This is an optional elective: no core lesson depends on it. It assumes L56 (storage engines, LSM-trees), L22's cache lines and L48's bit operations. If you took <a href="e20-query-engine.html">E20 Inside a Query Engine</a>, Part 3's batch operators are its Volcano iterators done a block at a time.</p>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  You'll build a tiny column store: it loads two million events from a CSV into one encoded file a fifth of the CSV's size, answers <code>GROUP BY</code> with <code>SUM</code> while skipping the row groups its statistics rule out, and gives exactly the same answers as SQLite, which you'll time side by side.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · Rows or columns, measured</a><span class="t">20 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · Encodings and zone maps</a><span class="t">22 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · Parquet, vectors and warehouses</a><span class="t">18 min</span></li>
+  <li data-part="p4"><a href="#p4">Final exercise: a tiny column store</a><span class="t">20 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e23/</code>. Every output on this page comes from a real run: JDK 26.0.2, Kotlin 2.4.20 and SQLite 3.51.0 on an Apple M5 Max with 128 GB of memory and 128-byte cache lines. Timings are best-of-15 (best-of-5 in the final) after warm-up, as in L16; yours will differ, and so will mine from run to run by 10–40% for the smallest numbers. The programs share <code>Events</code> (ten million seeded events as columns) and <code>Codecs</code>: compile them together, for example <code>kotlinc Events.kt Codecs.kt Encodings.kt -include-runtime -d enc.jar</code>, or put the Java files in one folder and run <code>java Encodings.java</code>. Give the JVM room: the Part 1 program holds about 1.5 GB.</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L22, L48 and L56</h2><span class="t">~5 min</span></div>
+<div class="warmup">
+  <div class="label">From memory: no peeking</div>
+  <ol>
+    <li>How many bytes does a cache line hold on the M5 Max L22 measured, and how many <code>long</code>s is that?</li>
+    <li>Write the expression that keeps the lowest 7 bits of an <code>int</code>, in Kotlin and in Java.</li>
+  </ol>
+</div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="1">
+  <p class="q">L22: a loop reads one <code>long</code> field from each of ten million objects. Why does the order of the objects in memory matter?</p>
+  <div class="opts"><button>The JIT refuses to compile scattered loops</button><button>Each fetched line holds little useful data</button><button>Scattered objects are slower to garbage collect</button><button>Java checks bounds once per memory page</button></div>
+  <p class="why">Memory arrives a cache line at a time. Objects laid out one after another let each line, and the hardware prefetcher, serve several reads; scattered objects make almost every read a new line. Part 1 measures exactly this.</p>
+  <ol class="whyopts"><li>The JIT compiles the loop the same way. The difference is in the memory system, not the code.</li><li>A line brings 128 bytes, and a scattered read uses only 8 of them.</li><li>GC cost isn't part of the loop's time. The loop only reads.</li><li>Bounds checks are per array access, and the JIT often removes them. Pages aren't involved.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="3">
+  <p class="q">L48: what does <code>x and 0x7F</code> (Java: <code>x &amp; 0x7F</code>) keep?</p>
+  <div class="opts"><button>The highest seven bits of x</button><button>Everything except the lowest seven bits</button><button>The sign bit and nothing else</button><button>The lowest seven bits of x</button></div>
+  <p class="why"><code>0x7F</code> is <code>0111 1111</code>: seven ones at the bottom. AND keeps a bit only where the mask has a 1. Bit-packing in Part 2 is built from this and shifts.</p>
+  <ol class="whyopts"><li>The mask's ones are at the bottom, so the high bits are cleared.</li><li>That would be <code>x and 0x7F.inv()</code>, the inverted mask.</li><li>The sign bit is bit 31 (or 63); the mask's bit there is 0.</li><li>Seven 1 bits at the bottom of the mask keep exactly those seven bits.</li></ol>
+</div>
+<div class="quiz" data-id="w-3" data-group="Warm-up" data-answer="0">
+  <p class="q">L56: SSTables are written once and never changed. What does that make easy for an analytics file format too?</p>
+  <div class="opts"><button>Computing statistics once while writing</button><button>Updating single values in place</button><button>Locking rows for concurrent writers</button><button>Storing rows in arrival order</button></div>
+  <p class="why">A file written in one pass, and never modified, can carry summaries (min, max, counts) that stay true forever. Parquet writes its statistics into the footer after the data, for exactly that reason.</p>
+  <ol class="whyopts"><li>Nothing will change later, so the min and max computed at write time stay correct.</li><li>Immutability rules that out: a change means writing a new file.</li><li>Nobody writes to an immutable file, so there's nothing to lock.</li><li>Immutable files can be sorted any way you like before writing; Part 2 shows why you'd want to.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>Rows or columns, measured</h2><span class="t">~20 min</span></div>
+
+<p>Every database so far stored a table row by row. That's right for the work an application does: <dfn>OLTP</dfn>, online transaction processing. A request reads or writes a handful of whole rows, found through an index: "load order 42 with its lines", "insert this payment". Analytics asks the opposite kind of question. <dfn>OLAP</dfn>, online analytical processing, reads millions of rows but only a few of their columns: "revenue per country last quarter", "how many users clicked but didn't buy". The two workloads want different storage.</p>
+<table class="vs">
+  <tr><th></th><th>OLTP (the app's database)</th><th>OLAP (analytics)</th></tr>
+  <tr><td>A typical query</td><td>one customer's orders</td><td>revenue per country per month</td></tr>
+  <tr><td>Rows touched</td><td>a few, by key</td><td>millions, by scan</td></tr>
+  <tr><td>Columns needed</td><td>most of each row</td><td>a few of many</td></tr>
+  <tr><td>Writes</td><td>many small, concurrent</td><td>big batches, appended</td></tr>
+  <tr><td>Best layout</td><td>rows, plus B-tree indexes (L35)</td><td>columns, compressed, with statistics</td></tr>
+</table>
+
+<h3>One column, four layouts</h3>
+<p>Here is the question in miniature. Ten million web-shop events, five fields each, and the query <code>SELECT SUM(amount)</code>. <code>Events</code> generates them with a fixed seed, already as columns: one <code>LongArray</code> or <code>IntArray</code> per field.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Events.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.Random
+
+// Ten million web-shop events as columns, generated with a fixed seed so every run sees the same data.
+class Events(val n: Int, seed: Long = 7) {
+    companion object {
+        val COUNTRIES = listOf("US", "IN", "BR", "DE", "GB", "FR", "JP", "CA", "AU", "MX", "ES", "NZ")
+        private val COUNTRY_WEIGHTS = intArrayOf(30, 15, 10, 8, 8, 6, 6, 5, 4, 4, 3, 1)
+        val TYPES = listOf("view", "click", "cart", "purchase")
+        private val TYPE_WEIGHTS = intArrayOf(70, 20, 6, 4)
+        const val START = 1_793_491_200_000L                       // 2026-11-01T00:00:00Z in milliseconds
+
+        private fun pick(rnd: Random, weights: IntArray): Int {
+            var r = rnd.nextInt(weights.sum())
+            for (i in weights.indices) { r -= weights[i]; if (r &lt; 0) return i }
+            error("unreachable")
+        }
+    }
+
+    val ts = LongArray(n)          // milliseconds, ascending: events arrive in time order
+    val user = IntArray(n)         // 1..100,000
+    val country = IntArray(n)      // index into COUNTRIES
+    val type = IntArray(n)         // index into TYPES
+    val amount = LongArray(n)      // cents; 0 unless the event is a purchase
+
+    init {
+        val rnd = Random(seed)
+        var t = START
+        for (i in 0 until n) {
+            t += rnd.nextInt(519)
+            ts[i] = t
+            user[i] = 1 + rnd.nextInt(100_000)
+            country[i] = pick(rnd, COUNTRY_WEIGHTS)
+            type[i] = pick(rnd, TYPE_WEIGHTS)
+            amount[i] = if (type[i] == 3) 100L + rnd.nextInt(19_901) else 0L
+        }
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Events.java</figcaption>
+<pre><code class="language-java">import java.util.List;
+import java.util.Random;
+
+// Ten million web-shop events as columns, generated with a fixed seed so every run sees the same data.
+final class Events {
+    static final List&lt;String&gt; COUNTRIES = List.of("US", "IN", "BR", "DE", "GB", "FR", "JP", "CA", "AU", "MX", "ES", "NZ");
+    private static final int[] COUNTRY_WEIGHTS = {30, 15, 10, 8, 8, 6, 6, 5, 4, 4, 3, 1};
+    static final List&lt;String&gt; TYPES = List.of("view", "click", "cart", "purchase");
+    private static final int[] TYPE_WEIGHTS = {70, 20, 6, 4};
+    static final long START = 1_793_491_200_000L;                   // 2026-11-01T00:00:00Z in milliseconds
+
+    final int n;
+    final long[] ts;          // milliseconds, ascending: events arrive in time order
+    final int[] user;         // 1..100,000
+    final int[] country;      // index into COUNTRIES
+    final int[] type;         // index into TYPES
+    final long[] amount;      // cents; 0 unless the event is a purchase
+
+    private static int pick(Random rnd, int[] weights) {
+        int total = 0;
+        for (int w : weights) total += w;
+        int r = rnd.nextInt(total);
+        for (int i = 0; i &lt; weights.length; i++) { r -= weights[i]; if (r &lt; 0) return i; }
+        throw new IllegalStateException("unreachable");
+    }
+
+    Events(int n) { this(n, 7); }
+
+    Events(int n, long seed) {
+        this.n = n;
+        ts = new long[n]; user = new int[n]; country = new int[n]; type = new int[n]; amount = new long[n];
+        Random rnd = new Random(seed);
+        long t = START;
+        for (int i = 0; i &lt; n; i++) {
+            t += rnd.nextInt(519);
+            ts[i] = t;
+            user[i] = 1 + rnd.nextInt(100_000);
+            country[i] = pick(rnd, COUNTRY_WEIGHTS);
+            type[i] = pick(rnd, TYPE_WEIGHTS);
+            amount[i] = type[i] == 3 ? 100L + rnd.nextInt(19_901) : 0L;
+        }
+    }
+}</code></pre></figure>
+</div>
+<p><code>Layout</code> then sums <code>amount</code> four ways: from a list of <code>Event</code> objects (what an ORM gives you), from the same objects shuffled, from one row-major <code>long</code> array with the five fields side by side, and from the <code>amount</code> column alone. The second half of the file is the subject of the next section.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Layout.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.Locale
+
+// One row as an object: what an ORM or a List&lt;Event&gt; gives you.
+class Event(val ts: Long, val user: Int, val country: String, val type: String, val amount: Long)
+
+fun bestMs(runs: Int = 15, task: () -&gt; Long): Pair&lt;Double, Long&gt; {
+    var best = Double.MAX_VALUE; var result = 0L
+    repeat(runs) {                                                  // early runs warm up the JIT (L16)
+        val t = System.nanoTime(); result = task(); best = minOf(best, (System.nanoTime() - t) / 1e6)
+    }
+    return best to result
+}
+
+fun main() {
+    val e = Events(10_000_000)
+    val n = e.n
+    val objects = ArrayList&lt;Event&gt;(n)
+    for (i in 0 until n) objects += Event(e.ts[i], e.user[i], Events.COUNTRIES[e.country[i]], Events.TYPES[e.type[i]], e.amount[i])
+    val shuffled = objects.shuffled(java.util.Random(1))                // same objects, scattered order
+    val rows = LongArray(n * 5)                                         // row-major: ts, user, country, type, amount
+    for (i in 0 until n) { rows[5 * i] = e.ts[i]; rows[5 * i + 1] = e.user[i].toLong(); rows[5 * i + 2] = e.country[i].toLong(); rows[5 * i + 3] = e.type[i].toLong(); rows[5 * i + 4] = e.amount[i] }
+
+    println("SUM(amount) over %,d events".format(Locale.ROOT, n))
+    fun report(name: String, r: Pair&lt;Double, Long&gt;) = println("%-34s %8.1f ms   sum %,d".format(Locale.ROOT, name, r.first, r.second))
+    report("objects, allocation order", bestMs { var s = 0L; for (ev in objects) s += ev.amount; s })
+    report("objects, shuffled order", bestMs { var s = 0L; for (ev in shuffled) s += ev.amount; s })
+    report("row-major long[] (stride 5)", bestMs { var s = 0L; var i = 4; while (i &lt; rows.size) { s += rows[i]; i += 5 }; s })
+    report("column long[]", bestMs { var s = 0L; for (a in e.amount) s += a; s })
+    println("bytes scanned: row-major %,d MB, column %,d MB".format(Locale.ROOT, rows.size * 8L / 1_000_000, n * 8L / 1_000_000))
+
+    // SUM(amount) WHERE country = 'NZ' AND type = 'purchase'
+    val nz = Events.COUNTRIES.indexOf("NZ"); val purchase = Events.TYPES.indexOf("purchase")
+    println("SUM(amount) WHERE country = 'NZ' AND type = 'purchase'")
+    report("early: build each row, then filter", bestMs {
+        var s = 0L
+        for (i in 0 until n) {
+            val ev = Event(e.ts[i], e.user[i], Events.COUNTRIES[e.country[i]], Events.TYPES[e.type[i]], e.amount[i])
+            if (ev.country == "NZ" &amp;&amp; ev.type == "purchase") s += ev.amount
+        }
+        s
+    })
+    report("late: filter columns, then fetch", bestMs { sumLate(e, nz, purchase) })
+    val sel = select(e.country, nz)
+    println("selection vectors: %,d rows have NZ, %,d of those are purchases".format(Locale.ROOT, sel.size, refine(e.type, sel, purchase).size))
+}
+
+// Positions where col[i] == code: a selection vector.
+fun select(col: IntArray, code: Int): IntArray {
+    val out = IntArray(col.size); var k = 0
+    for (i in col.indices) if (col[i] == code) out[k++] = i
+    return out.copyOf(k)
+}
+
+// Keep only the positions whose value in a second column matches.
+fun refine(col: IntArray, positions: IntArray, code: Int): IntArray {
+    val out = IntArray(positions.size); var k = 0
+    for (p in positions) if (col[p] == code) out[k++] = p
+    return out.copyOf(k)
+}
+
+// Late materialisation: two cheap integer scans, then read amount only for the survivors.
+fun sumLate(e: Events, country: Int, type: Int): Long {
+    var s = 0L
+    for (p in refine(e.type, select(e.country, country), type)) s += e.amount[p]
+    return s
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Layout.java</figcaption>
+<pre><code class="language-java">import java.util.*;
+import java.util.function.LongSupplier;
+
+public class Layout {
+    // One row as an object: what an ORM or a List&lt;Event&gt; gives you.
+    record Event(long ts, int user, String country, String type, long amount) {}
+
+    static void report(String name, LongSupplier task) {
+        double best = Double.MAX_VALUE;
+        long result = 0;
+        for (int run = 0; run &lt; 15; run++) {                           // early runs warm up the JIT (L16)
+            long t = System.nanoTime();
+            result = task.getAsLong();
+            best = Math.min(best, (System.nanoTime() - t) / 1e6);
+        }
+        System.out.printf(Locale.ROOT, "%-34s %8.1f ms   sum %,d%n", name, best, result);
+    }
+
+    // Positions where col[i] == code: a selection vector.
+    static int[] select(int[] col, int code) {
+        int[] out = new int[col.length];
+        int k = 0;
+        for (int i = 0; i &lt; col.length; i++) if (col[i] == code) out[k++] = i;
+        return Arrays.copyOf(out, k);
+    }
+
+    // Keep only the positions whose value in a second column matches.
+    static int[] refine(int[] col, int[] positions, int code) {
+        int[] out = new int[positions.length];
+        int k = 0;
+        for (int p : positions) if (col[p] == code) out[k++] = p;
+        return Arrays.copyOf(out, k);
+    }
+
+    // Late materialisation: two cheap integer scans, then read amount only for the survivors.
+    static long sumLate(Events e, int country, int type) {
+        long s = 0;
+        for (int p : refine(e.type, select(e.country, country), type)) s += e.amount[p];
+        return s;
+    }
+
+    public static void main(String[] args) {
+        Events e = new Events(10_000_000);
+        int n = e.n;
+        List&lt;Event&gt; objects = new ArrayList&lt;&gt;(n);
+        for (int i = 0; i &lt; n; i++)
+            objects.add(new Event(e.ts[i], e.user[i], Events.COUNTRIES.get(e.country[i]), Events.TYPES.get(e.type[i]), e.amount[i]));
+        List&lt;Event&gt; shuffled = new ArrayList&lt;&gt;(objects);
+        Collections.shuffle(shuffled, new Random(1));                  // same objects, scattered order
+        long[] rows = new long[n * 5];                                  // row-major: ts, user, country, type, amount
+        for (int i = 0; i &lt; n; i++) {
+            rows[5 * i] = e.ts[i]; rows[5 * i + 1] = e.user[i]; rows[5 * i + 2] = e.country[i];
+            rows[5 * i + 3] = e.type[i]; rows[5 * i + 4] = e.amount[i];
+        }
+
+        System.out.printf(Locale.ROOT, "SUM(amount) over %,d events%n", n);
+        report("objects, allocation order", () -&gt; { long s = 0; for (Event ev : objects) s += ev.amount(); return s; });
+        report("objects, shuffled order", () -&gt; { long s = 0; for (Event ev : shuffled) s += ev.amount(); return s; });
+        report("row-major long[] (stride 5)", () -&gt; { long s = 0; for (int i = 4; i &lt; rows.length; i += 5) s += rows[i]; return s; });
+        report("column long[]", () -&gt; { long s = 0; for (long a : e.amount) s += a; return s; });
+        System.out.printf(Locale.ROOT, "bytes scanned: row-major %,d MB, column %,d MB%n", rows.length * 8L / 1_000_000, n * 8L / 1_000_000);
+
+        int nz = Events.COUNTRIES.indexOf("NZ"), purchase = Events.TYPES.indexOf("purchase");
+        System.out.println("SUM(amount) WHERE country = 'NZ' AND type = 'purchase'");
+        report("early: build each row, then filter", () -&gt; {
+            long s = 0;
+            for (int i = 0; i &lt; n; i++) {
+                Event ev = new Event(e.ts[i], e.user[i], Events.COUNTRIES.get(e.country[i]), Events.TYPES.get(e.type[i]), e.amount[i]);
+                if (ev.country().equals("NZ") &amp;&amp; ev.type().equals("purchase")) s += ev.amount();
+            }
+            return s;
+        });
+        report("late: filter columns, then fetch", () -&gt; sumLate(e, nz, purchase));
+        int[] sel = select(e.country, nz);
+        System.out.printf(Locale.ROOT, "selection vectors: %,d rows have NZ, %,d of those are purchases%n", sel.length, refine(e.type, sel, purchase).length);
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">SUM(amount) over 10,000,000 events
+objects, allocation order               8.6 ms   sum 4,007,068,491
+objects, shuffled order                41.1 ms   sum 4,007,068,491
+row-major long[] (stride 5)             3.7 ms   sum 4,007,068,491
+column long[]                           2.2 ms   sum 4,007,068,491
+bytes scanned: row-major 400 MB, column 80 MB
+SUM(amount) WHERE country = 'NZ' AND type = 'purchase'
+early: build each row, then filter     15.2 ms   sum 40,640,195
+late: filter columns, then fetch        2.5 ms   sum 40,640,195
+selection vectors: 100,034 rows have NZ, 4,029 of those are purchases</pre>
+<ul>
+  <li><b>The column wins, but by less than you might expect</b>: 2.2 ms against 3.7 ms for row-major. The row-major scan reads every fifth <code>long</code>, so each 128-byte cache line (L22) carries about three useful values instead of sixteen. This machine's memory bandwidth is enormous, so even 400 MB takes only a few milliseconds.</li>
+  <li><b>Objects are only as good as their placement.</b> Allocated in order, the objects sit nearly side by side, and the scan stays fast (this number varied between 5 and 9 ms across my runs). Shuffle the list, and every read jumps somewhere new: ten times slower, with the same objects and the same code. That's L22's locality, at full size.</li>
+  <li><b>The bigger win is bytes.</b> Summing a column reads 80 MB; a row store reads all 400 MB to get the same answer. In memory that's a factor of two in time here. On disk, or over a network from object storage, where bandwidth is far lower, reading a fifth of the bytes is most of the story.</li>
+</ul>
+
+<h3>Late materialisation</h3>
+<p>Add a filter: <code>WHERE country = 'NZ' AND type = 'purchase'</code>. The obvious way builds each row, then tests it ("early materialisation"). A column store tests the columns first, as integer codes, and builds nothing until it knows which rows survive. <code>select</code> returns a <dfn>selection vector</dfn>, the positions that match; <code>refine</code> narrows it with the second column, visiting only those positions; <code>amount</code> is read for the 4,029 survivors alone.</p>
+<p>The output shows the difference: 15.2 ms against 2.5 ms, six times faster, on the same data in memory. Daniel Abadi, Samuel Madden and Nabil Hachem's SIGMOD 2008 paper <a href="https://www.cs.umd.edu/~abadi/papers/abadi-sigmod08.pdf">"Column-Stores vs. Row-Stores: How Different Are They Really?"</a> took a column store apart, optimisation by optimisation. It found that the column layout alone wasn't the point: compression and late materialisation were among the biggest contributors to the speedup.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><code>LongArray</code> and <code>IntArray</code> compile to Java's primitive <code>long[]</code> and <code>int[]</code>: no boxing, same layout. A Kotlin <code>List&lt;Long&gt;</code>, like Java's <code>List&lt;Long&gt;</code>, would box every value into an object and undo the whole point of this part.</li>
+    <li><code>class Event(val ts: Long, …)</code> and Java's <code>record Event(long ts, …)</code> produce the same object layout. Standard Java 25 and 26 can't store an array of objects inline, as structs; the row-major <code>long</code> array is how you fake it. Project Valhalla's value classes (<a href="https://openjdk.org/jeps/401">JEP 401</a>, integrated for JDK 28 as a preview) start to change that.</li>
+    <li><code>bestMs { … }</code> takes a trailing lambda returning <code>Long</code>; Java passes a <code>LongSupplier</code>, which avoids boxing the result.</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: order the filters</div>
+  <ol>
+    <li>Swap the two filters in <code>sumLate</code>: select on <code>type</code> first (purchases are 4% of rows), then refine on <code>country</code> (NZ is about 1%). Predict whether it gets faster or slower, then time both orders.</li>
+    <li>Print the size of the selection vector after the first filter in each order.</li>
+    <li>Write one sentence: what should a query planner know to pick the order?</li>
+  </ol>
+  <details class="solution"><summary>What to check</summary>
+    <p>NZ first keeps 100,034 positions after the first scan; purchase first keeps about 400,000, four times more, so the second filter does four times more random-access work. Both orders scan one full column first, which is most of the time, so the gap is modest. Expect "NZ first" to win by a little, and check your own numbers. A planner picks the most selective filter first, and to know which that is, it needs statistics: how often each value occurs. That's what the cost-based optimisers of <a href="e20-query-engine.html">E20</a> keep, and what Part 2's zone maps summarise per block.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p1">
+  <div class="label">Practice · Columns and selection vectors</div>
+<p>Turn a list of rows into columns, then answer <code>SUM(amount) WHERE country = ? AND type = ?</code> the late-materialisation way.</p>
+<ul>
+  <li><code>toColumns</code>: dictionary-encode <code>country</code> and <code>type</code> (codes in first-seen order) and copy <code>amount</code> into a <code>LongArray</code>.</li>
+  <li><code>select(col, code)</code>: the positions where the column equals <code>code</code>, ascending. <code>refine(col, positions, code)</code>: the subset of <code>positions</code> where this second column matches.</li>
+  <li><code>sumWhere</code>: look up both codes (a value that never occurs matches nothing), select, refine, then sum <code>amount</code> only at the surviving positions.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">data class Sale(val country: String, val type: String, val amount: Long)
+
+class Columns(val country: IntArray, val type: IntArray, val amount: LongArray,
+              val countries: List&lt;String&gt;, val types: List&lt;String&gt;)
+
+fun toColumns(rows: List&lt;Sale&gt;): Columns = TODO("dictionary codes in first-seen order, plus the amount column")
+
+fun select(col: IntArray, code: Int): IntArray = TODO("positions where col[i] == code")
+
+fun refine(col: IntArray, positions: IntArray, code: Int): IntArray = TODO("the positions whose col value matches")
+
+fun sumWhere(c: Columns, country: String, type: String): Long = TODO("codes, select, refine, then sum amount")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class ColumnsTest {
+    private val rows = listOf(
+        Sale("NZ", "view", 0), Sale("US", "purchase", 500), Sale("NZ", "purchase", 120),
+        Sale("DE", "view", 0), Sale("NZ", "purchase", 80), Sale("US", "view", 0),
+    )
+
+    @Test fun `codes are given in first-seen order`() {
+        val c = toColumns(rows)
+        assertEquals(listOf("NZ", "US", "DE"), c.countries)
+        assertArrayEquals(intArrayOf(0, 1, 0, 2, 0, 1), c.country)
+        assertArrayEquals(intArrayOf(0, 1, 1, 0, 1, 0), c.type)
+        assertArrayEquals(longArrayOf(0, 500, 120, 0, 80, 0), c.amount)
+    }
+
+    @Test fun `select returns ascending positions`() {
+        assertArrayEquals(intArrayOf(0, 2, 4), select(intArrayOf(0, 1, 0, 2, 0, 1), 0))
+        assertArrayEquals(intArrayOf(), select(intArrayOf(0, 1), 7))
+    }
+
+    @Test fun `refine only looks at the positions it is given`() {
+        assertArrayEquals(intArrayOf(2, 4), refine(intArrayOf(0, 1, 1, 0, 1, 0), intArrayOf(0, 2, 4), 1))
+    }
+
+    @Test fun `sumWhere adds amount only for rows matching both`() {
+        assertEquals(200L, sumWhere(toColumns(rows), "NZ", "purchase"))
+        assertEquals(500L, sumWhere(toColumns(rows), "US", "purchase"))
+    }
+
+    @Test fun `a value that never occurs matches nothing`() {
+        assertEquals(0L, sumWhere(toColumns(rows), "FR", "purchase"))
+        assertEquals(0L, sumWhere(toColumns(rows), "NZ", "refund"))
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    record Sale(String country, String type, long amount) {}
+
+    record Columns(int[] country, int[] type, long[] amount, List&lt;String&gt; countries, List&lt;String&gt; types) {}
+
+    static Columns toColumns(List&lt;Sale&gt; rows) {
+        throw new UnsupportedOperationException("TODO: dictionary codes in first-seen order, plus the amount column");
+    }
+
+    static int[] select(int[] col, int code) {
+        throw new UnsupportedOperationException("TODO: positions where col[i] == code");
+    }
+
+    static int[] refine(int[] col, int[] positions, int code) {
+        throw new UnsupportedOperationException("TODO: the positions whose col value matches");
+    }
+
+    static long sumWhere(Columns c, String country, String type) {
+        throw new UnsupportedOperationException("TODO: codes, select, refine, then sum amount");
+    }
+
+    // CHECKS
+    static final List&lt;Sale&gt; ROWS = List.of(
+        new Sale("NZ", "view", 0), new Sale("US", "purchase", 500), new Sale("NZ", "purchase", 120),
+        new Sale("DE", "view", 0), new Sale("NZ", "purchase", 80), new Sale("US", "view", 0));
+
+    public static void main(String[] args) {
+        check("codes are given in first-seen order", "[NZ, US, DE] [0, 1, 0, 2, 0, 1] [0, 1, 1, 0, 1, 0] [0, 500, 120, 0, 80, 0]", () -&gt; {
+            Columns c = toColumns(ROWS);
+            return c.countries() + " " + Arrays.toString(c.country()) + " " + Arrays.toString(c.type()) + " " + Arrays.toString(c.amount());
+        });
+        check("select returns ascending positions", "[0, 2, 4] []",
+            () -&gt; Arrays.toString(select(new int[] {0, 1, 0, 2, 0, 1}, 0)) + " " + Arrays.toString(select(new int[] {0, 1}, 7)));
+        check("refine only looks at the positions it is given", "[2, 4]",
+            () -&gt; Arrays.toString(refine(new int[] {0, 1, 1, 0, 1, 0}, new int[] {0, 2, 4}, 1)));
+        check("sumWhere adds amount only for rows matching both", List.of(200L, 500L),
+            () -&gt; List.of(sumWhere(toColumns(ROWS), "NZ", "purchase"), sumWhere(toColumns(ROWS), "US", "purchase")));
+        check("a value that never occurs matches nothing", List.of(0L, 0L),
+            () -&gt; List.of(sumWhere(toColumns(ROWS), "FR", "purchase"), sumWhere(toColumns(ROWS), "NZ", "refund")));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>A <code>LinkedHashMap&lt;String, Int&gt;</code> remembers insertion order, so <code>getOrPut(value) { map.size }</code> hands out 0, 1, 2… in first-seen order, and <code>map.keys.toList()</code> is the dictionary.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p><code>select</code> walks every index; <code>refine</code> walks only <code>positions</code>. That's the whole point of a selection vector: the second filter does less work than the first.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>In <code>sumWhere</code>, <code>indexOf</code> returns -1 for a value that isn't in the dictionary: return 0 straight away. Otherwise <code>refine(c.type, select(c.country, cc), tc).sumOf { c.amount[it] }</code>. In Java, collect positions into an <code>int[]</code> with a counter and <code>Arrays.copyOf</code>, as <code>Layout.java</code> does.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">data class Sale(val country: String, val type: String, val amount: Long)
+
+class Columns(val country: IntArray, val type: IntArray, val amount: LongArray,
+              val countries: List&lt;String&gt;, val types: List&lt;String&gt;)
+
+fun toColumns(rows: List&lt;Sale&gt;): Columns {
+    val countries = LinkedHashMap&lt;String, Int&gt;(); val types = LinkedHashMap&lt;String, Int&gt;()
+    val country = IntArray(rows.size) { countries.getOrPut(rows[it].country) { countries.size } }
+    val type = IntArray(rows.size) { types.getOrPut(rows[it].type) { types.size } }
+    return Columns(country, type, LongArray(rows.size) { rows[it].amount }, countries.keys.toList(), types.keys.toList())
+}
+
+fun select(col: IntArray, code: Int): IntArray = col.indices.filter { col[it] == code }.toIntArray()
+
+fun refine(col: IntArray, positions: IntArray, code: Int): IntArray = positions.filter { col[it] == code }.toIntArray()
+
+fun sumWhere(c: Columns, country: String, type: String): Long {
+    val cc = c.countries.indexOf(country); val tc = c.types.indexOf(type)
+    if (cc &lt; 0 || tc &lt; 0) return 0                                   // never seen: nothing can match
+    return refine(c.type, select(c.country, cc), tc).sumOf { c.amount[it] }
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    record Sale(String country, String type, long amount) {}
+
+    record Columns(int[] country, int[] type, long[] amount, List&lt;String&gt; countries, List&lt;String&gt; types) {}
+
+    static Columns toColumns(List&lt;Sale&gt; rows) {
+        Map&lt;String, Integer&gt; countries = new LinkedHashMap&lt;&gt;(), types = new LinkedHashMap&lt;&gt;();
+        int[] country = new int[rows.size()], type = new int[rows.size()];
+        long[] amount = new long[rows.size()];
+        for (int i = 0; i &lt; rows.size(); i++) {
+            Sale s = rows.get(i);
+            country[i] = countries.computeIfAbsent(s.country(), k -&gt; countries.size());
+            type[i] = types.computeIfAbsent(s.type(), k -&gt; types.size());
+            amount[i] = s.amount();
+        }
+        return new Columns(country, type, amount, new ArrayList&lt;&gt;(countries.keySet()), new ArrayList&lt;&gt;(types.keySet()));
+    }
+
+    static int[] select(int[] col, int code) {
+        int[] out = new int[col.length];
+        int k = 0;
+        for (int i = 0; i &lt; col.length; i++) if (col[i] == code) out[k++] = i;
+        return Arrays.copyOf(out, k);
+    }
+
+    static int[] refine(int[] col, int[] positions, int code) {
+        int[] out = new int[positions.length];
+        int k = 0;
+        for (int p : positions) if (col[p] == code) out[k++] = p;
+        return Arrays.copyOf(out, k);
+    }
+
+    static long sumWhere(Columns c, String country, String type) {
+        int cc = c.countries().indexOf(country), tc = c.types().indexOf(type);
+        if (cc &lt; 0 || tc &lt; 0) return 0;                                  // never seen: nothing can match
+        long s = 0;
+        for (int p : refine(c.type(), select(c.country(), cc), tc)) s += c.amount()[p];
+        return s;
+    }
+
+    // CHECKS
+    static final List&lt;Sale&gt; ROWS = List.of(
+        new Sale("NZ", "view", 0), new Sale("US", "purchase", 500), new Sale("NZ", "purchase", 120),
+        new Sale("DE", "view", 0), new Sale("NZ", "purchase", 80), new Sale("US", "view", 0));
+
+    public static void main(String[] args) {
+        check("codes are given in first-seen order", "[NZ, US, DE] [0, 1, 0, 2, 0, 1] [0, 1, 1, 0, 1, 0] [0, 500, 120, 0, 80, 0]", () -&gt; {
+            Columns c = toColumns(ROWS);
+            return c.countries() + " " + Arrays.toString(c.country()) + " " + Arrays.toString(c.type()) + " " + Arrays.toString(c.amount());
+        });
+        check("select returns ascending positions", "[0, 2, 4] []",
+            () -&gt; Arrays.toString(select(new int[] {0, 1, 0, 2, 0, 1}, 0)) + " " + Arrays.toString(select(new int[] {0, 1}, 7)));
+        check("refine only looks at the positions it is given", "[2, 4]",
+            () -&gt; Arrays.toString(refine(new int[] {0, 1, 1, 0, 1, 0}, new int[] {0, 2, 4}, 1)));
+        check("sumWhere adds amount only for rows matching both", List.of(200L, 500L),
+            () -&gt; List.of(sumWhere(toColumns(ROWS), "NZ", "purchase"), sumWhere(toColumns(ROWS), "US", "purchase")));
+        check("a value that never occurs matches nothing", List.of(0L, 0L),
+            () -&gt; List.of(sumWhere(toColumns(ROWS), "FR", "purchase"), sumWhere(toColumns(ROWS), "NZ", "refund")));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> The filters compare small integers, never strings, and the second filter only visits the rows the first one kept. <code>amount</code> is read for the survivors alone: the row is "materialised" as late as possible, which is what made Part 1's late version faster.</p>
+<p><b>Common mistake.</b> Making <code>refine</code> scan the whole second column again. It still compiles, but it throws away the first filter's work, and the test with a given list of positions catches it: position 1 matches "purchase" but wasn't selected.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1 · Rows and columns" data-answer="2">
+  <p class="q">Which query gains most from a column layout?</p>
+  <div class="opts"><button>Load order 42 with every field</button><button>Insert one new payment row now</button><button>Average price per category, all orders</button><button>Update one customer's email address today</button></div>
+  <p class="why">An aggregate over every row that needs only two columns reads a fraction of the table from a column store. The other three are OLTP: a few whole rows by key, where a row store with an index is the right tool.</p>
+  <ol class="whyopts"><li>One row, all fields: a row store reads it in one place, a column store in many.</li><li>An insert touches every column; in a column store that's one write per column file.</li><li>It scans every order but reads only <code>price</code> and <code>category</code>.</li><li>A single-row update is classic OLTP, and expensive in compressed columns.</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1 · Rows and columns" data-answer="0">
+  <p class="q">Shuffling the list of <code>Event</code> objects made the same sum ten times slower. Why?</p>
+  <div class="opts"><button>Most reads now miss the cache</button><button>The shuffled list contains more objects</button><button>The JIT recompiled the summing loop</button><button>Garbage collection ran during the loop</button></div>
+  <p class="why">The objects didn't move; the order of visiting them did. Visiting them in allocation order walks memory forwards, which the caches and prefetcher love. Shuffled, nearly every read is a fresh line from main memory.</p>
+  <ol class="whyopts"><li>Each access lands on a different, unpredictable cache line.</li><li><code>shuffled</code> returns the same ten million references in a new order.</li><li>The loop is the same code for both lists. Only the memory pattern differs.</li><li>The loop allocates nothing, so the GC has no reason to run.</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1 · Rows and columns" data-answer="3">
+  <p class="q">What does "late materialisation" put off until the end?</p>
+  <div class="opts"><button>Reading the file footer metadata</button><button>Compressing the columns on disk</button><button>Sorting the result for display</button><button>Assembling whole rows from columns</button></div>
+  <p class="why">Filters run on columns and pass positions along. Rows (or the columns the result needs) are fetched only for the positions that survive every filter.</p>
+  <ol class="whyopts"><li>The footer is read first, because it says where the columns are.</li><li>Compression happens when the data is written, long before a query.</li><li>Sorting the output is unrelated: it's the last step in either strategy.</li><li>Tuples are built only for surviving positions, so most rows are never built.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>Encodings and zone maps</h2><span class="t">~22 min</span></div>
+
+<p>A column holds one type, often with few distinct values or values close to their neighbours. That makes columns far easier to compress than rows, and a column store picks an encoding per column (often per block of a column). Five encodings cover most of it:</p>
+<ul>
+  <li><b>Dictionary.</b> Store each distinct value once, and the column as small integer codes. <code>country</code> has 12 values: 4 bits each.</li>
+  <li><b>Bit-packing.</b> Store each value in exactly as many bits as the largest needs, back to back. <code>user</code> goes up to 100,000: 17 bits, not 32.</li>
+  <li><b>Run-length encoding (RLE).</b> Store <code>(value, count)</code> for each run of equal neighbours. Brilliant on sorted data, useless on shuffled data.</li>
+  <li><b>Delta.</b> Store the difference from the previous value. Timestamps that arrive in order have small gaps: 0 to 518 ms here, so 10 bits.</li>
+  <li><b>Frame of reference (FOR).</b> Per block, store the minimum once and each value as an offset from it, bit-packed at the block's own width.</li>
+</ul>
+<p>Parquet uses the same toolbox. Its dictionary encoding "builds a dictionary of values encountered in a given column" and stores the codes with its "Run Length Encoding / Bit-Packing Hybrid", and its <code>DELTA_BINARY_PACKED</code> encoding stores, per block, a "min delta" followed by miniblocks, "each of them binary packed with its own bit width" (<a href="https://parquet.apache.org/docs/file-format/data-pages/encodings/">Parquet encodings</a>). That's delta plus frame of reference, the combination this part builds by hand.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Codecs.kt</figcaption>
+<pre><code class="language-kotlin">// Bit-packing: every value stored in exactly `bits` bits, back to back in a LongArray (L48's shifts and masks).
+object BitPack {
+    fun width(max: Long): Int = 64 - java.lang.Long.numberOfLeadingZeros(max)     // bits needed for 0..max
+
+    fun pack(values: LongArray, bits: Int): LongArray {
+        if (bits == 0) return LongArray(0)                                       // all zeros: nothing to store
+        val words = LongArray(((values.size.toLong() * bits + 63) / 64).toInt())
+        for (i in values.indices) {
+            val bit = i.toLong() * bits
+            val w = (bit ushr 6).toInt(); val off = (bit and 63).toInt()
+            words[w] = words[w] or (values[i] shl off)
+            if (off + bits &gt; 64) words[w + 1] = words[w + 1] or (values[i] ushr (64 - off))   // straddles two words
+        }
+        return words
+    }
+
+    fun get(words: LongArray, bits: Int, i: Int): Long {
+        if (bits == 0) return 0
+        val bit = i.toLong() * bits
+        val w = (bit ushr 6).toInt(); val off = (bit and 63).toInt()
+        var v = words[w] ushr off
+        if (off + bits &gt; 64) v = v or (words[w + 1] shl (64 - off))
+        return if (bits == 64) v else v and ((1L shl bits) - 1)
+    }
+}
+
+// Frame of reference: per block, store the minimum once and each value as a small offset from it.
+class ForBlocks(values: LongArray, val block: Int = 1024) {
+    val mins = LongArray((values.size + block - 1) / block)
+    val widths = IntArray(mins.size)
+    val packed = arrayOfNulls&lt;LongArray&gt;(mins.size)
+    val size = values.size
+    init {
+        for (b in mins.indices) {
+            val from = b * block; val to = minOf(values.size, from + block)
+            var min = Long.MAX_VALUE; var max = Long.MIN_VALUE
+            for (i in from until to) { min = minOf(min, values[i]); max = maxOf(max, values[i]) }
+            mins[b] = min; widths[b] = BitPack.width(max - min)
+            packed[b] = BitPack.pack(LongArray(to - from) { values[from + it] - min }, widths[b])
+        }
+    }
+    fun bytes(): Long = mins.size * 9L + packed.sumOf { it!!.size * 8L }      // min (8) + width (1) + words
+    fun sum(): Long {
+        var s = 0L
+        for (b in mins.indices) {
+            val n = minOf(block, size - b * block); val words = packed[b]!!; val bits = widths[b]
+            s += mins[b] * n
+            if (bits &gt; 0) for (i in 0 until n) s += BitPack.get(words, bits, i)
+        }
+        return s
+    }
+}
+
+// Run-length encoding: (value, how many times in a row). This counts the runs.
+fun runs(values: IntArray): Int {
+    if (values.isEmpty()) return 0
+    var r = 1
+    for (i in 1 until values.size) if (values[i] != values[i - 1]) r++
+    return r
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Codecs.java</figcaption>
+<pre><code class="language-java">// Column encodings. (Java's source launcher finds classes by file name, so they nest inside Codecs.)
+final class Codecs {
+    // Bit-packing: every value stored in exactly `bits` bits, back to back in a long[] (L48's shifts and masks).
+    static int width(long max) { return 64 - Long.numberOfLeadingZeros(max); }      // bits needed for 0..max
+
+    static long[] pack(long[] values, int bits) {
+        if (bits == 0) return new long[0];                                          // all zeros: nothing to store
+        long[] words = new long[(int) (((long) values.length * bits + 63) / 64)];
+        for (int i = 0; i &lt; values.length; i++) {
+            long bit = (long) i * bits;
+            int w = (int) (bit &gt;&gt;&gt; 6), off = (int) (bit &amp; 63);
+            words[w] |= values[i] &lt;&lt; off;
+            if (off + bits &gt; 64) words[w + 1] |= values[i] &gt;&gt;&gt; (64 - off);           // straddles two words
+        }
+        return words;
+    }
+
+    static long get(long[] words, int bits, int i) {
+        if (bits == 0) return 0;
+        long bit = (long) i * bits;
+        int w = (int) (bit &gt;&gt;&gt; 6), off = (int) (bit &amp; 63);
+        long v = words[w] &gt;&gt;&gt; off;
+        if (off + bits &gt; 64) v |= words[w + 1] &lt;&lt; (64 - off);
+        return bits == 64 ? v : v &amp; ((1L &lt;&lt; bits) - 1);
+    }
+
+    // Frame of reference: per block, store the minimum once and each value as a small offset from it.
+    static final class ForBlocks {
+        final int block, size;
+        final long[] mins;
+        final int[] widths;
+        final long[][] packed;
+
+        ForBlocks(long[] values) { this(values, 1024); }
+
+        ForBlocks(long[] values, int block) {
+            this.block = block; size = values.length;
+            int blocks = (values.length + block - 1) / block;
+            mins = new long[blocks]; widths = new int[blocks]; packed = new long[blocks][];
+            for (int b = 0; b &lt; blocks; b++) {
+                int from = b * block, to = Math.min(values.length, from + block);
+                long min = Long.MAX_VALUE, max = Long.MIN_VALUE;
+                for (int i = from; i &lt; to; i++) { min = Math.min(min, values[i]); max = Math.max(max, values[i]); }
+                mins[b] = min; widths[b] = width(max - min);
+                long[] offsets = new long[to - from];
+                for (int i = from; i &lt; to; i++) offsets[i - from] = values[i] - min;
+                packed[b] = pack(offsets, widths[b]);
+            }
+        }
+
+        long bytes() {                                                              // min (8) + width (1) + words
+            long words = 0;
+            for (long[] p : packed) words += p.length * 8L;
+            return mins.length * 9L + words;
+        }
+
+        long sum() {
+            long s = 0;
+            for (int b = 0; b &lt; mins.length; b++) {
+                int n = Math.min(block, size - b * block), bits = widths[b];
+                s += mins[b] * n;
+                if (bits &gt; 0) for (int i = 0; i &lt; n; i++) s += get(packed[b], bits, i);
+            }
+            return s;
+        }
+    }
+
+    // Run-length encoding: (value, how many times in a row). This counts the runs.
+    static int runs(int[] values) {
+        if (values.length == 0) return 0;
+        int r = 1;
+        for (int i = 1; i &lt; values.length; i++) if (values[i] != values[i - 1]) r++;
+        return r;
+    }
+}</code></pre></figure>
+</div>
+<p><code>BitPack</code> is L48 in practice: the value goes in at bit offset <code>i × bits</code>, shifted with <code>shl</code>, and spills into the next <code>long</code> when it straddles a word boundary. One edge case bit me while writing it: a block of identical values needs 0 bits, and an empty array, which <code>pack</code> has to return before touching <code>words[0]</code>. <code>Encodings</code> applies each encoding to its natural column:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Encodings.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.Locale
+
+fun main() {
+    val e = Events(10_000_000)
+    val n = e.n
+    fun mb(bytes: Long) = bytes / 1e6
+    fun row(col: String, enc: String, plain: Long, encoded: Long) =
+        println("%-8s %-30s %7.1f MB -&gt; %6.1f MB  %5.1fx".format(Locale.ROOT, col, enc, mb(plain), mb(encoded), plain.toDouble() / encoded))
+
+    // Strings as length + bytes (like Parquet's PLAIN byte arrays) vs a dictionary of 12 plus 4-bit codes.
+    val plainCountry = e.country.sumOf { 4L + Events.COUNTRIES[it].length }
+    val cBits = BitPack.width(Events.COUNTRIES.size - 1L)
+    row("country", "dictionary + $cBits-bit codes", plainCountry, Events.COUNTRIES.sumOf { 4L + it.length } + n * cBits / 8L)
+    val tBits = BitPack.width(Events.TYPES.size - 1L)
+    row("type", "dictionary + $tBits-bit codes", e.type.sumOf { 4L + Events.TYPES[it].length }, n * tBits / 8L + 40)
+    val uBits = BitPack.width(e.user.max().toLong())
+    row("user", "bit-packed, $uBits bits", 4L * n, (n.toLong() * uBits + 7) / 8)
+    val deltas = LongArray(n) { if (it == 0) 0 else e.ts[it] - e.ts[it - 1] }
+    val dBits = BitPack.width(deltas.max())
+    row("ts", "delta + $dBits-bit packed", 8L * n, 8 + (n.toLong() * dBits + 7) / 8)
+    val amountFor = ForBlocks(e.amount)
+    row("amount", "frame of reference, 1024/block", 8L * n, amountFor.bytes())
+    val zeroBlocks = amountFor.widths.count { it == 0 }
+    println("amount: %d of %d blocks are all zero; the rest need up to %d bits".format(Locale.ROOT, zeroBlocks, amountFor.widths.size, amountFor.widths.max()))
+
+    // Order matters. Sorting the rows by one column helps that column and the columns that follow it.
+    val sortedCountry = e.country.sortedArray()
+    println("country runs: %,d in arrival order, %,d once sorted".format(Locale.ROOT, runs(e.country), runs(sortedCountry)))
+    val byType = LongArray(n); var k = 0
+    for (t in Events.TYPES.indices) for (i in 0 until n) if (e.type[i] == t) byType[k++] = e.amount[i]
+    val sortedFor = ForBlocks(byType)
+    println("amount, rows sorted by type: %.1f MB, %d of %d blocks all zero".format(Locale.ROOT,
+        mb(sortedFor.bytes()), sortedFor.widths.count { it == 0 }, sortedFor.widths.size))
+
+    // Scan speed: summing a column straight from its encoded form.
+    val packedTs = BitPack.pack(deltas, dBits)
+    report2("SUM(amount) plain long[]", bestMs { var s = 0L; for (a in e.amount) s += a; s })
+    report2("SUM(amount) from FOR blocks", bestMs { amountFor.sum() })
+    report2("MAX(ts) plain long[]", bestMs { var m = 0L; for (t in e.ts) m = maxOf(m, t); m })
+    report2("MAX(ts) by decoding deltas", bestMs { var t = e.ts[0]; for (i in 1 until n) t += BitPack.get(packedTs, dBits, i); t })
+}
+
+fun report2(name: String, r: Pair&lt;Double, Long&gt;) = println("%-30s %7.1f ms  -&gt; %,d".format(Locale.ROOT, name, r.first, r.second))
+
+fun bestMs(runs: Int = 15, task: () -&gt; Long): Pair&lt;Double, Long&gt; {
+    var best = Double.MAX_VALUE; var result = 0L
+    repeat(runs) { val t = System.nanoTime(); result = task(); best = minOf(best, (System.nanoTime() - t) / 1e6) }
+    return best to result
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Encodings.java</figcaption>
+<pre><code class="language-java">import java.util.Arrays;
+import java.util.Locale;
+import java.util.function.LongSupplier;
+
+public class Encodings {
+    static double mb(long bytes) { return bytes / 1e6; }
+
+    static void row(String col, String enc, long plain, long encoded) {
+        System.out.printf(Locale.ROOT, "%-8s %-30s %7.1f MB -&gt; %6.1f MB  %5.1fx%n", col, enc, mb(plain), mb(encoded), (double) plain / encoded);
+    }
+
+    static void report(String name, LongSupplier task) {
+        double best = Double.MAX_VALUE;
+        long result = 0;
+        for (int run = 0; run &lt; 15; run++) {
+            long t = System.nanoTime();
+            result = task.getAsLong();
+            best = Math.min(best, (System.nanoTime() - t) / 1e6);
+        }
+        System.out.printf(Locale.ROOT, "%-30s %7.1f ms  -&gt; %,d%n", name, best, result);
+    }
+
+    public static void main(String[] args) {
+        Events e = new Events(10_000_000);
+        int n = e.n;
+
+        // Strings as length + bytes (like Parquet's PLAIN byte arrays) vs a dictionary of 12 plus 4-bit codes.
+        long plainCountry = 0, plainType = 0, dict = 0;
+        for (int c : e.country) plainCountry += 4 + Events.COUNTRIES.get(c).length();
+        for (int t : e.type) plainType += 4 + Events.TYPES.get(t).length();
+        for (String c : Events.COUNTRIES) dict += 4 + c.length();
+        int cBits = Codecs.width(Events.COUNTRIES.size() - 1L);
+        row("country", "dictionary + " + cBits + "-bit codes", plainCountry, dict + n * cBits / 8L);
+        int tBits = Codecs.width(Events.TYPES.size() - 1L);
+        row("type", "dictionary + " + tBits + "-bit codes", plainType, n * tBits / 8L + 40);
+        int uBits = Codecs.width(Arrays.stream(e.user).max().getAsInt());
+        row("user", "bit-packed, " + uBits + " bits", 4L * n, ((long) n * uBits + 7) / 8);
+        long[] deltas = new long[n];
+        for (int i = 1; i &lt; n; i++) deltas[i] = e.ts[i] - e.ts[i - 1];
+        int dBits = Codecs.width(Arrays.stream(deltas).max().getAsLong());
+        row("ts", "delta + " + dBits + "-bit packed", 8L * n, 8 + ((long) n * dBits + 7) / 8);
+        Codecs.ForBlocks amountFor = new Codecs.ForBlocks(e.amount);
+        row("amount", "frame of reference, 1024/block", 8L * n, amountFor.bytes());
+        System.out.printf(Locale.ROOT, "amount: %d of %d blocks are all zero; the rest need up to %d bits%n",
+            Arrays.stream(amountFor.widths).filter(w -&gt; w == 0).count(), amountFor.widths.length, Arrays.stream(amountFor.widths).max().getAsInt());
+
+        // Order matters. Sorting the rows by one column helps that column and the columns that follow it.
+        int[] sortedCountry = e.country.clone();
+        Arrays.sort(sortedCountry);
+        System.out.printf(Locale.ROOT, "country runs: %,d in arrival order, %,d once sorted%n", Codecs.runs(e.country), Codecs.runs(sortedCountry));
+        long[] byType = new long[n];
+        int k = 0;
+        for (int t = 0; t &lt; Events.TYPES.size(); t++) for (int i = 0; i &lt; n; i++) if (e.type[i] == t) byType[k++] = e.amount[i];
+        Codecs.ForBlocks sortedFor = new Codecs.ForBlocks(byType);
+        System.out.printf(Locale.ROOT, "amount, rows sorted by type: %.1f MB, %d of %d blocks all zero%n",
+            mb(sortedFor.bytes()), Arrays.stream(sortedFor.widths).filter(w -&gt; w == 0).count(), sortedFor.widths.length);
+
+        // Scan speed: summing a column straight from its encoded form.
+        long[] packedTs = Codecs.pack(deltas, dBits);
+        report("SUM(amount) plain long[]", () -&gt; { long s = 0; for (long a : e.amount) s += a; return s; });
+        report("SUM(amount) from FOR blocks", amountFor::sum);
+        report("MAX(ts) plain long[]", () -&gt; { long m = 0; for (long t : e.ts) m = Math.max(m, t); return m; });
+        report("MAX(ts) by decoding deltas", () -&gt; { long t = e.ts[0]; for (int i = 1; i &lt; n; i++) t += Codecs.get(packedTs, dBits, i); return t; });
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">country  dictionary + 4-bit codes          60.0 MB -&gt;    5.0 MB   12.0x
+type     dictionary + 2-bit codes          83.6 MB -&gt;    2.5 MB   33.4x
+user     bit-packed, 17 bits               40.0 MB -&gt;   21.3 MB    1.9x
+ts       delta + 10-bit packed             80.0 MB -&gt;   12.5 MB    6.4x
+amount   frame of reference, 1024/block    80.0 MB -&gt;   18.8 MB    4.2x
+amount: 0 of 9766 blocks are all zero; the rest need up to 15 bits
+country runs: 8,507,392 in arrival order, 12 once sorted
+amount, rows sorted by type: 0.8 MB, 9375 of 9766 blocks all zero
+SUM(amount) plain long[]           2.2 ms  -&gt; 4,007,068,491
+SUM(amount) from FOR blocks        6.2 ms  -&gt; 4,007,068,491
+MAX(ts) plain long[]               4.3 ms  -&gt; 1,796,081,102,206
+MAX(ts) by decoding deltas         5.9 ms  -&gt; 1,796,081,102,206</pre>
+<ul>
+  <li><b>Low-cardinality strings shrink most</b>: 12× and 33× for <code>country</code> and <code>type</code>. Dictionary encoding also makes filtering faster, as Part 1 showed: comparing small ints, not strings.</li>
+  <li><b>FOR on <code>amount</code> disappoints</b>: 4.2×. One purchase in a block of 1,024 forces 15 bits on the whole block, and with 4% purchases, every block has one.</li>
+  <li><b>Sorting changes everything.</b> Sorted, <code>country</code> collapses from 8.5 million runs to 12. And sorting the rows by <code>type</code> puts every purchase together, so 96% of the <code>amount</code> blocks become all zeros: 18.8 MB becomes 0.8 MB. The sort key of a table is a compression decision for <em>every</em> column, not just the one you sort by.</li>
+  <li><b>Decoding costs CPU.</b> Summing from FOR blocks took 6.2 ms against 2.2 ms for the plain array, because my <code>BitPack.get</code> decodes one value at a time. In memory, on this machine, plain wins. Real engines decode whole blocks with SIMD instructions (Parquet's delta encoding cites Lemire and Boytsov's "Decoding billions of integers per second through vectorization"), and when the data comes from disk or the network, reading a fifth of the bytes beats a little extra CPU.</li>
+</ul>
+
+<h3>Zone maps: skipping without reading</h3>
+<p>The cheapest data is the data you never read. A <dfn>zone map</dfn> stores the min and max of a column for every block of rows; a query checks it first and skips every block whose range can't hold a match. The Parquet docs explain why its page index exists: earlier, "Statistics are stored for ColumnChunks in ColumnMetaData and for individual pages inside DataPageHeader structs", so a reader had to touch every page header to decide; the page index lets range scans on a sorted column "only need to read the exact data pages that contain relevant data" (<a href="https://parquet.apache.org/docs/file-format/pageindex/">Parquet page index</a>).</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · ZoneMaps.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.Locale
+
+// A zone map: the min and max of a column in every block of rows. Tiny, and built while writing.
+class ZoneMap(col: LongArray, val block: Int = 65_536) {
+    val min = LongArray((col.size + block - 1) / block) { b -&gt; (b * block until minOf(col.size, (b + 1) * block)).minOf { col[it] } }
+    val max = LongArray(min.size) { b -&gt; (b * block until minOf(col.size, (b + 1) * block)).maxOf { col[it] } }
+    fun mayContain(b: Int, lo: Long, hi: Long) = max[b] &gt;= lo &amp;&amp; min[b] &lt;= hi
+}
+
+// SUM(amount) WHERE lo &lt;= col &lt;= hi, reading only the blocks the zone map can't rule out.
+fun sumWhere(col: LongArray, amount: LongArray, lo: Long, hi: Long, zm: ZoneMap?): Pair&lt;Long, Int&gt; {
+    val block = zm?.block ?: col.size
+    var s = 0L; var read = 0
+    for (b in 0 until (col.size + block - 1) / block) {
+        if (zm != null &amp;&amp; !zm.mayContain(b, lo, hi)) continue                     // skipped without reading
+        read++
+        for (i in b * block until minOf(col.size, (b + 1) * block)) if (col[i] in lo..hi) s += amount[i]
+    }
+    return s to read
+}
+
+fun main() {
+    val e = Events(10_000_000)
+    val ts = e.ts
+    val user = LongArray(e.n) { e.user[it].toLong() }
+    val tsMap = ZoneMap(ts); val userMap = ZoneMap(user)
+    val blocks = tsMap.min.size
+    println("%,d rows in %d blocks of 65,536; a zone map is %d longs per column".format(Locale.ROOT, e.n, blocks, 2 * blocks))
+
+    fun run(name: String, col: LongArray, amount: LongArray, lo: Long, hi: Long, zm: ZoneMap) {
+        var r = 0L to 0
+        val full = bestMs { r = sumWhere(col, amount, lo, hi, null); r.first }
+        val skip = bestMs { r = sumWhere(col, amount, lo, hi, zm); r.first }
+        println("%-28s sum %,13d  blocks read %3d of %d  %6.2f ms vs %6.2f ms full scan".format(Locale.ROOT,
+            name, r.first, r.second, blocks, skip.first, full.first))
+    }
+    val day10 = Events.START + 10 * 86_400_000L
+    run("ts in one hour of day 10", ts, e.amount, day10, day10 + 3_600_000 - 1, tsMap)
+    run("user = 42, arrival order", user, e.amount, 42, 42, userMap)
+
+    // Sort the rows by user (a counting sort: users are 1..100,000) and build the zone map again.
+    val start = IntArray(100_002)
+    for (u in e.user) start[u + 1]++
+    for (u in 1 until start.size) start[u] += start[u - 1]
+    val userSorted = LongArray(e.n); val amountSorted = LongArray(e.n)
+    for (i in 0 until e.n) { val p = start[e.user[i]]++; userSorted[p] = user[i]; amountSorted[p] = e.amount[i] }
+    run("user = 42, sorted by user", userSorted, amountSorted, 42, 42, ZoneMap(userSorted))
+}
+
+fun bestMs(runs: Int = 15, task: () -&gt; Long): Pair&lt;Double, Long&gt; {
+    var best = Double.MAX_VALUE; var result = 0L
+    repeat(runs) { val t = System.nanoTime(); result = task(); best = minOf(best, (System.nanoTime() - t) / 1e6) }
+    return best to result
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · ZoneMaps.java</figcaption>
+<pre><code class="language-java">import java.util.Locale;
+import java.util.function.LongSupplier;
+
+public class ZoneMaps {
+    // A zone map: the min and max of a column in every block of rows. Tiny, and built while writing.
+    static final class ZoneMap {
+        final int block;
+        final long[] min, max;
+
+        ZoneMap(long[] col) { this(col, 65_536); }
+
+        ZoneMap(long[] col, int block) {
+            this.block = block;
+            int blocks = (col.length + block - 1) / block;
+            min = new long[blocks]; max = new long[blocks];
+            for (int b = 0; b &lt; blocks; b++) {
+                long lo = Long.MAX_VALUE, hi = Long.MIN_VALUE;
+                for (int i = b * block; i &lt; Math.min(col.length, (b + 1) * block); i++) { lo = Math.min(lo, col[i]); hi = Math.max(hi, col[i]); }
+                min[b] = lo; max[b] = hi;
+            }
+        }
+
+        boolean mayContain(int b, long lo, long hi) { return max[b] &gt;= lo &amp;&amp; min[b] &lt;= hi; }
+    }
+
+    static long lastSum;
+    static int lastRead;
+
+    // SUM(amount) WHERE lo &lt;= col &lt;= hi, reading only the blocks the zone map can't rule out.
+    static long sumWhere(long[] col, long[] amount, long lo, long hi, ZoneMap zm) {
+        int block = zm != null ? zm.block : col.length;
+        long s = 0;
+        int read = 0;
+        for (int b = 0; b &lt; (col.length + block - 1) / block; b++) {
+            if (zm != null &amp;&amp; !zm.mayContain(b, lo, hi)) continue;                   // skipped without reading
+            read++;
+            for (int i = b * block; i &lt; Math.min(col.length, (b + 1) * block); i++) if (col[i] &gt;= lo &amp;&amp; col[i] &lt;= hi) s += amount[i];
+        }
+        lastSum = s; lastRead = read;
+        return s;
+    }
+
+    static double bestMs(LongSupplier task) {
+        double best = Double.MAX_VALUE;
+        for (int run = 0; run &lt; 15; run++) {
+            long t = System.nanoTime();
+            task.getAsLong();
+            best = Math.min(best, (System.nanoTime() - t) / 1e6);
+        }
+        return best;
+    }
+
+    static int blocks;
+
+    static void run(String name, long[] col, long[] amount, long lo, long hi, ZoneMap zm) {
+        double full = bestMs(() -&gt; sumWhere(col, amount, lo, hi, null));
+        double skip = bestMs(() -&gt; sumWhere(col, amount, lo, hi, zm));
+        System.out.printf(Locale.ROOT, "%-28s sum %,13d  blocks read %3d of %d  %6.2f ms vs %6.2f ms full scan%n",
+            name, lastSum, lastRead, blocks, skip, full);
+    }
+
+    public static void main(String[] args) {
+        Events e = new Events(10_000_000);
+        long[] ts = e.ts;
+        long[] user = new long[e.n];
+        for (int i = 0; i &lt; e.n; i++) user[i] = e.user[i];
+        ZoneMap tsMap = new ZoneMap(ts), userMap = new ZoneMap(user);
+        blocks = tsMap.min.length;
+        System.out.printf(Locale.ROOT, "%,d rows in %d blocks of 65,536; a zone map is %d longs per column%n", e.n, blocks, 2 * blocks);
+
+        long day10 = Events.START + 10 * 86_400_000L;
+        run("ts in one hour of day 10", ts, e.amount, day10, day10 + 3_600_000 - 1, tsMap);
+        run("user = 42, arrival order", user, e.amount, 42, 42, userMap);
+
+        // Sort the rows by user (a counting sort: users are 1..100,000) and build the zone map again.
+        int[] start = new int[100_002];
+        for (int u : e.user) start[u + 1]++;
+        for (int u = 1; u &lt; start.length; u++) start[u] += start[u - 1];
+        long[] userSorted = new long[e.n], amountSorted = new long[e.n];
+        for (int i = 0; i &lt; e.n; i++) { int p = start[e.user[i]]++; userSorted[p] = user[i]; amountSorted[p] = e.amount[i]; }
+        run("user = 42, sorted by user", userSorted, amountSorted, 42, 42, new ZoneMap(userSorted));
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">10,000,000 rows in 153 blocks of 65,536; a zone map is 306 longs per column
+ts in one hour of day 10     sum     5,000,491  blocks read   2 of 153    0.03 ms vs   2.57 ms full scan
+user = 42, arrival order     sum        47,240  blocks read 153 of 153    2.81 ms vs   2.81 ms full scan
+user = 42, sorted by user    sum        47,240  blocks read   1 of 153    0.02 ms vs   2.79 ms full scan</pre>
+<p>A one-hour window reads 2 of 153 blocks, because <code>ts</code> grows with arrival order: almost 100 times faster than the scan. <code>user = 42</code> reads all 153, because every block holds users from 1 to 100,000. Sort the rows by user and the same query reads one block. Zone maps work on whatever the data is clustered by, which is usually time, and do nothing for the rest. A zone map is also tiny: 306 numbers for ten million rows.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><code>object BitPack</code> is a singleton namespace for functions. Java uses static methods; here they nest in <code>Codecs</code>, because the Java source launcher finds a class by its file name.</li>
+    <li><code>LongArray(n) { b -> … }</code> builds the zone map's arrays with an initialiser lambda per element; Java allocates then loops.</li>
+    <li><code>col[i] in lo..hi</code> reads as the predicate. Java writes <code>col[i] &gt;= lo &amp;&amp; col[i] &lt;= hi</code>, and the JIT compiles both to the same two comparisons.</li>
+    <li>Bit operators are named in Kotlin (<code>shl</code>, <code>ushr</code>, <code>or</code>, <code>and</code>) and symbols in Java (<code>&lt;&lt;</code>, <code>&gt;&gt;&gt;</code>, <code>|</code>, <code>&amp;</code>); the bytecode is identical (L48).</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: pick the block size</div>
+  <ol>
+    <li>Run <code>ForBlocks(e.amount, block)</code> for block sizes 64, 256, 1,024 and 8,192, in arrival order and with the rows sorted by <code>type</code>. Print the encoded size each time.</li>
+    <li>Rebuild the <code>ts</code> zone map with blocks of 4,096 and 1,048,576 rows. How many blocks does the one-hour query read each time, and how many rows is that?</li>
+    <li>Write two sentences on the trade-off in each case.</li>
+  </ol>
+  <details class="solution"><summary>What to check</summary>
+    <p>For FOR, smaller blocks mean more blocks without a purchase in arrival order (0.96<sup>64</sup> is about 7%, so a few), but each block pays 9 bytes of header: the gain is small. Sorted by type, nearly every block is zero whatever the size, and small blocks only add headers. For zone maps, smaller blocks skip more precisely (the hour is about 14,000 rows, so 4,096-row blocks read 4 or 5 blocks, about 20,000 rows, against two blocks of 65,536 rows, or one of a million) but cost more metadata and more per-block overhead. That's the same trade-off Parquet's docs describe for page size: "Small pages are better for point lookups", while "Large pages need less metadata" and "typically compress and encode better" (<a href="https://parquet.apache.org/docs/file-format/configurations/">Parquet configurations</a>).</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p2">
+  <div class="label">Practice · Run lengths and bit widths</div>
+<ul>
+  <li><code>rle(values)</code>: run-length encode, as <code>(value, count)</code> pairs. <code>unrle(runs)</code> turns them back into the column.</li>
+  <li><code>bitsNeeded(max)</code>: how many bits hold every value from 0 to <code>max</code> (0 needs 0 bits, 255 needs 8, 256 needs 9). L48's bit tricks do it in one line.</li>
+  <li><code>frameOfReference(values)</code>: the block's minimum and the bits needed for <code>value - min</code>, as a pair. <code>packedBytes(values)</code>: 8 bytes for the minimum, 1 for the width, plus the offsets packed at that width, rounded up to whole bytes.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">fun rle(values: IntArray): List&lt;Pair&lt;Int, Int&gt;&gt; = TODO("(value, run length) pairs")
+
+fun unrle(runs: List&lt;Pair&lt;Int, Int&gt;&gt;): IntArray = TODO("expand the runs back into the column")
+
+fun bitsNeeded(max: Long): Int = TODO("0 -&gt; 0, 1 -&gt; 1, 255 -&gt; 8, 256 -&gt; 9")
+
+fun frameOfReference(values: LongArray): Pair&lt;Long, Int&gt; = TODO("(min, bits needed for max - min)")
+
+fun packedBytes(values: LongArray): Long = TODO("8 + 1 + offsets at that width, rounded up to bytes")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class EncodingTest {
+    @Test fun `runs of equal neighbours`() {
+        assertEquals(listOf(1 to 2, 2 to 3, 1 to 1), rle(intArrayOf(1, 1, 2, 2, 2, 1)))
+        assertEquals(emptyList&lt;Pair&lt;Int, Int&gt;&gt;(), rle(intArrayOf()))
+    }
+
+    @Test fun `unrle undoes rle`() {
+        val column = intArrayOf(3, 3, 3, 0, 7, 7, 3)
+        assertArrayEquals(column, unrle(rle(column)))
+    }
+
+    @Test fun `sorting turns many runs into few`() {
+        val column = intArrayOf(2, 0, 1, 0, 2, 1, 0, 2)
+        assertEquals(8, rle(column).size)
+        assertEquals(3, rle(column.sortedArray()).size)
+    }
+
+    @Test fun `bit widths at the edges`() {
+        assertEquals(listOf(0, 1, 2, 8, 9, 17), listOf(0L, 1L, 3L, 255L, 256L, 100_000L).map(::bitsNeeded))
+    }
+
+    @Test fun `frame of reference stores offsets from the block minimum`() {
+        assertEquals(1000L to 4, frameOfReference(longArrayOf(1000, 1003, 1015, 1007)))
+        assertEquals(42L to 0, frameOfReference(longArrayOf(42, 42, 42)))
+    }
+
+    @Test fun `packed size counts the header and rounds up`() {
+        assertEquals(9L + 2, packedBytes(longArrayOf(1000, 1003, 1015, 1007)))   // 4 values x 4 bits = 2 bytes
+        assertEquals(9L, packedBytes(longArrayOf(42, 42, 42)))                    // width 0: no offsets at all
+        assertEquals(9L + 1, packedBytes(longArrayOf(5, 6, 5)))                   // 3 bits round up to 1 byte
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    // A run is {value, count}.
+    static List&lt;int[]&gt; rle(int[] values) {
+        throw new UnsupportedOperationException("TODO: {value, run length} pairs");
+    }
+
+    static int[] unrle(List&lt;int[]&gt; runs) {
+        throw new UnsupportedOperationException("TODO: expand the runs back into the column");
+    }
+
+    static int bitsNeeded(long max) {
+        throw new UnsupportedOperationException("TODO: 0 -&gt; 0, 1 -&gt; 1, 255 -&gt; 8, 256 -&gt; 9");
+    }
+
+    // Returns {min, bits}.
+    static long[] frameOfReference(long[] values) {
+        throw new UnsupportedOperationException("TODO: {min, bits needed for max - min}");
+    }
+
+    static long packedBytes(long[] values) {
+        throw new UnsupportedOperationException("TODO: 8 + 1 + offsets at that width, rounded up to bytes");
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("runs of equal neighbours", "[[1, 2], [2, 3], [1, 1]] []",
+            () -&gt; show(rle(new int[] {1, 1, 2, 2, 2, 1})) + " " + show(rle(new int[] {})));
+        check("unrle undoes rle", "[3, 3, 3, 0, 7, 7, 3]", () -&gt; Arrays.toString(unrle(rle(new int[] {3, 3, 3, 0, 7, 7, 3}))));
+        check("sorting turns many runs into few", "8 3", () -&gt; {
+            int[] column = {2, 0, 1, 0, 2, 1, 0, 2};
+            int[] sorted = column.clone();
+            Arrays.sort(sorted);
+            return rle(column).size() + " " + rle(sorted).size();
+        });
+        check("bit widths at the edges", List.of(0, 1, 2, 8, 9, 17),
+            () -&gt; List.of(bitsNeeded(0), bitsNeeded(1), bitsNeeded(3), bitsNeeded(255), bitsNeeded(256), bitsNeeded(100_000)));
+        check("frame of reference stores offsets from the block minimum", "1000/4 42/0", () -&gt; {
+            long[] a = frameOfReference(new long[] {1000, 1003, 1015, 1007}), b = frameOfReference(new long[] {42, 42, 42});
+            return a[0] + "/" + a[1] + " " + b[0] + "/" + b[1];
+        });
+        check("packed size counts the header and rounds up", List.of(11L, 9L, 10L),
+            () -&gt; List.of(packedBytes(new long[] {1000, 1003, 1015, 1007}), packedBytes(new long[] {42, 42, 42}), packedBytes(new long[] {5, 6, 5})));
+    }
+
+    static String show(List&lt;int[]&gt; runs) {
+        StringJoiner j = new StringJoiner(", ", "[", "]");
+        for (int[] r : runs) j.add(Arrays.toString(r));
+        return j.toString();
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>For <code>rle</code>, keep an index <code>i</code> at the start of a run and move <code>j</code> forward while <code>values[j] == values[i]</code>. The run is <code>values[i] to (j - i)</code>, and the next one starts at <code>j</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p><code>bitsNeeded</code> is "the position of the highest 1 bit": <code>64 - java.lang.Long.numberOfLeadingZeros(max)</code>. For 0 there is no 1 bit, and the formula gives 0, which is right: a block of identical values needs no offsets at all. Avoid <code>log2</code>: 255 would give 7.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p><code>frameOfReference</code> = <code>min to bitsNeeded(max - min)</code>. <code>packedBytes</code> = <code>9 + (n * bits + 7) / 8</code>, using <code>Long</code> arithmetic so a big block can't overflow an <code>Int</code> (L2).</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">fun rle(values: IntArray): List&lt;Pair&lt;Int, Int&gt;&gt; {
+    val runs = ArrayList&lt;Pair&lt;Int, Int&gt;&gt;()
+    var i = 0
+    while (i &lt; values.size) {
+        var j = i
+        while (j &lt; values.size &amp;&amp; values[j] == values[i]) j++
+        runs += values[i] to (j - i)
+        i = j
+    }
+    return runs
+}
+
+fun unrle(runs: List&lt;Pair&lt;Int, Int&gt;&gt;): IntArray = runs.flatMap { (v, n) -&gt; List(n) { v } }.toIntArray()
+
+fun bitsNeeded(max: Long): Int = 64 - java.lang.Long.numberOfLeadingZeros(max)
+
+fun frameOfReference(values: LongArray): Pair&lt;Long, Int&gt; {
+    val min = values.min()
+    return min to bitsNeeded(values.max() - min)
+}
+
+fun packedBytes(values: LongArray): Long {
+    val (_, bits) = frameOfReference(values)
+    return 8 + 1 + (values.size.toLong() * bits + 7) / 8
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    // A run is {value, count}.
+    static List&lt;int[]&gt; rle(int[] values) {
+        List&lt;int[]&gt; runs = new ArrayList&lt;&gt;();
+        int i = 0;
+        while (i &lt; values.length) {
+            int j = i;
+            while (j &lt; values.length &amp;&amp; values[j] == values[i]) j++;
+            runs.add(new int[] {values[i], j - i});
+            i = j;
+        }
+        return runs;
+    }
+
+    static int[] unrle(List&lt;int[]&gt; runs) {
+        int n = 0;
+        for (int[] r : runs) n += r[1];
+        int[] out = new int[n];
+        int k = 0;
+        for (int[] r : runs) for (int c = 0; c &lt; r[1]; c++) out[k++] = r[0];
+        return out;
+    }
+
+    static int bitsNeeded(long max) { return 64 - Long.numberOfLeadingZeros(max); }
+
+    // Returns {min, bits}.
+    static long[] frameOfReference(long[] values) {
+        long min = Arrays.stream(values).min().getAsLong(), max = Arrays.stream(values).max().getAsLong();
+        return new long[] {min, bitsNeeded(max - min)};
+    }
+
+    static long packedBytes(long[] values) {
+        long bits = frameOfReference(values)[1];
+        return 8 + 1 + (values.length * bits + 7) / 8;
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("runs of equal neighbours", "[[1, 2], [2, 3], [1, 1]] []",
+            () -&gt; show(rle(new int[] {1, 1, 2, 2, 2, 1})) + " " + show(rle(new int[] {})));
+        check("unrle undoes rle", "[3, 3, 3, 0, 7, 7, 3]", () -&gt; Arrays.toString(unrle(rle(new int[] {3, 3, 3, 0, 7, 7, 3}))));
+        check("sorting turns many runs into few", "8 3", () -&gt; {
+            int[] column = {2, 0, 1, 0, 2, 1, 0, 2};
+            int[] sorted = column.clone();
+            Arrays.sort(sorted);
+            return rle(column).size() + " " + rle(sorted).size();
+        });
+        check("bit widths at the edges", List.of(0, 1, 2, 8, 9, 17),
+            () -&gt; List.of(bitsNeeded(0), bitsNeeded(1), bitsNeeded(3), bitsNeeded(255), bitsNeeded(256), bitsNeeded(100_000)));
+        check("frame of reference stores offsets from the block minimum", "1000/4 42/0", () -&gt; {
+            long[] a = frameOfReference(new long[] {1000, 1003, 1015, 1007}), b = frameOfReference(new long[] {42, 42, 42});
+            return a[0] + "/" + a[1] + " " + b[0] + "/" + b[1];
+        });
+        check("packed size counts the header and rounds up", List.of(11L, 9L, 10L),
+            () -&gt; List.of(packedBytes(new long[] {1000, 1003, 1015, 1007}), packedBytes(new long[] {42, 42, 42}), packedBytes(new long[] {5, 6, 5})));
+    }
+
+    static String show(List&lt;int[]&gt; runs) {
+        StringJoiner j = new StringJoiner(", ", "[", "]");
+        for (int[] r : runs) j.add(Arrays.toString(r));
+        return j.toString();
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> RLE stores one pair per run, so its size depends on order: sorted, eight values became three runs. Frame of reference stores each value as a distance from the block's minimum, so a block of large but close numbers (timestamps, prices) needs only as many bits as its range. A block where every value is equal needs zero bits: only the header.</p>
+<p><b>Common mistake.</b> Computing the width with a logarithm. <code>floor(log2(255))</code> is 7, but 255 needs 8 bits; every power-of-two-minus-one value comes out one bit short, and the packed data silently loses its top bit.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2 · Encodings" data-answer="1">
+  <p class="q">Which column compresses best with run-length encoding?</p>
+  <div class="opts"><button>Random user ids, arrival order</button><button>Country codes, sorted by country</button><button>Timestamps, in their arrival order</button><button>Purchase amounts, in arrival order</button></div>
+  <p class="why">RLE stores one pair per run. Sorted by country, ten million rows became 12 runs. The other columns rarely repeat a value twice in a row.</p>
+  <ol class="whyopts"><li>Random ids almost never repeat back to back, so nearly every value is its own run.</li><li>Sorting groups equal values, so each country is one long run.</li><li>Timestamps grow, so neighbours differ: that's what delta encoding is for.</li><li>Zeros repeat, but purchases interrupt the runs every 25 rows on average.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2 · Encodings" data-answer="3">
+  <p class="q">A zone map on <code>user_id</code> skipped nothing for <code>user_id = 42</code>. What would make it skip?</p>
+  <div class="opts"><button>Bigger blocks of rows</button><button>A dictionary on user_id</button><button>Bit-packing the user column</button><button>Sorting rows by user_id</button></div>
+  <p class="why">Every block covered users 1 to 100,000, so every block "may contain" 42. Clustered by user, each block covers a narrow range, and 152 of 153 are skipped.</p>
+  <ol class="whyopts"><li>Bigger blocks have wider ranges, so they skip even less.</li><li>Dictionary codes change how values are stored, not which block holds them.</li><li>Bit-packing shrinks the column but leaves each block's min and max unchanged.</li><li>Clustering by the filtered column gives each block a narrow, distinct range.</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2 · Encodings" data-answer="0">
+  <div class="q"><p>Bit widths for bit-packing. What does this print?</p>
+<pre><code class="language-kotlin">fun bits(max: Long) = 64 - java.lang.Long.numberOfLeadingZeros(max)
+
+fun main() {
+    // Bits per value when bit-packing a column whose largest value is max
+    println(listOf(0L, 1L, 255L, 256L).map(::bits))
+}</code></pre></div>
+  <div class="opts"><button><code>[0, 1, 8, 9]</code></button><button><code>[1, 1, 8, 9]</code></button><button><code>[0, 1, 7, 8]</code></button><button><code>[0, 0, 8, 8]</code></button></div>
+  <p class="why">The width is the position of the highest 1 bit. 0 has none (0 bits, and a block of zeros stores no offsets at all); 1 needs one bit; 255 is eight ones; 256 is a 1 followed by eight zeros, so 9.</p>
+  <ol class="whyopts"><li>64 minus the leading zeros: 0, 1, 8 and 9.</li><li><code>numberOfLeadingZeros(0)</code> is 64, so the width of 0 is 0, not 1.</li><li>That's <code>floor(log2(max))</code>, one short for every value. 255 needs 8 bits.</li><li>1 needs a bit, and 256 doesn't fit in 8 bits.</li></ol>
+</div>
+<div class="quiz" data-id="p2-4" data-group="Part 2 · Encodings" data-answer="2">
+  <div class="q"><p>Java. Counting runs before and after sorting. What does this print?</p>
+<pre><code class="language-java">import java.util.Arrays;
+
+public class Runs {
+    static int runs(int[] a) {
+        int r = a.length == 0 ? 0 : 1;
+        for (int i = 1; i &lt; a.length; i++) if (a[i] != a[i - 1]) r++;
+        return r;
+    }
+
+    public static void main(String[] args) {
+        int[] country = {2, 1, 2, 1, 1, 2, 3, 3};
+        int before = runs(country);
+        Arrays.sort(country);
+        System.out.println(before + " " + runs(country));
+    }
+}</code></pre></div>
+  <div class="opts"><button><code>8 3</code></button><button><code>6 6</code></button><button><code>6 3</code></button><button><code>5 3</code></button></div>
+  <p class="why">Before: 2 | 1 | 2 | 1 1 | 2 | 3 3, six runs. Sorted, 1 1 1 2 2 2 3 3 has three. Sorting can only merge runs, never split them.</p>
+  <ol class="whyopts"><li>Two pairs of neighbours are already equal (<code>1 1</code>, <code>3 3</code>), so it's not 8.</li><li><code>Arrays.sort</code> sorts in place, and the second call sees the sorted array.</li><li>Six runs in arrival order, one per distinct value once sorted.</li><li>Count again: 2, 1, 2, then 1 1, then 2, then 3 3 is six runs.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>Parquet, vectors and warehouses</h2><span class="t">~18 min</span></div>
+
+<h3>Parquet: the same ideas, standardised</h3>
+<p>Apache Parquet is the column file format most analytics tools read and write. Its vocabulary maps onto this lesson one to one (<a href="https://parquet.apache.org/docs/concepts/">Parquet concepts</a>):</p>
+<ul>
+  <li><b>Row group:</b> "A logical horizontal partitioning of the data into rows". A file holds one or more.</li>
+  <li><b>Column chunk:</b> "A chunk of the data for a particular column", guaranteed contiguous in the file. "A row group contains exactly one column chunk per column."</li>
+  <li><b>Page:</b> column chunks are divided into pages, "conceptually an indivisible unit (in terms of compression and encoding)".</li>
+  <li><b>Footer:</b> the file is <code>PAR1</code>, the column chunks, then the file metadata, its length, and <code>PAR1</code> again. "File metadata is written after the data to allow for single pass writing", and "Readers are expected to first read the file metadata to find all the column chunks they are interested in" (<a href="https://parquet.apache.org/docs/file-format/">Parquet file format</a>). The metadata includes the statistics for each column chunk.</li>
+</ul>
+<p>The final exercise builds exactly this shape: magic number, chunks by row group, a footer with min/max per chunk, its length, the magic again. The Parquet docs recommend "large row groups (512MB - 1GB)" for big sequential reads (<a href="https://parquet.apache.org/docs/file-format/configurations/">configurations</a>); the final uses 65,536 rows because its whole file is 12 MB. There's no Parquet library in this course's toolbox, so the format stays a description here; most analytics engines, and the lakes and lakehouses below, read and write it.</p>
+
+<h3>Vectorised execution: a batch at a time</h3>
+<p>E20's Volcano model pulls one row through every operator per <code>next()</code> call. That costs a virtual call per operator per row. Peter Boncz, Marcin Zukowski and Niels Nes's MonetDB/X100 engine kept the iterator shape but changed the unit: "On the surface, it resembles a classical Volcano-style engine, but the crucial difference to base all execution on the concept of vector processing makes it highly CPU efficient" (<a href="https://www.cidrdb.org/cidr2005/papers/P19.pdf">"MonetDB/X100: Hyper-Pipelining Query Execution", CIDR 2005</a>). Each <code>next()</code> hands up a batch of values, and each operator runs a tight loop over plain arrays.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Vectorized.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.Locale
+
+// Row at a time (the Volcano iterator model, as in E20): every operator hands up one row per next() call.
+class Row(val type: Int, val amount: Long)
+interface RowOp { fun next(): Row? }
+
+class RowScan(private val e: Events) : RowOp {
+    private var i = 0
+    override fun next(): Row? = if (i &lt; e.n) Row(e.type[i], e.amount[i]).also { i++ } else null
+}
+class RowFilter(private val input: RowOp, private val keep: (Row) -&gt; Boolean) : RowOp {
+    override fun next(): Row? { while (true) { val r = input.next() ?: return null; if (keep(r)) return r } }
+}
+fun rowSum(op: RowOp): Long { var s = 0L; while (true) { val r = op.next() ?: return s; s += r.amount } }
+
+// Batch at a time: each next() hands up 1,024 rows as plain arrays plus a selection vector of live positions.
+class Batch(val type: IntArray, val amount: LongArray, var size: Int, val sel: IntArray, var selected: Int)
+interface BatchOp { fun next(): Batch? }
+
+class BatchScan(private val e: Events, private val size: Int = 1024) : BatchOp {
+    private var from = 0
+    private val batch = Batch(IntArray(size), LongArray(size), 0, IntArray(size), 0)   // reused: no garbage
+    override fun next(): Batch? {
+        if (from &gt;= e.n) return null
+        val n = minOf(size, e.n - from)
+        System.arraycopy(e.type, from, batch.type, 0, n); System.arraycopy(e.amount, from, batch.amount, 0, n)
+        batch.size = n; batch.selected = n
+        for (i in 0 until n) batch.sel[i] = i
+        from += n
+        return batch
+    }
+}
+class BatchFilterEq(private val input: BatchOp, private val code: Int) : BatchOp {
+    override fun next(): Batch? {
+        val b = input.next() ?: return null
+        var k = 0
+        for (j in 0 until b.selected) { val i = b.sel[j]; if (b.type[i] == code) b.sel[k++] = i }   // a tight loop over ints
+        b.selected = k
+        return b
+    }
+}
+fun batchSum(op: BatchOp): Long {
+    var s = 0L
+    while (true) { val b = op.next() ?: return s; for (j in 0 until b.selected) s += b.amount[b.sel[j]] }
+}
+
+fun main() {
+    val e = Events(10_000_000)
+    val purchase = Events.TYPES.indexOf("purchase")
+    val tasks = listOf&lt;Pair&lt;String, () -&gt; Long&gt;&gt;(
+        "row at a time (Volcano)" to { rowSum(RowFilter(RowScan(e)) { it.type == purchase }) },
+        "batch at a time (1,024 rows)" to { batchSum(BatchFilterEq(BatchScan(e), purchase)) },
+        "one hand-written loop" to { var s = 0L; for (i in 0 until e.n) if (e.type[i] == purchase) s += e.amount[i]; s },
+    )
+    fun timeAll() = tasks.forEach { (name, task) -&gt;
+        var best = Double.MAX_VALUE; var r = 0L
+        repeat(15) { val t = System.nanoTime(); r = task(); best = minOf(best, (System.nanoTime() - t) / 1e6) }
+        println("  %-30s %6.1f ms   sum %,d".format(Locale.ROOT, name, best, r))
+    }
+    println("SUM(amount) WHERE type = 'purchase' over %,d rows".format(Locale.ROOT, e.n))
+    println("only this plan has ever run:")
+    timeAll()
+
+    // A real engine runs many plan shapes through the same operator classes. Run a few others,
+    // so the JIT sees several filters and operator classes at the same call sites, then time again.
+    val cart = Events.TYPES.indexOf("cart")
+    repeat(20) {
+        rowSum(RowFilter(RowFilter(RowScan(e)) { it.type != 0 }) { it.amount &gt; 0 })
+        rowSum(RowFilter(RowScan(e)) { it.type == cart })
+        batchSum(BatchFilterEq(BatchFilterEq(BatchScan(e), cart), cart))
+    }
+    println("after three other plans have run:")
+    timeAll()
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Vectorized.java</figcaption>
+<pre><code class="language-java">import java.util.*;
+import java.util.function.LongSupplier;
+import java.util.function.Predicate;
+
+public class Vectorized {
+    // Row at a time (the Volcano iterator model, as in E20): every operator hands up one row per next() call.
+    record Row(int type, long amount) {}
+    interface RowOp { Row next(); }
+
+    static final class RowScan implements RowOp {
+        private final Events e;
+        private int i = 0;
+        RowScan(Events e) { this.e = e; }
+        public Row next() { return i &lt; e.n ? new Row(e.type[i], e.amount[i++]) : null; }
+    }
+
+    static final class RowFilter implements RowOp {
+        private final RowOp input;
+        private final Predicate&lt;Row&gt; keep;
+        RowFilter(RowOp input, Predicate&lt;Row&gt; keep) { this.input = input; this.keep = keep; }
+        public Row next() {
+            while (true) { Row r = input.next(); if (r == null || keep.test(r)) return r; }
+        }
+    }
+
+    static long rowSum(RowOp op) {
+        long s = 0;
+        for (Row r = op.next(); r != null; r = op.next()) s += r.amount();
+        return s;
+    }
+
+    // Batch at a time: each next() hands up 1,024 rows as plain arrays plus a selection vector of live positions.
+    static final class Batch {
+        final int[] type, sel;
+        final long[] amount;
+        int size, selected;
+        Batch(int n) { type = new int[n]; amount = new long[n]; sel = new int[n]; }
+    }
+    interface BatchOp { Batch next(); }
+
+    static final class BatchScan implements BatchOp {
+        private final Events e;
+        private final Batch batch = new Batch(1024);                    // reused: no garbage
+        private int from = 0;
+        BatchScan(Events e) { this.e = e; }
+        public Batch next() {
+            if (from &gt;= e.n) return null;
+            int n = Math.min(1024, e.n - from);
+            System.arraycopy(e.type, from, batch.type, 0, n);
+            System.arraycopy(e.amount, from, batch.amount, 0, n);
+            batch.size = n; batch.selected = n;
+            for (int i = 0; i &lt; n; i++) batch.sel[i] = i;
+            from += n;
+            return batch;
+        }
+    }
+
+    static final class BatchFilterEq implements BatchOp {
+        private final BatchOp input;
+        private final int code;
+        BatchFilterEq(BatchOp input, int code) { this.input = input; this.code = code; }
+        public Batch next() {
+            Batch b = input.next();
+            if (b == null) return null;
+            int k = 0;
+            for (int j = 0; j &lt; b.selected; j++) { int i = b.sel[j]; if (b.type[i] == code) b.sel[k++] = i; }   // a tight loop over ints
+            b.selected = k;
+            return b;
+        }
+    }
+
+    static long batchSum(BatchOp op) {
+        long s = 0;
+        for (Batch b = op.next(); b != null; b = op.next()) for (int j = 0; j &lt; b.selected; j++) s += b.amount[b.sel[j]];
+        return s;
+    }
+
+    static void timeAll(Map&lt;String, LongSupplier&gt; tasks) {
+        tasks.forEach((name, task) -&gt; {
+            double best = Double.MAX_VALUE;
+            long r = 0;
+            for (int run = 0; run &lt; 15; run++) {
+                long t = System.nanoTime();
+                r = task.getAsLong();
+                best = Math.min(best, (System.nanoTime() - t) / 1e6);
+            }
+            System.out.printf(Locale.ROOT, "  %-30s %6.1f ms   sum %,d%n", name, best, r);
+        });
+    }
+
+    public static void main(String[] args) {
+        Events e = new Events(10_000_000);
+        int purchase = Events.TYPES.indexOf("purchase");
+        Map&lt;String, LongSupplier&gt; tasks = new LinkedHashMap&lt;&gt;();
+        tasks.put("row at a time (Volcano)", () -&gt; rowSum(new RowFilter(new RowScan(e), r -&gt; r.type() == purchase)));
+        tasks.put("batch at a time (1,024 rows)", () -&gt; batchSum(new BatchFilterEq(new BatchScan(e), purchase)));
+        tasks.put("one hand-written loop", () -&gt; { long s = 0; for (int i = 0; i &lt; e.n; i++) if (e.type[i] == purchase) s += e.amount[i]; return s; });
+        System.out.printf(Locale.ROOT, "SUM(amount) WHERE type = 'purchase' over %,d rows%n", e.n);
+        System.out.println("only this plan has ever run:");
+        timeAll(tasks);
+
+        // A real engine runs many plan shapes through the same operator classes. Run a few others,
+        // so the JIT sees several filters and operator classes at the same call sites, then time again.
+        int cart = Events.TYPES.indexOf("cart");
+        for (int k = 0; k &lt; 20; k++) {
+            rowSum(new RowFilter(new RowFilter(new RowScan(e), r -&gt; r.type() != 0), r -&gt; r.amount() &gt; 0));
+            rowSum(new RowFilter(new RowScan(e), r -&gt; r.type() == cart));
+            batchSum(new BatchFilterEq(new BatchFilterEq(new BatchScan(e), cart), cart));
+        }
+        System.out.println("after three other plans have run:");
+        timeAll(tasks);
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">SUM(amount) WHERE type = 'purchase' over 10,000,000 rows
+only this plan has ever run:
+  row at a time (Volcano)          12.7 ms   sum 4,007,068,491
+  batch at a time (1,024 rows)      8.3 ms   sum 4,007,068,491
+  one hand-written loop             3.6 ms   sum 4,007,068,491
+after three other plans have run:
+  row at a time (Volcano)          31.7 ms   sum 4,007,068,491
+  batch at a time (1,024 rows)      7.6 ms   sum 4,007,068,491
+  one hand-written loop             3.4 ms   sum 4,007,068,491</pre>
+<p>The first half is an honest surprise: with only one plan ever run, row-at-a-time is just 1.5× slower than batches. The JVM's JIT (L23) saw one class at every call site, inlined the whole operator chain and removed the <code>Row</code> allocations. A real engine runs thousands of plan shapes through the same operator classes. After three other plans have run, the call sites see several classes, can't be inlined, and the row-at-a-time plan costs 32 ms, four times the batch plan. The batch plan doesn't care: its per-row work is a loop over <code>int</code> arrays inside one operator, and it pays the virtual call once per 1,024 rows. Neither beats the hand-written loop, which is what code-generating engines try to produce for each query.</p>
+
+<h3>Warehouses, lakes and lakehouses</h3>
+<p>These words get used loosely, often by people selling one of them. Pinned down:</p>
+<ul>
+  <li><b>Data warehouse:</b> one database that pulls together, cleans and models data from many sources for analysis, with a schema decided up front. Most run on columnar storage like this lesson's.</li>
+  <li><b>Data lake:</b> Martin Fowler: "The data lake stores raw data, in whatever form the data source provides. There is no assumptions about the schema of the data, each data source can use whatever schema it likes. It's up to the consumers of that data to make sense of that data for their own purposes" (<a href="https://martinfowler.com/bliki/DataLake.html">Fowler, DataLake</a>). Usually files (often Parquet) in cheap object storage. It's schema-on-read, like L56's documents.</li>
+  <li><b>Lakehouse:</b> the lake's open files plus a table layer that adds database features. Its defining paper, written by Databricks researchers (so not vendor-neutral), defines it as "a data management system based on low-cost and directly-accessible storage that also provides traditional analytical DBMS management and performance features such as ACID transactions, data versioning, auditing, indexing, caching, and query optimization" (<a href="https://www.cidrdb.org/cidr2021/papers/cidr2021_paper17.pdf">Armbrust et al., CIDR 2021</a>). Open table formats such as Apache Iceberg, "a high-performance format for huge analytic tables" (<a href="https://iceberg.apache.org/">iceberg.apache.org</a>), provide that layer over Parquet files.</li>
+</ul>
+<p><b>When does a team actually need one?</b> Later than vendors suggest. Analytics queries can run on a read replica of the app's database while the data is small, and an embedded engine such as DuckDB, "an analytical database system that you can deploy anywhere" (<a href="https://duckdb.org/">duckdb.org</a>), will scan Parquet files on a laptop. The signals for a separate analytical store are concrete: analytical scans slowing down the production database, questions that join data from several systems, history kept longer than the app needs it, or many analysts working against the same numbers. Then the trade-off is the one from L42 and L58: a new system to run, fed by a pipeline that can fail, with data that is minutes or hours stale.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><code>interface RowOp { fun next(): Row? }</code> uses a nullable return for "no more rows", and <code>input.next() ?: return null</code> handles it in one expression. Java returns <code>null</code> too, but nothing in the type says so.</li>
+    <li><code>listOf&lt;Pair&lt;String, () -&gt; Long&gt;&gt;</code> holds named lambdas directly; Java uses a <code>LinkedHashMap&lt;String, LongSupplier&gt;</code> to keep the order.</li>
+    <li>Kotlin lambdas passed to <code>RowFilter</code> each compile to their own class (or an <code>invokedynamic</code> call site), exactly as Java lambdas do, which is why three different predicates were enough to make the call site megamorphic in both languages.</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: find the batch size</div>
+  <ol>
+    <li>Make <code>BatchScan</code>'s size a parameter and time the batch plan, after the other plans have run, for sizes 1, 16, 128, 1,024, 8,192 and 65,536.</li>
+    <li>Plot or tabulate the times. Where is the minimum, and why does each end lose?</li>
+  </ol>
+  <details class="solution"><summary>What to check</summary>
+    <p>At size 1, the batch plan is a row-at-a-time plan with extra arrays, so it's the slowest. Time falls quickly as the per-call cost is spread over more rows, and flattens somewhere in the hundreds to low thousands. Very large batches stop fitting in the L1 and L2 caches (this machine has 64 KB of L1 data cache; 65,536 rows of an <code>int</code> and a <code>long</code> column plus the selection vector is about 1 MB), so each operator's output is evicted before the next operator reads it. Expect a shallow rise at the top end rather than a cliff; real engines settle on batches of about a thousand values for this reason. Report your own numbers, with the machine.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p3">
+  <div class="label">Practice · Skip row groups with statistics</div>
+<p>Like a Parquet footer, every row group keeps <code>min</code>, <code>max</code>, a <code>nulls</code> count and its number of <code>rows</code> for one column. A reader decides from these alone which row groups it must read for <code>column op value</code>.</p>
+<ul>
+  <li><code>mayMatch(stats, op, value)</code> for <code>op</code> in <code>=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>: false only when <em>no</em> row in the group can satisfy it. A group that is all nulls never matches (in SQL, a comparison with NULL is never true).</li>
+  <li><code>groupsToRead(all, op, value)</code>: the indexes of the groups that may match, ascending.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">data class Stats(val min: Long, val max: Long, val nulls: Long, val rows: Long)
+
+fun mayMatch(s: Stats, op: String, value: Long): Boolean = TODO("can any row in [min, max] satisfy column op value?")
+
+fun groupsToRead(all: List&lt;Stats&gt;, op: String, value: Long): List&lt;Int&gt; = TODO("indexes of the groups that may match")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PruneTest {
+    // ts zone maps of four row groups, written in time order, plus one group of nothing but nulls
+    private val groups = listOf(
+        Stats(100, 199, 0, 1000), Stats(200, 299, 0, 1000), Stats(300, 399, 5, 1000),
+        Stats(0, 0, 1000, 1000), Stats(400, 499, 0, 1000),
+    )
+
+    @Test fun `equality reads only the group whose range holds the value`() {
+        assertEquals(listOf(1), groupsToRead(groups, "=", 250))
+        assertEquals(listOf(0), groupsToRead(groups, "=", 199))
+        assertEquals(emptyList&lt;Int&gt;(), groupsToRead(groups, "=", 50))
+    }
+
+    @Test fun `a range keeps every group that overlaps it, even partly`() {
+        assertEquals(listOf(0, 1), groupsToRead(groups, "&lt;", 250))
+        assertEquals(listOf(2, 4), groupsToRead(groups, "&gt;", 350))
+    }
+
+    @Test fun `strict and non-strict bounds differ at the edge`() {
+        assertEquals(listOf(0), groupsToRead(groups, "&lt;", 200))
+        assertEquals(listOf(0, 1), groupsToRead(groups, "&lt;=", 200))
+        assertEquals(listOf(4), groupsToRead(groups, "&gt;", 399))
+        assertEquals(listOf(2, 4), groupsToRead(groups, "&gt;=", 399))
+    }
+
+    @Test fun `a group of only nulls is never read`() {
+        assertFalse(mayMatch(Stats(0, 0, 1000, 1000), "=", 0))
+        assertTrue("some nulls are fine", mayMatch(Stats(300, 399, 5, 1000), "=", 300))
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    record Stats(long min, long max, long nulls, long rows) {}
+
+    static boolean mayMatch(Stats s, String op, long value) {
+        throw new UnsupportedOperationException("TODO: can any row in [min, max] satisfy column op value?");
+    }
+
+    static List&lt;Integer&gt; groupsToRead(List&lt;Stats&gt; all, String op, long value) {
+        throw new UnsupportedOperationException("TODO: indexes of the groups that may match");
+    }
+
+    // CHECKS
+    // ts zone maps of four row groups, written in time order, plus one group of nothing but nulls
+    static final List&lt;Stats&gt; GROUPS = List.of(
+        new Stats(100, 199, 0, 1000), new Stats(200, 299, 0, 1000), new Stats(300, 399, 5, 1000),
+        new Stats(0, 0, 1000, 1000), new Stats(400, 499, 0, 1000));
+
+    public static void main(String[] args) {
+        check("equality reads only the group whose range holds the value", List.of(List.of(1), List.of(0), List.of()),
+            () -&gt; List.of(groupsToRead(GROUPS, "=", 250), groupsToRead(GROUPS, "=", 199), groupsToRead(GROUPS, "=", 50)));
+        check("a range keeps every group that overlaps it, even partly", List.of(List.of(0, 1), List.of(2, 4)),
+            () -&gt; List.of(groupsToRead(GROUPS, "&lt;", 250), groupsToRead(GROUPS, "&gt;", 350)));
+        check("strict and non-strict bounds differ at the edge", List.of(List.of(0), List.of(0, 1), List.of(4), List.of(2, 4)),
+            () -&gt; List.of(groupsToRead(GROUPS, "&lt;", 200), groupsToRead(GROUPS, "&lt;=", 200), groupsToRead(GROUPS, "&gt;", 399), groupsToRead(GROUPS, "&gt;=", 399)));
+        check("a group of only nulls is never read", "false true",
+            () -&gt; mayMatch(new Stats(0, 0, 1000, 1000), "=", 0) + " " + mayMatch(new Stats(300, 399, 5, 1000), "=", 300));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>Ask "what is the friendliest value this group could contain?" For <code>&lt;</code> it's the minimum: if even the minimum isn't below the value, nothing is. For <code>&gt;</code> it's the maximum.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>Equality needs the value inside <code>[min, max]</code>: <code>value in s.min..s.max</code>. Check the all-null case first: <code>if (s.nulls == s.rows) return false</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>A <code>when (op)</code> with five branches, then <code>all.indices.filter { mayMatch(all[it], op, value) }</code>. In Java, a <code>switch</code> expression on the string does the same (Java 14+), and a loop collects the indexes.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">data class Stats(val min: Long, val max: Long, val nulls: Long, val rows: Long)
+
+fun mayMatch(s: Stats, op: String, value: Long): Boolean {
+    if (s.nulls == s.rows) return false                       // only nulls: no comparison is ever true
+    return when (op) {
+        "=" -&gt; value in s.min..s.max
+        "&lt;" -&gt; s.min &lt; value                                  // the smallest value is the best candidate
+        "&lt;=" -&gt; s.min &lt;= value
+        "&gt;" -&gt; s.max &gt; value                                  // the largest value is the best candidate
+        "&gt;=" -&gt; s.max &gt;= value
+        else -&gt; throw IllegalArgumentException("unknown operator $op")
+    }
+}
+
+fun groupsToRead(all: List&lt;Stats&gt;, op: String, value: Long): List&lt;Int&gt; = all.indices.filter { mayMatch(all[it], op, value) }</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    record Stats(long min, long max, long nulls, long rows) {}
+
+    static boolean mayMatch(Stats s, String op, long value) {
+        if (s.nulls() == s.rows()) return false;                       // only nulls: no comparison is ever true
+        return switch (op) {
+            case "=" -&gt; s.min() &lt;= value &amp;&amp; value &lt;= s.max();
+            case "&lt;" -&gt; s.min() &lt; value;                                // the smallest value is the best candidate
+            case "&lt;=" -&gt; s.min() &lt;= value;
+            case "&gt;" -&gt; s.max() &gt; value;                                // the largest value is the best candidate
+            case "&gt;=" -&gt; s.max() &gt;= value;
+            default -&gt; throw new IllegalArgumentException("unknown operator " + op);
+        };
+    }
+
+    static List&lt;Integer&gt; groupsToRead(List&lt;Stats&gt; all, String op, long value) {
+        List&lt;Integer&gt; out = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; all.size(); i++) if (mayMatch(all.get(i), op, value)) out.add(i);
+        return out;
+    }
+
+    // CHECKS
+    // ts zone maps of four row groups, written in time order, plus one group of nothing but nulls
+    static final List&lt;Stats&gt; GROUPS = List.of(
+        new Stats(100, 199, 0, 1000), new Stats(200, 299, 0, 1000), new Stats(300, 399, 5, 1000),
+        new Stats(0, 0, 1000, 1000), new Stats(400, 499, 0, 1000));
+
+    public static void main(String[] args) {
+        check("equality reads only the group whose range holds the value", List.of(List.of(1), List.of(0), List.of()),
+            () -&gt; List.of(groupsToRead(GROUPS, "=", 250), groupsToRead(GROUPS, "=", 199), groupsToRead(GROUPS, "=", 50)));
+        check("a range keeps every group that overlaps it, even partly", List.of(List.of(0, 1), List.of(2, 4)),
+            () -&gt; List.of(groupsToRead(GROUPS, "&lt;", 250), groupsToRead(GROUPS, "&gt;", 350)));
+        check("strict and non-strict bounds differ at the edge", List.of(List.of(0), List.of(0, 1), List.of(4), List.of(2, 4)),
+            () -&gt; List.of(groupsToRead(GROUPS, "&lt;", 200), groupsToRead(GROUPS, "&lt;=", 200), groupsToRead(GROUPS, "&gt;", 399), groupsToRead(GROUPS, "&gt;=", 399)));
+        check("a group of only nulls is never read", "false true",
+            () -&gt; mayMatch(new Stats(0, 0, 1000, 1000), "=", 0) + " " + mayMatch(new Stats(300, 399, 5, 1000), "=", 300));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> Min and max bound every value in the group, so each operator has one best candidate: the minimum for "less than", the maximum for "greater than", the whole range for equality. If even that candidate fails, no row can match, and the reader skips the group without reading a byte of it. The statistics can only rule groups <em>out</em>; a group they keep may still turn out to contain no matches.</p>
+<p><b>Common mistake.</b> Reading a group only if it lies <em>entirely</em> inside the range, as if the stats described every row. A group from 200 to 299 is partly below 250 and must be read; skipping it silently drops rows from the answer. Skipping must be conservative.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3 · The analytics stack" data-answer="2">
+  <p class="q">Why does Parquet write its metadata in a footer, after the data?</p>
+  <div class="opts"><button>Footers compress better than headers</button><button>Readers never need the metadata</button><button>Offsets are known only afterwards</button><button>It keeps the schema hidden</button></div>
+  <p class="why">Chunk offsets, sizes and statistics are only known once the chunks are written. A footer lets the writer stream the data in one pass, then append everything it learned.</p>
+  <ol class="whyopts"><li>Where the metadata sits doesn't change how well it compresses.</li><li>Readers read it first: it says where every column chunk is.</li><li>Offsets and min/max are known only after writing, so they go at the end.</li><li>The schema is in the footer precisely so that every reader finds it.</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3 · The analytics stack" data-answer="1">
+  <p class="q">Which statement fits a data lake, as Fowler defines it?</p>
+  <div class="opts"><button>Data is cleaned to one schema</button><button>Raw data stays in source format</button><button>Only aggregated numbers are stored there</button><button>It replaces the application's own database</button></div>
+  <p class="why">A lake stores raw data and leaves the interpretation to its consumers: schema-on-read. A warehouse models the data up front.</p>
+  <ol class="whyopts"><li>That's the warehouse's approach: schema-on-write.</li><li>Each source keeps its own form; consumers make sense of it later.</li><li>A lake keeps the raw data, which is exactly what aggregates throw away.</li><li>It sits beside the OLTP database and is fed from it, never replacing it.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3 · The analytics stack" data-answer="3">
+  <div class="q"><p>Zone maps for four blocks. Which blocks does the query read?</p>
+<pre><code class="language-kotlin">// Zone maps of four blocks: (min, max) of the ts column in each.
+val zones = listOf(10L to 19L, 20L to 29L, 25L to 40L, 41L to 50L)
+
+fun main() {
+    val (lo, hi) = 27L to 41L                     // WHERE ts BETWEEN 27 AND 41
+    val read = zones.indices.filter { zones[it].second &gt;= lo &amp;&amp; zones[it].first &lt;= hi }
+    println(read)
+}</code></pre></div>
+  <div class="opts"><button><code>[1, 2]</code></button><button><code>[2]</code></button><button><code>[0, 1, 2, 3]</code></button><button><code>[1, 2, 3]</code></button></div>
+  <p class="why">A block may match when its range overlaps [27, 41]: max ≥ 27 and min ≤ 41. Block 0 ends at 19; block 1 (20–29), block 2 (25–40) and block 3 (41–50) all overlap, block 3 only at its edge.</p>
+  <ol class="whyopts"><li>Block 3 starts at 41, and <code>BETWEEN</code> includes 41.</li><li>Block 1's range reaches 29, which is above 27.</li><li>Block 0's maximum is 19, below 27, so it's skipped.</li><li>Three ranges overlap the query; only block 0 is ruled out.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p4" data-title="Final exercise"><h2>A tiny column store</h2><span class="t">~20 min</span></div>
+
+<div class="exercise">
+  <div class="label">Final: load, query, and check against SQLite</div>
+  <p class="note">Honest timing: 20 minutes covers one language if you reuse <code>Events</code> and <code>Codecs</code> from Parts 1 and 2. From blank files, in both languages, plan on an hour or two.</p>
+  <p>Build one program, <code>colstore</code>, with three commands:</p>
+  <ol>
+    <li><b><code>gen &lt;csv&gt; &lt;rows&gt;</code></b> writes <code>ts,user_id,country,event_type,amount</code> rows from <code>Events</code>.</li>
+    <li><b><code>load &lt;csv&gt; &lt;file&gt;</code></b> parses the CSV into columns, dictionary-encodes the two string columns, and writes one file: a 4-byte magic number, then for each row group of 65,536 rows one chunk per column (base value, bit width, bit-packed offsets; <code>ts</code> stores deltas), then a footer with the row count, the dictionaries, and for every chunk its offset, length, min and max. End with the footer's length and the magic number again, as Parquet does.</li>
+    <li><b><code>query &lt;file&gt; &lt;country|event_type&gt; [from to]</code></b> answers <code>SELECT g, COUNT(*), SUM(amount) … WHERE ts BETWEEN from AND to GROUP BY g ORDER BY g</code>. Read the footer from the end of the file, skip every row group whose <code>ts</code> range misses the window, read only the three chunks it needs from the others, and print rows as <code>g|count|sum</code>, which is <code>sqlite3</code>'s output format.</li>
+    <li><b>Check it.</b> Import the same CSV into SQLite, run the same two queries with <code>.timer on</code>, and compare the rows. Then add an index on <code>ts</code> and time the window query again.</li>
+  </ol>
+  <p>My run (<code>final.sh</code> in the sources runs exactly these steps; the Java version writes a byte-identical file):</p>
+<pre class="term"><span class="p">$ </span>colstore gen events.csv 2000000
+wrote 2,000,000 rows, 60,776,250 bytes
+<span class="p">$ </span>colstore load events.csv events.cst
+loaded 2,000,000 rows into 31 row groups: 12,006,460 bytes (CSV 60,776,250) in 338 ms
+<span class="p">$ </span>colstore query events.cst country
+AU|80029|31896768
+BR|199814|80888006
+CA|100177|39448814
+DE|160020|65548373
+ES|60295|23981919
+FR|119841|49848427
+GB|160688|65249104
+IN|299958|118703662
+JP|120258|47681480
+MX|80029|32029052
+NZ|19895|7871468
+US|598996|242313253
+row groups read 31 of 31, 7,251,209 of 12,006,460 bytes; first run 32.0 ms, best of 5 9.0 ms
+<span class="p">$ </span>colstore query events.cst event_type 1793685600000 1793707199999
+cart|5041|0
+click|16704|0
+purchase|3411|34267931
+view|58074|0
+row groups read 2 of 31, 442,446 of 12,006,460 bytes; first run 16.0 ms, best of 5 2.7 ms
+<span class="p">$ </span>sqlite3 events.db   # same CSV, same queries
+AU|80029|31896768
+BR|199814|80888006
+CA|100177|39448814
+DE|160020|65548373
+ES|60295|23981919
+FR|119841|49848427
+GB|160688|65249104
+IN|299958|118703662
+JP|120258|47681480
+MX|80029|32029052
+NZ|19895|7871468
+US|598996|242313253
+Run Time: real 0.322 user 0.289165 sys 0.015788
+cart|5041|0
+click|16704|0
+purchase|3411|34267931
+view|58074|0
+Run Time: real 0.040 user 0.033357 sys 0.005275
+cart|5041|0
+click|16704|0
+purchase|3411|34267931
+view|58074|0
+Run Time: real 0.010 user 0.009886 sys 0.000512
+<span class="p">$ </span>ls -l events.csv events.cst events.db
+12006460 events.cst
+60776250 events.csv
+85028864 events.db</pre>
+  <ul>
+    <li><b>Correctness first:</b> every row matches SQLite's, for both queries.</li>
+    <li><b>Size:</b> 12.0 MB against 60.8 MB of CSV and 55 MB for the SQLite table (85 MB once the index exists).</li>
+    <li><b>Full GROUP BY:</b> about 9 ms at best and 32 ms on the first run, against SQLite's 0.32 s. SQLite decodes every row's whole record to get at two of its fields; the column store reads three encoded columns of the five.</li>
+    <li><b>The six-hour window:</b> the zone maps leave 2 row groups of 31, and 442 KB of the file's 12 MB, to read. SQLite without an index scans every row in 40 ms, and with a B-tree index on <code>ts</code> it answers in 10 ms. An index is the row store's answer to "skip what you don't need", and it is very good at it.</li>
+    <li><b>Honest machine note:</b> both ran on a warm page cache on one M5 Max. My times are in-process, after the JIT has warmed up (the first run includes compiling the code); SQLite's include parsing each statement. JVM start-up, about 50 ms per command here, isn't in either. SQLite is a general-purpose OLTP engine doing an OLAP job, so this compares layouts, not products: a real column engine on the same data would do better than mine.</li>
+  </ul>
+  <details class="solution"><summary>Reference solutions</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · ColStore.kt</figcaption>
+<pre><code class="language-kotlin">import java.io.*
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption.READ
+import java.util.Locale
+
+// colstore gen &lt;csv&gt; &lt;rows&gt;                      write a seeded CSV of events
+// colstore load &lt;csv&gt; &lt;file&gt;                     encode it into one column file (a Parquet-shaped toy)
+// colstore query &lt;file&gt; &lt;country|event_type&gt; [fromTs toTs]
+//     SELECT g, COUNT(*), SUM(amount) WHERE ts BETWEEN from AND to GROUP BY g ORDER BY g
+// File: "CST1" | column chunks, row group by row group | footer | footer length (int) | "CST1"
+const val MAGIC = 0x43535431                                          // "CST1"
+val COLUMNS = listOf("ts", "user_id", "country", "event_type", "amount")
+const val GROUP = 65_536                                              // rows per row group
+
+// One chunk: base value, bit width, bit-packed offsets. ts stores deltas from the previous row instead.
+fun writeChunk(out: DataOutputStream, values: LongArray, delta: Boolean) {
+    val v = if (delta) LongArray(values.size) { if (it == 0) 0 else values[it] - values[it - 1] } else values
+    val base = if (delta) values[0] else v.min()
+    val offsets = if (delta) v else LongArray(v.size) { v[it] - base }
+    val bits = BitPack.width(offsets.max())
+    val words = BitPack.pack(offsets, bits)
+    out.writeLong(base); out.writeByte(bits); out.writeInt(words.size)
+    for (w in words) out.writeLong(w)
+}
+
+fun readChunk(buf: ByteBuffer, n: Int, delta: Boolean): LongArray {
+    val base = buf.long; val bits = buf.get().toInt(); val words = LongArray(buf.int) { buf.long }
+    val out = LongArray(n)
+    var prev = base
+    for (i in 0 until n) {
+        val x = BitPack.get(words, bits, i)
+        out[i] = if (delta) (if (i == 0) base else prev + x).also { prev = it } else base + x
+    }
+    return out
+}
+
+class ChunkMeta(val offset: Long, val length: Int, val min: Long, val max: Long)
+
+class Footer(val rows: Int, val dicts: Map&lt;String, List&lt;String&gt;&gt;, val chunks: List&lt;List&lt;ChunkMeta&gt;&gt;) {   // [rowGroup][column]
+    fun write(out: DataOutputStream) {
+        out.writeInt(rows)
+        for (c in listOf("country", "event_type")) { val d = dicts.getValue(c); out.writeInt(d.size); d.forEach(out::writeUTF) }
+        out.writeInt(chunks.size)
+        for (group in chunks) for (m in group) { out.writeLong(m.offset); out.writeInt(m.length); out.writeLong(m.min); out.writeLong(m.max) }
+    }
+    companion object {
+        fun read(input: DataInputStream): Footer {
+            val rows = input.readInt()
+            val dicts = listOf("country", "event_type").associateWith { List(input.readInt()) { input.readUTF() } }
+            val chunks = List(input.readInt()) { List(COLUMNS.size) { ChunkMeta(input.readLong(), input.readInt(), input.readLong(), input.readLong()) } }
+            return Footer(rows, dicts, chunks)
+        }
+    }
+}
+
+fun gen(csv: File, rows: Int) {
+    val e = Events(rows)
+    csv.bufferedWriter().use { w -&gt;
+        w.write("ts,user_id,country,event_type,amount\n")
+        for (i in 0 until rows) w.write("${e.ts[i]},${e.user[i]},${Events.COUNTRIES[e.country[i]]},${Events.TYPES[e.type[i]]},${e.amount[i]}\n")
+    }
+    println("wrote %,d rows, %,d bytes".format(Locale.ROOT, rows, csv.length()))
+}
+
+fun load(csv: File, file: File) {
+    val t0 = System.nanoTime()
+    val cols = List(COLUMNS.size) { LongArrayList() }
+    val dicts = listOf("country", "event_type").associateWith { LinkedHashMap&lt;String, Long&gt;() }
+    csv.bufferedReader().useLines { lines -&gt;
+        lines.drop(1).forEach { line -&gt;
+            val f = line.split(',')
+            cols[0].add(f[0].toLong()); cols[1].add(f[1].toLong())
+            cols[2].add(dicts.getValue("country").getOrPut(f[2]) { dicts.getValue("country").size.toLong() })      // dictionary code
+            cols[3].add(dicts.getValue("event_type").getOrPut(f[3]) { dicts.getValue("event_type").size.toLong() })
+            cols[4].add(f[4].toLong())
+        }
+    }
+    val rows = cols[0].size
+    val meta = ArrayList&lt;List&lt;ChunkMeta&gt;&gt;()
+    val counter = CountingStream(FileOutputStream(file).buffered())
+    DataOutputStream(counter).use { out -&gt;
+        out.writeInt(MAGIC)
+        for (from in 0 until rows step GROUP) {
+            val to = minOf(rows, from + GROUP)
+            meta += COLUMNS.indices.map { c -&gt;
+                val values = cols[c].slice(from, to)
+                val start = counter.count                                    // DataOutputStream doesn't buffer
+                writeChunk(out, values, delta = c == 0)
+                ChunkMeta(start, (counter.count - start).toInt(), values.min(), values.max())    // the zone map
+            }
+        }
+        val footerStart = counter.count
+        Footer(rows, dicts.mapValues { it.value.keys.toList() }, meta).write(out)
+        out.writeInt((counter.count - footerStart).toInt()); out.writeInt(MAGIC)
+    }
+    println("loaded %,d rows into %d row groups: %,d bytes (CSV %,d) in %d ms".format(Locale.ROOT,
+        rows, meta.size, file.length(), csv.length(), (System.nanoTime() - t0) / 1_000_000))
+}
+
+fun query(file: File, groupBy: String, from: Long, to: Long): Pair&lt;List&lt;String&gt;, String&gt; {
+    FileChannel.open(file.toPath(), READ).use { ch -&gt;
+        val tail = ByteBuffer.allocate(8); ch.read(tail, ch.size() - 8); tail.flip()
+        val footerLen = tail.int
+        check(tail.int == MAGIC) { "$file is not a colstore file" }
+        val fb = ByteBuffer.allocate(footerLen); ch.read(fb, ch.size() - 8 - footerLen)
+        val footer = Footer.read(DataInputStream(ByteArrayInputStream(fb.array())))
+        val g = COLUMNS.indexOf(groupBy)
+        val names = footer.dicts.getValue(groupBy)
+        val count = LongArray(names.size); val sum = LongArray(names.size)
+        var groupsRead = 0; var bytesRead = 0L
+        footer.chunks.forEachIndexed { rg, cols -&gt;
+            if (cols[0].max &lt; from || cols[0].min &gt; to) return@forEachIndexed       // zone map: skip the row group
+            groupsRead++
+            val n = minOf(GROUP, footer.rows - rg * GROUP)
+            fun col(c: Int, delta: Boolean = false): LongArray {                     // read only the chunks we need
+                val buf = ByteBuffer.allocate(cols[c].length); ch.read(buf, cols[c].offset); buf.flip()
+                bytesRead += cols[c].length
+                return readChunk(buf, n, delta)
+            }
+            val ts = col(0, delta = true); val key = col(g); val amount = col(4)
+            for (i in 0 until n) if (ts[i] in from..to) { count[key[i].toInt()]++; sum[key[i].toInt()] += amount[i] }
+        }
+        val rows = names.indices.filter { count[it] &gt; 0 }.sortedBy { names[it] }.map { "${names[it]}|${count[it]}|${sum[it]}" }
+        return rows to "row groups read %d of %d, %,d of %,d bytes".format(Locale.ROOT, groupsRead, footer.chunks.size, bytesRead, ch.size())
+    }
+}
+
+fun main(args: Array&lt;String&gt;) {
+    when (args.firstOrNull()) {
+        "gen" -&gt; gen(File(args[1]), args[2].toInt())
+        "load" -&gt; load(File(args[1]), File(args[2]))
+        "query" -&gt; {
+            val from = args.getOrNull(3)?.toLong() ?: Long.MIN_VALUE
+            val to = args.getOrNull(4)?.toLong() ?: Long.MAX_VALUE
+            val times = ArrayList&lt;Double&gt;()
+            var result = emptyList&lt;String&gt;() to ""
+            repeat(5) { val t = System.nanoTime(); result = query(File(args[1]), args[2], from, to); times += (System.nanoTime() - t) / 1e6 }
+            result.first.forEach(::println)
+            println("%s; first run %.1f ms, best of 5 %.1f ms".format(Locale.ROOT, result.second, times[0], times.min()))
+        }
+        else -&gt; { System.err.println("usage: colstore gen &lt;csv&gt; &lt;rows&gt; | load &lt;csv&gt; &lt;file&gt; | query &lt;file&gt; &lt;country|event_type&gt; [from to]"); kotlin.system.exitProcess(2) }
+    }
+}
+
+// Small helpers: a growable primitive list, and a stream that counts bytes so chunks know their offsets.
+class LongArrayList {
+    private var a = LongArray(1024); var size = 0; private set
+    fun add(v: Long) { if (size == a.size) a = a.copyOf(size * 2); a[size++] = v }
+    fun slice(from: Int, to: Int): LongArray = a.copyOfRange(from, to)
+}
+
+class CountingStream(private val target: OutputStream) : FilterOutputStream(target) {
+    var count = 0L; private set
+    override fun write(b: Int) { target.write(b); count++ }
+    override fun write(b: ByteArray, off: Int, len: Int) { target.write(b, off, len); count += len }
+}</code></pre></figure>
+      <figure class="java"><figcaption>JAVA · ColStore.java</figcaption>
+<pre><code class="language-java">import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.*;
+import java.util.*;
+
+// colstore gen &lt;csv&gt; &lt;rows&gt;                      write a seeded CSV of events
+// colstore load &lt;csv&gt; &lt;file&gt;                     encode it into one column file (a Parquet-shaped toy)
+// colstore query &lt;file&gt; &lt;country|event_type&gt; [fromTs toTs]
+//     SELECT g, COUNT(*), SUM(amount) WHERE ts BETWEEN from AND to GROUP BY g ORDER BY g
+// File: "CST1" | column chunks, row group by row group | footer | footer length (int) | "CST1"
+public class ColStore {
+    static final int MAGIC = 0x43535431;                                // "CST1"
+    static final List&lt;String&gt; COLUMNS = List.of("ts", "user_id", "country", "event_type", "amount");
+    static final List&lt;String&gt; DICT_COLUMNS = List.of("country", "event_type");
+    static final int GROUP = 65_536;                                    // rows per row group
+
+    // One chunk: base value, bit width, bit-packed offsets. ts stores deltas from the previous row instead.
+    static void writeChunk(DataOutputStream out, long[] values, boolean delta) throws IOException {
+        long[] offsets = new long[values.length];
+        long base;
+        if (delta) {
+            base = values[0];
+            for (int i = 1; i &lt; values.length; i++) offsets[i] = values[i] - values[i - 1];
+        } else {
+            base = Arrays.stream(values).min().getAsLong();
+            for (int i = 0; i &lt; values.length; i++) offsets[i] = values[i] - base;
+        }
+        int bits = Codecs.width(Arrays.stream(offsets).max().getAsLong());
+        long[] words = Codecs.pack(offsets, bits);
+        out.writeLong(base); out.writeByte(bits); out.writeInt(words.length);
+        for (long w : words) out.writeLong(w);
+    }
+
+    static long[] readChunk(ByteBuffer buf, int n, boolean delta) {
+        long base = buf.getLong();
+        int bits = buf.get();
+        long[] words = new long[buf.getInt()];
+        for (int i = 0; i &lt; words.length; i++) words[i] = buf.getLong();
+        long[] out = new long[n];
+        long prev = base;
+        for (int i = 0; i &lt; n; i++) {
+            long x = Codecs.get(words, bits, i);
+            if (delta) { out[i] = i == 0 ? base : prev + x; prev = out[i]; }
+            else out[i] = base + x;
+        }
+        return out;
+    }
+
+    record ChunkMeta(long offset, int length, long min, long max) {}
+
+    record Footer(int rows, Map&lt;String, List&lt;String&gt;&gt; dicts, List&lt;List&lt;ChunkMeta&gt;&gt; chunks) {   // [rowGroup][column]
+        void write(DataOutputStream out) throws IOException {
+            out.writeInt(rows);
+            for (String c : DICT_COLUMNS) {
+                out.writeInt(dicts.get(c).size());
+                for (String s : dicts.get(c)) out.writeUTF(s);
+            }
+            out.writeInt(chunks.size());
+            for (List&lt;ChunkMeta&gt; group : chunks)
+                for (ChunkMeta m : group) { out.writeLong(m.offset()); out.writeInt(m.length()); out.writeLong(m.min()); out.writeLong(m.max()); }
+        }
+
+        static Footer read(DataInputStream in) throws IOException {
+            int rows = in.readInt();
+            Map&lt;String, List&lt;String&gt;&gt; dicts = new HashMap&lt;&gt;();
+            for (String c : DICT_COLUMNS) {
+                List&lt;String&gt; d = new ArrayList&lt;&gt;();
+                int n = in.readInt();
+                for (int i = 0; i &lt; n; i++) d.add(in.readUTF());
+                dicts.put(c, d);
+            }
+            List&lt;List&lt;ChunkMeta&gt;&gt; chunks = new ArrayList&lt;&gt;();
+            int groups = in.readInt();
+            for (int g = 0; g &lt; groups; g++) {
+                List&lt;ChunkMeta&gt; cols = new ArrayList&lt;&gt;();
+                for (int c = 0; c &lt; COLUMNS.size(); c++) cols.add(new ChunkMeta(in.readLong(), in.readInt(), in.readLong(), in.readLong()));
+                chunks.add(cols);
+            }
+            return new Footer(rows, dicts, chunks);
+        }
+    }
+
+    static void gen(Path csv, int rows) throws IOException {
+        Events e = new Events(rows);
+        try (BufferedWriter w = Files.newBufferedWriter(csv)) {
+            w.write("ts,user_id,country,event_type,amount\n");
+            for (int i = 0; i &lt; rows; i++)
+                w.write(e.ts[i] + "," + e.user[i] + "," + Events.COUNTRIES.get(e.country[i]) + "," + Events.TYPES.get(e.type[i]) + "," + e.amount[i] + "\n");
+        }
+        System.out.printf(Locale.ROOT, "wrote %,d rows, %,d bytes%n", rows, Files.size(csv));
+    }
+
+    static void load(Path csv, Path file) throws IOException {
+        long t0 = System.nanoTime();
+        List&lt;LongArrayList&gt; cols = new ArrayList&lt;&gt;();
+        for (int c = 0; c &lt; COLUMNS.size(); c++) cols.add(new LongArrayList());
+        Map&lt;String, Map&lt;String, Long&gt;&gt; dicts = new HashMap&lt;&gt;();
+        for (String c : DICT_COLUMNS) dicts.put(c, new LinkedHashMap&lt;&gt;());
+        try (BufferedReader r = Files.newBufferedReader(csv)) {
+            r.readLine();                                                // header
+            for (String line = r.readLine(); line != null; line = r.readLine()) {
+                String[] f = line.split(",");
+                cols.get(0).add(Long.parseLong(f[0])); cols.get(1).add(Long.parseLong(f[1]));
+                Map&lt;String, Long&gt; country = dicts.get("country"), type = dicts.get("event_type");
+                cols.get(2).add(country.computeIfAbsent(f[2], k -&gt; (long) country.size()));   // dictionary code
+                cols.get(3).add(type.computeIfAbsent(f[3], k -&gt; (long) type.size()));
+                cols.get(4).add(Long.parseLong(f[4]));
+            }
+        }
+        int rows = cols.get(0).size();
+        List&lt;List&lt;ChunkMeta&gt;&gt; meta = new ArrayList&lt;&gt;();
+        CountingStream counter = new CountingStream(new BufferedOutputStream(Files.newOutputStream(file)));
+        try (DataOutputStream out = new DataOutputStream(counter)) {
+            out.writeInt(MAGIC);
+            for (int from = 0; from &lt; rows; from += GROUP) {
+                int to = Math.min(rows, from + GROUP);
+                List&lt;ChunkMeta&gt; group = new ArrayList&lt;&gt;();
+                for (int c = 0; c &lt; COLUMNS.size(); c++) {
+                    long[] values = cols.get(c).slice(from, to);
+                    long start = counter.count;
+                    writeChunk(out, values, c == 0);
+                    group.add(new ChunkMeta(start, (int) (counter.count - start),         // the zone map
+                        Arrays.stream(values).min().getAsLong(), Arrays.stream(values).max().getAsLong()));
+                }
+                meta.add(group);
+            }
+            long footerStart = counter.count;
+            Map&lt;String, List&lt;String&gt;&gt; names = new HashMap&lt;&gt;();
+            for (String c : DICT_COLUMNS) names.put(c, new ArrayList&lt;&gt;(dicts.get(c).keySet()));
+            new Footer(rows, names, meta).write(out);
+            out.writeInt((int) (counter.count - footerStart));
+            out.writeInt(MAGIC);
+        }
+        System.out.printf(Locale.ROOT, "loaded %,d rows into %d row groups: %,d bytes (CSV %,d) in %d ms%n",
+            rows, meta.size(), Files.size(file), Files.size(csv), (System.nanoTime() - t0) / 1_000_000);
+    }
+
+    static String stats;
+
+    static List&lt;String&gt; query(Path file, String groupBy, long from, long to) throws IOException {
+        try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ)) {
+            ByteBuffer tail = ByteBuffer.allocate(8);
+            ch.read(tail, ch.size() - 8);
+            tail.flip();
+            int footerLen = tail.getInt();
+            if (tail.getInt() != MAGIC) throw new IllegalStateException(file + " is not a colstore file");
+            ByteBuffer fb = ByteBuffer.allocate(footerLen);
+            ch.read(fb, ch.size() - 8 - footerLen);
+            Footer footer = Footer.read(new DataInputStream(new ByteArrayInputStream(fb.array())));
+            int g = COLUMNS.indexOf(groupBy);
+            List&lt;String&gt; names = footer.dicts().get(groupBy);
+            long[] count = new long[names.size()], sum = new long[names.size()];
+            int groupsRead = 0;
+            long bytesRead = 0;
+            for (int rg = 0; rg &lt; footer.chunks().size(); rg++) {
+                List&lt;ChunkMeta&gt; cols = footer.chunks().get(rg);
+                if (cols.get(0).max() &lt; from || cols.get(0).min() &gt; to) continue;  // zone map: skip the row group
+                groupsRead++;
+                int n = Math.min(GROUP, footer.rows() - rg * GROUP);
+                long[][] read = new long[COLUMNS.size()][];
+                for (int c : new int[] {0, g, 4}) {                          // read only the chunks we need
+                    ByteBuffer buf = ByteBuffer.allocate(cols.get(c).length());
+                    ch.read(buf, cols.get(c).offset());
+                    buf.flip();
+                    bytesRead += cols.get(c).length();
+                    read[c] = readChunk(buf, n, c == 0);
+                }
+                for (int i = 0; i &lt; n; i++)
+                    if (read[0][i] &gt;= from &amp;&amp; read[0][i] &lt;= to) { int k = (int) read[g][i]; count[k]++; sum[k] += read[4][i]; }
+            }
+            List&lt;String&gt; rows = new ArrayList&lt;&gt;();
+            List&lt;Integer&gt; order = new ArrayList&lt;&gt;();
+            for (int k = 0; k &lt; names.size(); k++) if (count[k] &gt; 0) order.add(k);
+            order.sort(Comparator.comparing(names::get));
+            for (int k : order) rows.add(names.get(k) + "|" + count[k] + "|" + sum[k]);
+            stats = String.format(Locale.ROOT, "row groups read %d of %d, %,d of %,d bytes", groupsRead, footer.chunks().size(), bytesRead, ch.size());
+            return rows;
+        }
+    }
+
+    public static void main(String[] args) throws IOException {
+        switch (args.length &gt; 0 ? args[0] : "") {
+            case "gen" -&gt; gen(Path.of(args[1]), Integer.parseInt(args[2]));
+            case "load" -&gt; load(Path.of(args[1]), Path.of(args[2]));
+            case "query" -&gt; {
+                long from = args.length &gt; 3 ? Long.parseLong(args[3]) : Long.MIN_VALUE;
+                long to = args.length &gt; 4 ? Long.parseLong(args[4]) : Long.MAX_VALUE;
+                List&lt;Double&gt; times = new ArrayList&lt;&gt;();
+                List&lt;String&gt; result = List.of();
+                for (int run = 0; run &lt; 5; run++) {
+                    long t = System.nanoTime();
+                    result = query(Path.of(args[1]), args[2], from, to);
+                    times.add((System.nanoTime() - t) / 1e6);
+                }
+                result.forEach(System.out::println);
+                System.out.printf(Locale.ROOT, "%s; first run %.1f ms, best of 5 %.1f ms%n", stats, times.get(0), Collections.min(times));
+            }
+            default -&gt; {
+                System.err.println("usage: colstore gen &lt;csv&gt; &lt;rows&gt; | load &lt;csv&gt; &lt;file&gt; | query &lt;file&gt; &lt;country|event_type&gt; [from to]");
+                System.exit(2);
+            }
+        }
+    }
+
+    // Small helpers: a growable primitive list, and a stream that counts bytes so chunks know their offsets.
+    static final class LongArrayList {
+        private long[] a = new long[1024];
+        private int size = 0;
+        void add(long v) { if (size == a.length) a = Arrays.copyOf(a, size * 2); a[size++] = v; }
+        int size() { return size; }
+        long[] slice(int from, int to) { return Arrays.copyOfRange(a, from, to); }
+    }
+
+    static final class CountingStream extends FilterOutputStream {
+        long count = 0;
+        CountingStream(OutputStream target) { super(target); }
+        @Override public void write(int b) throws IOException { out.write(b); count++; }
+        @Override public void write(byte[] b, int off, int len) throws IOException { out.write(b, off, len); count += len; }
+    }
+}</code></pre></figure>
+    </div>
+    <p>Three choices worth copying. The footer is read first and is the only thing read in full: everything else is a positioned read of one chunk, so a skipped row group costs nothing. The zone map is computed while the chunk is written, for free. And the output format matches <code>sqlite3</code>'s, so checking the answers is a <code>diff</code>, not a careful read.</p>
+  </details>
+
+  <div class="rating-group">
+    <div class="rating" data-id="final-kt" data-label="Final: tiny column store (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+    <div class="rating" data-id="final-jv" data-label="Final: tiny column store (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  </div>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p4"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="0">
+  <p class="q">L35: why can't the column store's zone maps help <code>WHERE user_id = 42</code> the way a B-tree index on <code>user_id</code> would?</p>
+  <div class="opts"><button>Rows aren't ordered by user_id</button><button>Zone maps only store strings</button><button>B-trees cannot handle equality queries</button><button>The user column is bit-packed</button></div>
+  <p class="why">A zone map summarises blocks in the order the rows are stored. A B-tree is a separate sorted structure pointing at the rows, so it works whatever the storage order. Sort the table by user and the zone maps work again, but then not for time.</p>
+  <ol class="whyopts"><li>Every block spans all users, so no block can be ruled out.</li><li>Zone maps store min and max for any ordered type, including numbers.</li><li>Equality is the easiest B-tree lookup: one descent to the key.</li><li>Encoding is decoded after the skip decision, which uses only min and max.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="2">
+  <p class="q">L56: analytics files are immutable. How does a lakehouse table handle a deleted row?</p>
+  <div class="opts"><button>It edits the Parquet file in place</button><button>It simply forbids deletes on every table</button><button>It records the delete, rewrites files later</button><button>It deletes the whole partition at once</button></div>
+  <p class="why">The same move as L56's tombstones and E22's Lucene deletes. In Apache Iceberg, "Row-level deletes are stored in delete files", currently "deletion vectors" that "encode deleted positions of a single file in a bitmap" (<a href="https://iceberg.apache.org/spec/">Iceberg spec</a>); readers filter those rows out, and rewriting the files drops them for real.</p>
+  <ol class="whyopts"><li>Encoded, compressed column chunks can't be edited in place, which is the whole reason for this design.</li><li>Deletes are supported; ACID transactions are part of the lakehouse definition.</li><li>A delete is new metadata; a later rewrite drops the row for real.</li><li>That would delete many other rows too. Real tables delete single rows.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="1">
+  <p class="q">L16: summing ten million <code>long</code>s takes 2.2 ms. Roughly how fast is that loop reading memory?</p>
+  <div class="opts"><button>About 3.6 MB per second</button><button>About 36 GB per second</button><button>About 360 GB per second</button><button>About 36 MB per second</button></div>
+  <p class="why">80 MB in 2.2 ms is 80 / 0.0022 ≈ 36,000 MB/s, or about 36 GB/s. Back-of-the-envelope checks like this (L16) catch a benchmark that measured nothing.</p>
+  <ol class="whyopts"><li>That's ten thousand times too slow: check what a millisecond is.</li><li>80 MB divided by 0.0022 s is about 36 GB/s.</li><li>That's ten times too fast: 360 GB/s would sum the column in 0.2 ms.</li><li>That would mean over two seconds for 80 MB, not 2.2 ms.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>Give two OLTP and two OLAP queries from an app you know, and the layout each wants.</li>
+    <li>Explain late materialisation with a selection vector, in three sentences and one small example.</li>
+    <li>Name the five encodings and the column each suits. Which one does sorting help most, and why does the sort key matter for the other columns too?</li>
+    <li>Write <code>BitPack.get</code> from memory, including the word-straddling case.</li>
+    <li>Draw a Parquet file: row groups, column chunks, pages, footer. Where are the statistics, and why there?</li>
+    <li>Define warehouse, lake and lakehouse in one line each, and list three signals that a team needs a separate analytical store.</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary source for this lesson</b>
+  The <a href="https://parquet.apache.org/docs/file-format/">Apache Parquet format documentation</a>: start with Concepts, File Format and Encodings, then the Page Index page. Daniel Abadi, Samuel Madden and Nabil Hachem, <a href="https://www.cs.umd.edu/~abadi/papers/abadi-sigmod08.pdf">"Column-Stores vs. Row-Stores: How Different Are They Really?"</a> (SIGMOD 2008), for what actually makes a column store fast. Peter Boncz, Marcin Zukowski and Niels Nes, <a href="https://www.cidrdb.org/cidr2005/papers/P19.pdf">"MonetDB/X100: Hyper-Pipelining Query Execution"</a> (CIDR 2005), for vectorised execution. For the architecture words, Martin Fowler's <a href="https://martinfowler.com/bliki/DataLake.html">DataLake</a> and the <a href="https://www.cidrdb.org/cidr2021/papers/cidr2021_paper17.pdf">Lakehouse paper</a> (CIDR 2021), read knowing who wrote it.
+</div>
+
+<p><b>Reference sheet:</b> <a href="../reference/databases.html">Databases</a>, which also covers L34–L36 and L56.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "should our app's reporting page query Postgres or a warehouse?" or "how does Parquet store nested JSON?" are exactly the right kind.</p>
+
+<div class="lesson-nav">
+  <a href="0056-storage-engines-and-other-data-models.html">← L56 · Storage Engines &amp; Other Data Models</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

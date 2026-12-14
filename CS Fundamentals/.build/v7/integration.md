@@ -65,3 +65,163 @@
 - Times: L31 180–195, L32 180–195, L33 185–200 (unchanged; over target, check at review).
 - Roadmap: L31 +Part 4 Beyond request/response; L32 +REST vs gRPC vs GraphQL, webhooks; L33 +SSRF, deserialization, webhook signatures.
 - Manifest: SseSplit.kt, Varint.
+
+## B5 (L22 L53) DONE
+- Sheets: runtime-and-os — scheduling (time slice, run queue, ctx switch ~3–4 µs, load avg, EEVDF), containers (namespaces, cgroups memory.max/cpu.max, exit 137), page cache + force; shell — fork/exec, PID 1 + exec java, zombies/orphans, inodes + hard/sym links + mv -h, lsof -i/top/df/du/tail -f/less.
+- Glossary: context switch, time slice, run queue, load average, preemption, namespace, cgroup, OOM killer, page cache, fsync, inode, hard link, symbolic link, zombie, orphan.
+- L22 no diff (backup wiped) → reviewer read carefully.
+- Times: L22 185–200, L53 185–200 (slightly over; reviewer may trim).
+- Roadmap: L22 +new part "Containers are just processes", scheduling, page cache; L53 +fork/exec & PID 1, links, ops commands; .pub/SSH signing optional.
+- Manifest: Percent.kt, LinkCount.java.
+
+## B7 (L26–L29) DONE
+- Sheet concurrency.html: RW lock + no-upgrade; wait/notifyAll in while loop; Fork/Join threshold + work stealing; parallel-stream rules; ScopedValue; suspendCancellableCoroutine/invokeOnCancellation; callbackFlow/awaitClose; Channel capacity/close.
+- Glossary: work stealing, rendezvous channel, read-write lock, spurious wakeup.
+- Manifest re-run needed: Bridge.kt, Channels.kt, CallbackFlow.kt, Ex5.kt not Playground-tested; Scoped.kt needs JDK 25 → must NOT be runnable (manifest should exclude since it fails on Java 17 — verify).
+- Times: L26 155–170, L27 150–165, L28 180–195, L29 185–200.
+- Roadmap: L26 +RW lock; L27 +wait/notify; L28 +Part 4 Fork/Join & parallel streams, ScopedValue; L29 +Part 5 callbacks & channels.
+
+## B9 (L55 L34 L35 L36 L56) DONE
+- Sheets: networks-and-web — JWKS/kid rotation, alg confusion, TOTP, WebAuthn/passkeys, OAuth 2.1 still draft; databases — views, keyset pagination (.scanstats numbers), upsert ON CONFLICT vs INSERT OR REPLACE, SKIP LOCKED (PostgreSQL), FTS5 + inverted index, crow's foot.
+- Glossary: JWK Set, passkey, RP ID, postings list, inverted index, keyset pagination, upsert, view.
+- L34 no diff (backup wiped) → reviewer.
+- Times: L55 180–195, L34 155–170, L35 180–195, L36 160–175, L56 185–200.
+- Roadmap: L55 +JWKS, optional passkeys & TOTP; L34 +views; L35 +keyset pagination, crow's foot; L36 +upsert, SKIP LOCKED; L56 +Part 5 full-text search.
+- Manifest: KidCache.kt, Origins.java, Tokens.kt + sql cqs.
+
+## P1 (M1 Budget CLI) DONE
+- 49 checks, 5 stages; 6 seeded bugs all caught; starters fail cleanly.
+- Nav: L15 next → M1; L48 prev → M1.
+- Toolchain 25 triggers foojay JDK 25 download on first build — mention in L1/roadmap "How to open"/project setup (learner has JDK 26; consider toolchain 26 or note). Decide at integration: note it on each project page setup (P-builders may already). 
+- PR step worded as rehearsal (L40 later).
+
+## P4 (M4 Parallel Job Runner) DONE
+- 29 checks × 3 runs green on both solutions; 7 seeded bugs caught; starters fail cleanly.
+- Nav: L29 next → M4; L30 prev → M4.
+- Finding: Process.destroy() on Unix closes child's pipes right after SIGTERM → use process.toHandle().destroy() to still read drain output. Add one sentence to L53 (signals part) at review.
+- Glossary: backpressure, poison pill, graceful drain.
+
+## P2 (M2 Mini Search Engine) DONE
+- 68 checks, 5 stages, 9 seeded bugs caught; corpus 313 Aesop fables (PG mirror). Nav: L51 next → M2; L52 prev → M2.
+
+## N1 (L58 Software Architecture) DONE
+- Rebuild: plain build.py. 26 quizzes, 4 practices, 6 code quizzes. ~170–185 min.
+- Nav: L40 next → L58; L58 next → M7.
+- Glossary: dependency rule, layered architecture, ports and adapters/hexagonal, package by feature, architecture test, bounded context, ubiquitous language, anti-corruption layer, value object, entity, aggregate (root), domain event, modular monolith, microservices, microservice premium, Conway's law, inverse Conway maneuver, event bus, transactional outbox, event sourcing, CQRS, C4 model, ADR.
+- Sheet design-and-clean-code.html: 8 lines proposed (dependency rule; fences internal/Gradle/arch test; bounded context + ACL; value object vs entity; aggregate rules; modular monolith first; event bus + outbox; ADR format) — in N1 report, copy from here:
+  1 Dependency rule: source dependencies point at the rules (domain ← app).
+  2 Fences: Kotlin internal = Gradle module · Gradle implementation · architecture test over class files.
+  3 Bounded context: one word, two models (Book vs ShelfCopy), translated by an anti-corruption layer.
+  4 Value object = equal by value, immutable, valid on creation · entity = equal by id.
+  5 Aggregate: load/save whole, version-checked; one aggregate per transaction; reference others by id.
+  6 Modular monolith first; microservices pay for team, scaling and size problems.
+  7 Queued event bus delivers in publish order; save to DB + publish needs an outbox.
+  8 ADR = Title · Status · Context · Decision · Consequences; reversed → superseded, never deleted.
+- Unverified: "Gradle refuses a cycle between projects".
+
+## B12 (L44–L47) DONE
+- capstone.html edits: JSON section + rows "Evolve" (additive only; tolerant reader) and "Retire ★" (Deprecation @epoch, Sunset IMF-fixdate, Link rel="deprecation"); contract test row = provider-side vs consumer fixtures (Pact); Production: migrations (schema_version, never edit a migration), probes ★ (/live never checks DB; /ready 503), load test ★ (coordinated omission); "Spring Boot 4.1" → "4.x"; senior row (PR description what→why, "Nit:", blameless postmortem, forecasts as ranges). Capstone now: Kotlin full + Java lending slice; L46 cap v2.1 48 tests.
+- Glossary: ADR, tolerant reader, consumer-driven contract, coordinated omission, liveness/readiness probe, Deprecation/Sunset.
+- Times: L44 155–170 (final 3–4 h), L45 180–195 (final 8–12 h), L46 140–155 (final 6–10 h), L47 180–195 (final 2–4 h). Finals now separate from lesson-meta in L44–L47 — note on roadmap.
+- Roadmap: L44 +ADRs, Mermaid, SLO, Little's law; L45 +Part "Evolving the API"; L46 +migrations (L59 runner), /live /ready, coordinated omission; L47 +Part "From here to senior", Leitner cut; old Part 4 → Part 5.
+- Mermaid rendering not verified (L44) → review in browser (check #3). L45 no diff.
+- If L59 Migrator changes → re-copy into .build/l46/cap_kotlin and re-run tests.
+- Delete .build/v7/notes/B12_bak at end.
+- L45 Part 1 / L46 Part 1 lack exercise/practice in core now — reviewer judge.
+
+## N2 (L59 Shipping Safely) DONE
+- Rebuild: l59/fill.py then build.py. 28 quizzes, 4 practices. ~175–190.
+- Sheet: system-design.html sections ready in .build/refparts/l59.html.
+- Glossary: migration, migration runner, expand/contract (parallel change), backfill, rolling deploy, blue/green, canary, kill switch, rollback vs roll forward, liveness/readiness probe, graceful shutdown/drain, burn rate, incident commander, blameless postmortem, tolerant reader.
+- Nav: L43 next → L59; L57 prev → L59.
+
+## INTEGRATION DONE SO FAR
+- 2026-12-08: nav wired with .build/bin/v7_nav.py (built lessons + tpl + src) for L15/48 (M1), L51/52 (M2), L25/26 (M3), L29/30 (M4), L55/34 (M5), L56/37 (M6), L40→L58, L41←M7, L43→L59, L57←L59. Links to M3/M5/M6/M7 resolve once those pages exist.
+
+## P5 (M5 Chat Server) DONE
+- 105 checks / 7 stages ×3 runs both solutions; 6 seeded bugs caught; starters fail cleanly. Nav already wired (L55→M5→L34).
+- Note: stage 4 slow-client check weaker on machines with huge socket buffers (still passes).
+
+## P6 (M6 Ledger) DONE
+- 97 checks / 7 stages ×3 both solutions; 6 bugs caught. Nav already wired.
+- Checker flake found: free-port race (BindException) → M6 checker now retries on new port. REVIEW: check M5 (and M4 if it binds) checkers for the same free-port race.
+- DEFERRED vs IMMEDIATE probe numbers (0 vs 2,755/3,200) — own capture, probe file lost; reviewer may re-run.
+
+## P3 (M3 Performance Clinic) DONE
+- Fix 88–103× faster; 13 checks/4 stages; 4 bugs caught (regex-regression bug replaced by LinkedList one — page explains). Rebuild page: python3 .build/m3/fill_page.py. Nav already wired.
+- Glossary: golden master, differential test, flight recording.
+- JDK on machine now 26.0.2.1.
+
+## P7 (M7 Legacy Rescue) DONE
+- 5 stages, both solutions pass; 5 bugs caught (money_bug_reintroduced fails at stage 2, explained); starters fail stage 1 (finish the --today seam). Nav already wired (L58→M7→L41).
+
+## X1 (E01 E08) DONE
+- Sheets DSA: AVL balance factor/LL RR LR RL; LLRB rotateLeft/rotateRight/flipColors ≡ 2-3 tree, h ≤ 2 lg n; TreeMap CLR RB w/ parent pointers (h 37 on 1M sorted vs AVL/LLRB 20); treap; persistent update = copy path share rest; HAMT bitCount(bitmap & (bit-1)). generics-and-functions: flatMap fail-fast vs accumulate; Kotlin Result Throwable-only, no flatMap.
+- Glossary: balance factor, 2-3 tree, LLRB, colour flip, treap, invariant checker, differential test, persistent data structure, structural sharing, path copying, HAMT, accumulating validation.
+
+## X7 (E13 E14) DONE
+- Sheets networks-and-web: in flight=min(cwnd,rwnd); Reno/CUBIC β0.7; Nagle write-write-read; HTTP/2 vs QUIC HoL; protobuf tag/wire types/zigzag; never reuse field numbers; gRPC deadlines + grpc-timeout, retry only UNAVAILABLE; GraphQL N+1 → DataLoader, cost limits.
+- Glossary: receive window, congestion window, slow start, AIMD, Nagle's algorithm, delayed ACK, head-of-line blocking, QUIC, HPACK, varint, ZigZag, wire type, deadline propagation, N+1, DataLoader, query complexity analysis.
+- Optional: add "Going deeper: E13" line to L30/L31 at integration.
+
+## X3 (E03 E05) DONE
+- Sheet DSA lines (E03): Kosaraju O(V+E); condensation DAG; 2-SAT; A* f=g+h admissible; Floyd–Warshall Θ(V³) k outermost, d[v][v]<0; Edmonds–Karp O(VE²); max-flow=min-cut; matching s→L→R→t cap 1. (E05): quickselect expected O(n); Algorithm R nextInt(i+1)<k; skip list; count-min w=⌈e/ε⌉ d=⌈ln 1/δ⌉; HLL m=2^b err≈1.04/√m, merge=max.
+- Glossary: strong component, condensation, Kosaraju–Sharir, 2-SAT, A*, admissible/consistent heuristic, Floyd–Warshall, flow network, residual graph, augmenting path, Edmonds–Karp, min cut, max-flow min-cut theorem, bipartite matching, quickselect, reservoir sampling, chi-square statistic, skip list, sketch, count-min sketch, heavy hitters, HyperLogLog.
+- Add "Going deeper" lines: L49 → E03, E06; L50 → E05 (E02/E04 already).
+
+## X10 (E18 E19) DONE
+- Sheets runtime-and-os: Arena.ofConfined/close; downcallHandle strlen; --enable-native-access; --add-modules jdk.incubator.vector; AOTCacheOutput/AOTCache; AOTMode=on fails fast; retrain cache each build. kotlin-java-basics: expect/actual; source sets; @file:JvmName; internal public to Java; build/allTests not just jvmTest; LEB128.
+- Glossary: FFM, Arena, MemorySegment, downcall, restricted method, SIMD/lane, auto-vectorization, CDS, AOT cache, source set, expect/actual, target, WebAssembly, WasmGC, linear memory, LEB128.
+- Findings: JDK-8377932 stale AOT cache on 26.0.1 (machine now 26.0.2.1 — L23 mentions? check); Kotlin 2.5.0 (2026-12-02) made Kotlin/Wasm Stable — E19 says so? reviewer verify wording; course toolchain still 2.4.20.
+
+## X11 (E20 E21) DONE
+- Rebuild: .build/e20/fill.py → build.py; .build/e21/fill.py → build.py.
+- Sheet databases.html: "Query engines" (iterator model, pipeline breaker, hash join, INLJ, selectivity, join estimate N_R·N_S/max(V), SQLite automatic index); "Concurrency control" (S/X compat, strict 2PL, waits-for cycle, SI visibility, first-committer-wins, write skew, SSI pivot, retry 40001).
+- Glossary: logical/physical plan, Volcano model, pipeline breaker, selectivity, cardinality estimate, hash/sort-merge/INL join, predicate pushdown, 2PL, strict 2PL, waits-for graph, MVCC, snapshot isolation, first-committer-wins, vacuum, write skew, rw-antidependency, SSI, pivot.
+- NOTE: there is no glossary file — decide at integration: create reference/glossary.html from collected terms (recommended) or skip.
+
+## X6 (E11 E12) DONE
+- New sheet reference/ai-and-ml.html: sections ready in .build/refparts/e11.html, e12.html (+ X5 E09/E10 lines pending).
+- Glossary: token, stop reason, TTFT, tool calling, agent, RAG, chunking, embedding, eval, golden set, LLM-as-judge, prompt injection (indirect), excessive agency, cosine similarity, k-NN, curse of dimensionality, LSH, recall@k, NSW, HNSW, beam search (ef), quantisation.
+- Finding: JDK 26 HttpRequest.timeout covers body consumption → can cut long streams (E11). Check L31 SSE section doesn't contradict.
+- OWASP LLM Top 10 2026 edition cited.
+
+## X4 (E06 E07) DONE
+- Sheets DSA (E06): entropy floor; Huffman greedy min-heap; canonical codes (RFC 1951 §3.2.2); LZ77 overlap copy; DEFLATE=LZ77+Huffman, gzip header/trailer; CRIME/BREACH. concurrency (E07): CAS loop side-effect-free; lock-free vs wait-free; ABA fix; CLQ = Michael–Scott, size() O(n); memory modes plain<opaque<RA<volatile; false sharing 128 B; LongAdder sum() not atomic snapshot.
+- Glossary: entropy, prefix code, Huffman, canonical Huffman, LZ77, back-reference, sliding window, DEFLATE, compression oracle; lock-free, wait-free, obstruction-free, ABA, linearizability, Treiber stack, helping, VarHandle, release/acquire, false sharing, @Contended.
+
+## X5 (E09 E10) DONE
+- Rebuild: cd .build/e09 && ./capture.sh <Names> && python3 fill.py && build.py (same for e10).
+- ai-and-ml.html sheet outline from X5 (loss/MSE, GD step, α, standardise, sigmoid/log loss, logistic gradient, precision/recall/F1, rare class, train/val/test, L2, leakage, MLP/backprop, gradient check, BPE, cosine, attention, temperature/top-p, tokens) + refparts e11/e12.
+- Glossary: loss, gradient descent, learning rate, hyperparameter, feature scaling, logistic regression, sigmoid, log loss, confusion matrix, precision, recall, F1, overfitting, generalisation, validation set, regularisation, data leakage, MLP, activation function, backpropagation, gradient check, token, BPE, embedding, cosine similarity, attention, context window, logits, temperature, top-p, hallucination.
+
+## X2 (E02 E04) DONE
+- Rebuild: eKK/capture.sh (+ final/capture.sh), build.py, then eKK/fill.py (note odd order — verify at review).
+- Sheet DSA rows in .build/refparts/e02.html, e04.html.
+- Glossary: border, prefix function, KMP, bad-character rule, Horspool, rolling hash, suffix array, LCP array, 2-D prefix sum, difference array, Fenwick tree, lowbit, segment tree, lazy propagation, k-d tree, curse of dimensionality.
+
+## X8 (E15 E28) DONE
+- Sheets networks-and-web security: TLS 1.3 flow (RFC 9846), validation order, never trust-all, AES/GCM 12-byte nonce, getInstance("AES")=ECB, envelope DEK/KEK rotate=re-wrap, hybrid PQ default JDK 27. system-design (E28): traceparent format; self time; never average percentiles; log-linear buckets; SLO threshold on bucket edge; no unbounded labels; head vs tail sampling.
+- Glossary: forward secrecy, CertificateVerify, trust anchor, AEAD, nonce reuse, ECB, envelope encryption, DEK/KEK, key wrap, KEM/ML-KEM, hybrid key exchange, harvest-now-decrypt-later; OpenTelemetry, resource, span event, span status, Collector, OTLP, traceparent, critical path, self time, log-linear histogram, cardinality, head/tail sampling.
+- CLAIM TO VERIFY at review: RFC 9846 (Jul 2026) obsoletes RFC 8446; RFC 10024 standardises X25519MLKEM768. If true, update L31/L33 citations 8446 → 9846 (keep "formerly RFC 8446").
+- JDK 27 GA 2026-09-15 with JEP 527.
+
+## X9 (E16 E17) DONE
+- Sheets runtime-and-os (E16): turnaround/response; SJF/STCF vs RR, convoy; MLFQ rules 4/5, EEVDF; OPT≥LRU≥clock≥FIFO, Bélády; inode 12 direct+single+double ≈4 GB; ordered journaling order; safe save (tmp, force, ATOMIC_MOVE, dir force). system-design (E17): OCI manifest/config/layers sha256; whiteout .wh.; ChainID; layer order; controller loop; maxSurge/maxUnavailable, backoff 10s×2 cap 5 min; readiness vs liveness; probe thresholds.
+- Glossary: turnaround time, response time, convoy effect, MLFQ, starvation, EEVDF, TLB hit/miss, page fault, Bélády's anomaly, clock algorithm, working set, thrashing, multi-level index, journaling, checkpoint; image layer, whiteout, content addressing, digest, DiffID/ChainID, reconciliation, rolling update, maxSurge/maxUnavailable, CrashLoopBackOff, service registry, heartbeat, TTL, readiness/liveness probe, drain.
+
+## X14 (E26 E27) DONE
+- Rebuild: cd .build/eNN && python3 fill.py && build.py.
+- Sheets system-design (E26): key→hash→partition, order within partition, offset=next to read; consumer group/rebalance; at-most vs at-least-once; exactly-once effect; watermark = max event time − delay, allowed lateness; checkpoint = offsets + state. errors-testing-debugging (E27): harness catches Throwable; coverage-guided fuzzing; Jazzer @FuzzTest; ddmin/shrinking; differential testing; BFS model checking shortest counterexample; TLA+ basics.
+- Glossary: partition, offset, consumer group, rebalance, delivery semantics, idempotent producer, event time, processing time, tumbling/sliding window, watermark, allowed lateness, checkpoint, fuzz target, corpus, coverage-guided fuzzing, delta debugging, shrinking, oracle, differential testing, model checking, counterexample trace, TLA+/TLC.
+
+## X12 (E22 E23) DONE
+- Rebuild: cd .build/eNN && ./capture.sh; build.py; then eNN/fill.py.
+- Sheet databases.html: analyzer chain; BM25 formula k1=1.2 b=0.75; P@k/nDCG; postings gaps+VInt, skips/128; search index = LSM; column encodings; zone map; Parquet structure.
+- Glossary: analyzer, stemming, stop word, BM25, nDCG, pooling, phrase query, VInt, skip pointer, segment, OLTP, OLAP, late materialisation, selection vector, dictionary encoding, RLE, bit-packing, frame of reference, zone map, row group, column chunk, vectorised execution, data warehouse, data lake, lakehouse.
+
+## X13 (E24 E25) DONE
+- E24 ~170–185 min (longer than other electives; keep — it's the full Raft build moved from L57; roadmap should say "longer: ~3 h incl. 90-min final").
+- Sheet system-design (E24): consistency check (prevLogIndex, prevLogTerm), nextIndex backup/conflict term; follower deletes only from first conflict; commit rule majority matchIndex & current term, no-op; persist before reply; client sessions (clientId, seq). (E25): merge commutative/associative/idempotent; G-Counter max, PN = two G; LWW stamp (Lamport, replica); OR-Set tags/tombstones add-wins; state vs op vs delta sync.
+- Glossary: consistency check, nextIndex/matchIndex, no-op entry, client session, Log Matching, Leader Completeness, State Machine Safety, linearizability, CRDT, join semilattice, G-Counter, PN-Counter, LWW-Register, MV-Register, OR-Set, tombstone, delta-state CRDT.
+- E24 Gradle uses JUnit 6.0.1 + toolchain 21 (L57 setup) — acceptable; note.

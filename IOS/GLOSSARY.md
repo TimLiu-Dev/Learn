@@ -133,3 +133,15 @@ _Avoid_: Manual CKQuery polling
 **`DocC` (`swift-docc-plugin`)**:
 Apple's documentation compiler transforming `///` symbol comments, double-backtick symbol links, and `.docc` tutorials into Xcode and static HTML documentation.
 _Avoid_: Javadoc comments, README dump
+
+**`Observations` (`SE-0475`)**:
+Transactional `AsyncSequence` in Swift's `Observation` framework that coalesces synchronous `@Observable` mutations up to the next `await` suspension point for non-UI consumers.
+_Avoid_: Recursive `withObservationTracking` polling
+
+**`ImageIO` Downsampling (`CGImageSourceCreateThumbnailAtIndex`)**:
+Streaming decode technique generating target-resolution raster thumbnails straight from compressed image bytes (`kCGImageSourceShouldCache: false`) without allocating full-resolution dirty bitmap buffers.
+_Avoid_: `UIImage(data:)` post-decode resize
+
+**Universal Links (`apple-app-site-association`)**:
+HTTPS deep links cryptographically verified against a domain's `/.well-known/apple-app-site-association` manifest by iOS's `swcd` daemon, preventing custom URL scheme hijacking.
+_Avoid_: Unverified `CFBundleURLSchemes` OAuth callbacks

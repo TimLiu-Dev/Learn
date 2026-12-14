@@ -26,8 +26,11 @@ kt BloomSize Bloom.kt BloomSize.kt;        jv BloomSize
 kt LsmDemo LogKV.kt Bloom.kt Lsm.kt LsmDemo.kt; jv LsmDemo
 kt WalAmp LogKV.kt WalAmp.kt;              jv WalAmp
 kt Friends Friends.kt;                     jv Friends
+kt Inverted Inverted.kt;                   jv Inverted
+kt Ranked Ranked.kt;                       jv Ranked
 /usr/bin/sqlite3 :memory: < models.sql > out/models.txt 2>&1
 /usr/bin/sqlite3 :memory: < prereqs.sql > out/prereqs.txt 2>&1
+/usr/bin/sqlite3 :memory: < fts.sql > out/fts.txt 2>&1
 javac -d "$d/viz" LogKV.java Bloom.java Lsm.java viz/VizTrace.java && java -cp "$d/viz" VizTrace > viz/logviz.json
 rm -rf "$d"
 echo "outputs saved"

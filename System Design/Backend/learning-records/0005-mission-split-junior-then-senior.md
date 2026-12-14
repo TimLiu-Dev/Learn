@@ -1,12 +1,10 @@
-# Mission split: Part 1 junior-to-mid, Part 2 senior; Kotlin + Spring Boot
+# Learner Baseline & Two-Part 2027 Curriculum Architecture
 
-**Status:** supersedes the scope in LR-0002 (senior-only, four distributed pillars).
+**Status:** active
 
-The learner is a junior Android developer starting backend from scratch. After auditing roadmap.sh/system-design (132 nodes; ~45% System Design Primer, ~40% Azure patterns/antipatterns, no hands-on, missing transactions/estimation/consistent hashing/real-time/server-side auth), the mission was split into two sequential 2027 goals: pass L3/L4 backend system design interviews, then pass senior ones. Stack chosen: Kotlin + Spring Boot as primary, Java + Spring Boot on the side.
+The learner is a junior Android developer starting backend system design from scratch, aiming in 2027 to pass junior-to-mid (L3/L4) backend system design interviews first, then senior (L5+) interviews (see [[MISSION.md]]). Primary stack: **Kotlin + Spring Boot** (Java 21/25 LTS + Virtual Threads), with **Java + Spring Boot** equivalents alongside.
 
-**Implications**
-- A new Phase 0 ("build it") precedes the existing curriculum. Lessons 0019–0027 cover endpoints, request lifecycle, Postgres + Flyway, transactions, server-side auth, Docker & deploy, real-time SSE/WebSockets/FCM, worked L3/L4 case studies, and observability/SLOs.
-- Two staged capstones anchor the two parts: **PulseOrder** (`reference/0004-capstone-part1-pulseorder-spec.html`) for Part 1 L3/L4, which then upgrades directly into **NexusPulse** (`reference/0002-capstone-nexus-pulse-spec.html`) for Part 2 Senior.
-- Existing lessons 0002, 0003, 0004, 0007, 0013, 0016 move to Part 2. The rest are reused across Part 1 Phases 1–2.
-- The former constraint "defer generic CRUD APIs" is reversed — CRUD is the foundation.
-- Leverage Android prior knowledge: Retrofit/OkHttp, JSON, pagination, FCM, offline sync. Teach the server side as the mirror image of what they already consume. (Claimed background, not yet demonstrated — verify in lessons.)
+**Implications for teaching**
+- **Zone of Proximal Development:** Start at Step 01 (`0019: Your First Endpoint`). Leverage claimed Android prior knowledge (Retrofit/OkHttp, JSON, Room, Paging 3, FCM, Doze, `CredentialManager`) as the client-side mirror of each backend concept, verifying depth through interactive practice rather than assuming mastery.
+- **Part 1 (Steps 01–23 + PulseOrder M1–M8):** Phase 0 builds and deploys a stateless Kotlin/Spring/Postgres service (`0019–0024`); Phase 1 covers estimation, indexes, cursor pagination, caching, idempotency, real-time SSE/FCM, and L3 case studies (`0014, 0010, 0015, 0009, 0008, 0025, 0026`); Phase 2 covers replication/sharding, consistent hashing, rate limiting, resilience/virtual threads, Kafka/KRaft, job schedulers, outbox/CDC, object storage/CDN, L4 case studies, and observability/SLOs (`0028, 0006, 0001, 0012, 0005, 0017, 0011, 0018, 0029, 0027`).
+- **Part 2 (Steps 24–32 + NexusPulse S1–S5):** Unlocked after Part 1 and PulseOrder are solid—covering Sagas & double-entry ledgers (`0030`), Expand-Contract DDL (`0016`), full-text search & inverted indexes (`0031`), C10M gateways (`0013`), LSM vs B-Trees (`0002`), Raft (`0003`), Spanner TrueTime (`0007`), CRDTs (`0004`), and 2027 GenAI/RAG & agentic backends (`0032`).

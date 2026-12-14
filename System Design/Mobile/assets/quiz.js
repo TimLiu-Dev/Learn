@@ -5,18 +5,17 @@ document.addEventListener('DOMContentLoaded', () => {
   quizzes.forEach((quiz, index) => {
     const quizId = quiz.dataset.quizId || `quiz-${index}`;
     const options = quiz.querySelectorAll('.quiz-option');
-    const feedbackEl = quiz.querySelector('.quiz-feedback');
-    const explanationEl = quiz.querySelector('.quiz-explanation-text');
-    const breakdownEl = quiz.querySelector('.quiz-breakdown-text');
 
     // Restore saved state
     const saved = localStorage.getItem(`quiz_result_${quizId}`);
     if (saved) {
       try {
         const state = JSON.parse(saved);
-        applySelection(quiz, state.selectedIndex, false);
+        if (typeof state.selectedIndex === 'number' && state.selectedIndex >= 0 && state.selectedIndex < options.length) {
+          applySelection(quiz, state.selectedIndex, false);
+        }
       } catch (e) {
-        console.error("Failed to restore quiz state", e);
+        console.error('Failed to restore quiz state', e);
       }
     }
 
@@ -45,14 +44,16 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     const isCorrect = selectedIndex === correctIndex;
-    feedbackEl.classList.remove('correct', 'incorrect');
-    feedbackEl.classList.add(isCorrect ? 'correct' : 'incorrect');
-    feedbackEl.classList.add('show');
+    if (feedbackEl) {
+      feedbackEl.classList.remove('correct', 'incorrect');
+      feedbackEl.classList.add(isCorrect ? 'correct' : 'incorrect');
+      feedbackEl.classList.add('show');
+    }
 
     if (explanationEl) {
-      const whyMessage = isCorrect 
-        ? "<strong>Correct!</strong> " + (quiz.dataset.correctReason || "Great architectural judgment.")
-        : "<strong>Incorrect.</strong> " + (options[selectedIndex]?.dataset?.whyWrong || "This design pattern violates scalability or lifecycle safety.");
+      const whyMessage = isCorrect
+        ? '<strong>Correct!</strong> ' + (quiz.dataset.correctReason || 'Great architectural judgment.')
+        : '<strong>Incorrect.</strong> ' + (options[selectedIndex]?.dataset?.whyWrong || 'This design pattern violates scalability or lifecycle safety.');
       explanationEl.innerHTML = whyMessage;
     }
 
@@ -66,6 +67,7 @@ document.addEventListener('DOMContentLoaded', () => {
         isCorrect,
         timestamp: Date.now()
       }));
+      window.dispatchEvent(new CustomEvent('course-progress-updated'));
     }
   }
 });

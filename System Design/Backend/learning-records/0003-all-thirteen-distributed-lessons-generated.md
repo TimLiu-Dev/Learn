@@ -1,3 +1,5 @@
-# All Thirteen Distributed System Design Lessons Generated
+# Initial Distributed System Design Modules Authored
 
-Completed end-to-end authoring of all 13 interactive distributed systems lessons spanning Storage Engines (LSM vs B-Tree), Distributed Consensus (Raft), Multi-Region CRDTs, Kafka Internals, Consistent Hashing, 2PC & Spanner TrueTime, Idempotency Engines, Caching Topologies & Stampedes, Relational B-Tree Indexes, Transactional Outbox CDC, Circuit Breakers, and 2027 C10M WebSockets / Semantic Vector Caching. Every lesson includes self-contained client-side code runner sandboxes with automated test suites, progressive hints, benchmark reveals, and equal-word-count quizzes with comprehensive explanations.
+**Status:** superseded by LR-0005
+
+Initial authoring pass for distributed systems modules prior to splitting the curriculum into Part 1 (Junior → Mid L3/L4) and Part 2 (Senior L5+).

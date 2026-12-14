@@ -1,0 +1,3113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E24 · Raft Log Replication, Built</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body data-lesson="e24">
+<main>
+
+<div class="kicker">Elective E24 · Distributed systems · take after L57 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>Raft Log Replication, Built</h1>
+<p class="subtitle">L57 gave you a Raft cluster to run, argue about and break. This elective is the other half: you build the log replication yourself, from the AppendEntries consistency check to the commit rule, a key-value store on top, and a chaos test that throws lost, duplicated and reordered messages, crashes and partitions at it.</p>
+
+<p class="note">Optional. This elective assumes L57 (Raft's election rules, terms, majorities and the up-to-date check), L56's point that only an <code>fsync</code>ed write survives a crash, and L42's idempotency keys. No core lesson depends on it.</p>
+
+<div class="lesson-meta">
+  <span><b>~170–185 min</b> · warm-up + 3 parts (~75 min) + a 90-minute build</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  You'll replay two figures from the Raft paper as real programs: Figure 7, where a new leader repairs six inconsistent followers, and Figure 8, where counting copies of an old entry commits something a later leader then overwrites. Then you'll build the whole replication into a simulator with a lossy, duplicating, reordering network, crash and restart nodes with only their disk, and check all four of Raft's safety properties over hundreds of seeds, in Kotlin and Java.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · AppendEntries in depth</a><span class="t">22 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · Commit, apply, and the clients</a><span class="t">25 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · Chaos, persistence and checkers</a><span class="t">22 min</span></li>
+  <li data-part="p5"><a href="#p5">Final exercise: replication, built and attacked</a><span class="t">90 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e24/</code>. Every output on this page comes from a real run: JDK 26.0.1, Kotlin 2.4.20 (2.4.0 in Gradle) and Gradle 9.7.1, on an Apple M5 Max. As in L57, everything is simulated in one JVM with virtual time, and Kotlin and Java use the same <code>java.util.Random</code> with the same seeds, so both languages print the same histories. All quotes from the Raft paper are from <a href="https://raft.github.io/raft.pdf">"In Search of an Understandable Consensus Algorithm (Extended Version)"</a> by Diego Ongaro and John Ousterhout.</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L42, L56 and L57</h2><span class="t">~5 min</span></div>
+<div class="warmup">
+  <div class="label">From memory: no peeking</div>
+  <ol>
+    <li>State L57's three replication rules in one line each: when is an entry committed, what does the consistency check compare, and when does a voter refuse a candidate?</li>
+    <li>A node crashes and restarts. Which of its fields must it still have, and which can it rebuild?</li>
+  </ol>
+</div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="1">
+  <p class="q">Why does a Raft voter compare the last entries' terms before comparing log lengths? (L57)</p>
+  <div class="opts"><button>Longer logs are always more recent</button><button>A later term heard newer leaders</button><button>Terms are cheaper to compare first</button><button>Lengths can never differ between voters</button></div>
+  <p class="why">A last entry from a later term means the log was written by a more recent leader, and a more recent leader holds every committed entry. A long log full of old-term entries may be a minority leader's uncommitted writes, like L57's <code>x=3</code>.</p>
+  <ol class="whyopts"><li>L57's old leader piled up uncommitted entries in a minority, so a long log can be the stale one.</li><li>Entries from a later term came from a later leader, which already held everything committed before it.</li><li>Cost has nothing to do with it. Both are single number comparisons; the order is about which log is newer.</li><li>Logs differ in length all the time: a follower that was down is shorter until the leader catches it up.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="0">
+  <p class="q">Before a Raft node replies to a RequestVote, what must already be on stable storage? (L56, L57)</p>
+  <div class="opts"><button>Its term, its vote, its log</button><button>Its commit index and applied state</button><button>Every message it has ever received</button><button>Nothing, because memory survives a restart</button></div>
+  <p class="why">Figure 2 of the paper lists exactly three pieces of persistent state, "Updated on stable storage before responding to RPCs": <code>currentTerm</code>, <code>votedFor</code> and <code>log[]</code>. Everything else can be rebuilt after a restart.</p>
+  <ol class="whyopts"><li>Lose the vote and a restarted node can vote twice in one term; lose the log and committed entries can vanish.</li><li>Both are volatile in Figure 2: the commit index is learned again from the leader, and the state is rebuilt by replaying the log.</li><li>Messages are never stored as such. Only their effect on the term, the vote and the log matters.</li><li>A crash wipes memory. L56's <code>kill -9</code> showed that only what reached the disk survives.</li></ol>
+</div>
+<div class="quiz" data-id="w-3" data-group="Warm-up" data-answer="2">
+  <p class="q">A client's request times out and it sends the request again. What makes that retry safe? (L42)</p>
+  <div class="opts"><button>A longer client timeout</button><button>Sending it to followers</button><button>A remembered request identifier</button><button>Retrying it much later</button></div>
+  <p class="why">A timeout tells the client nothing about whether the first attempt took effect. If the server remembers each request's identifier and its result, a repeat gets the stored result instead of running again. Part 2 builds exactly that into the replicated state machine.</p>
+  <ol class="whyopts"><li>A longer timeout makes retries rarer, but any retry that does happen can still run the request twice.</li><li>Where the retry goes doesn't change whether the first attempt already took effect.</li><li>The server recognises the repeat and answers with the first result, without running it again.</li><li>Waiting doesn't help: the first attempt may have succeeded long ago, and the retry would repeat it.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>AppendEntries in depth</h2><span class="t">~22 min</span></div>
+
+<p>In Raft one message does three jobs. The leader uses AppendEntries to ship new entries, to repair followers whose logs have gone wrong, and, with no entries at all, as the heartbeat that stops followers from starting elections. Figure 2 of the paper lists its arguments:</p>
+<table class="vs">
+  <tr><th>Argument</th><th>Figure 2 says</th></tr>
+  <tr><td><code>term</code>, <code>leaderId</code></td><td>"leader's term"; "so follower can redirect clients"</td></tr>
+  <tr><td><code>prevLogIndex</code>, <code>prevLogTerm</code></td><td>"index of log entry immediately preceding new ones"; "term of prevLogIndex entry"</td></tr>
+  <tr><td><code>entries[]</code></td><td>"log entries to store (empty for heartbeat; may send more than one for efficiency)"</td></tr>
+  <tr><td><code>leaderCommit</code></td><td>"leader's commitIndex"</td></tr>
+</table>
+<p>The follower answers with its term and <code>success</code>, "true if follower contained entry matching prevLogIndex and prevLogTerm". Its receiver has five rules, and the whole of this part is about the middle three:</p>
+<ol>
+  <li>"Reply false if term &lt; currentTerm (§5.1)"</li>
+  <li>"Reply false if log doesn't contain an entry at prevLogIndex whose term matches prevLogTerm (§5.3)"</li>
+  <li>"If an existing entry conflicts with a new one (same index but different terms), delete the existing entry and all that follow it (§5.3)"</li>
+  <li>"Append any new entries not already in the log"</li>
+  <li>"If leaderCommit &gt; commitIndex, set commitIndex = min(leaderCommit, index of last new entry)"</li>
+</ol>
+<p>Rule 2 is the <dfn>consistency check</dfn>, and the paper explains why it is enough: "The consistency check acts as an induction step: the initial empty state of the logs satisfies the Log Matching Property, and the consistency check preserves the Log Matching Property whenever logs are extended." (§5.3). <dfn>Log Matching</dfn> is the promise that "if two logs contain an entry with the same index and term, then the logs are identical in all entries up through the given index" (Figure 3). So one matching entry vouches for everything before it, and the leader never has to compare whole logs.</p>
+
+<h3>nextIndex, matchIndex and backing up</h3>
+<p>The leader keeps two numbers per follower. <code>nextIndex</code> is "index of the next log entry to send to that server (initialized to leader last log index + 1)"; <code>matchIndex</code> is "index of highest log entry known to be replicated on server (initialized to 0, increases monotonically)". When a follower refuses, the paper's rule is simple: "After a rejection, the leader decrements nextIndex and retries the AppendEntries RPC. Eventually nextIndex will reach a point where the leader and follower logs match." Then one success "removes any conflicting entries in the follower's log and appends entries from the leader's log (if any)".</p>
+<p>The paper also offers a shortcut: "when rejecting an AppendEntries request, the follower can include the term of the conflicting entry and the first index it stores for that term. With this information, the leader can decrement nextIndex to bypass all of the conflicting entries in that term; one AppendEntries RPC will be required for each term with conflicting entries, rather than one RPC per entry." The program below tries both on the six followers of the paper's Figure 7, after the leader of term 8 has received one client command at index 11.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Replicate.kt</figcaption>
+<pre><code class="language-kotlin">// Figure 7 of the Raft paper, replayed in lock-step: the new leader of term 8 brings each follower's log
+// in line with its own, using only AppendEntries. A log is just its entries' terms: log[i - 1] is index i.
+
+data class Append(val prevIndex: Int, val prevTerm: Int, val entries: List&lt;Int&gt;)
+data class Reply(val success: Boolean, val matchIndex: Int, val conflictTerm: Int, val conflictIndex: Int)
+
+fun termAt(log: List&lt;Int&gt;, index: Int) = if (index == 0) 0 else log[index - 1]
+
+/** The follower: Figure 2's AppendEntries receiver, rules 2-4. On a refusal it adds the §5.3 hint. */
+fun receive(log: MutableList&lt;Int&gt;, req: Append): Reply {
+    if (req.prevIndex &gt; log.size) return Reply(false, 0, 0, log.size + 1)          // too short: "start after my end"
+    if (termAt(log, req.prevIndex) != req.prevTerm) {
+        val conflictTerm = termAt(log, req.prevIndex)
+        var first = req.prevIndex
+        while (first &gt; 1 &amp;&amp; termAt(log, first - 1) == conflictTerm) first--          // first index I hold for that term
+        return Reply(false, 0, conflictTerm, first)
+    }
+    var index = req.prevIndex
+    for (term in req.entries) {
+        index++
+        if (index &lt;= log.size &amp;&amp; log[index - 1] != term)                              // conflict: delete it and all after
+            while (log.size &gt;= index) log.removeAt(log.size - 1)
+        if (index &gt; log.size) log += term
+    }
+    return Reply(true, req.prevIndex + req.entries.size, 0, 0)
+}
+
+/** The leader, for one follower: returns how many AppendEntries it took until one succeeded. */
+fun sync(leader: List&lt;Int&gt;, follower: MutableList&lt;Int&gt;, hint: Boolean, trace: Boolean): Int {
+    var nextIndex = 11                  // "the index just after the last one in its log (11 in Figure 7)"
+    var rpcs = 0
+    while (true) {
+        val prev = nextIndex - 1
+        val reply = receive(follower, Append(prev, termAt(leader, prev), leader.subList(prev, leader.size).toList()))
+        rpcs++
+        if (trace) println("  prevIndex=%-2d prevTerm=%d  %s".format(prev, termAt(leader, prev),
+            if (reply.success) "accepted, matchIndex=${reply.matchIndex}"
+            else "refused (conflictTerm=${reply.conflictTerm}, conflictIndex=${reply.conflictIndex})"))
+        if (reply.success) return rpcs
+        nextIndex = if (hint) reply.conflictIndex else nextIndex - 1
+    }
+}
+
+fun main() {
+    val leader = listOf(1, 1, 1, 4, 4, 5, 5, 6, 6, 6) + 8       // a client command arrived: index 11, term 8
+    val followers = mapOf(
+        "a" to listOf(1, 1, 1, 4, 4, 5, 5, 6, 6),
+        "b" to listOf(1, 1, 1, 4),
+        "c" to listOf(1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 6),
+        "d" to listOf(1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 7, 7),
+        "e" to listOf(1, 1, 1, 4, 4, 4, 4),
+        "f" to listOf(1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3),
+    )
+    println("leader    ${leader.joinToString(" ")}")
+    println("(f) backing up one entry per refusal:")
+    sync(leader, followers.getValue("f").toMutableList(), hint = false, trace = true)
+    println("(f) with the conflict hint:")
+    sync(leader, followers.getValue("f").toMutableList(), hint = true, trace = true)
+    println()
+    println("%-9s %-26s %-6s %-5s %s".format("follower", "before", "naive", "hint", "after"))
+    var naive = 0
+    var hinted = 0
+    for ((name, log) in followers) {
+        val a = log.toMutableList()
+        val b = log.toMutableList()
+        val n = sync(leader, a, hint = false, trace = false)
+        val h = sync(leader, b, hint = true, trace = false)
+        check(a == leader &amp;&amp; b == leader)
+        naive += n; hinted += h
+        println("%-9s %-26s %-6d %-5d %s".format("($name)", log.joinToString(" "), n, h, a.joinToString(" ")))
+    }
+    println("%-9s %-26s %-6d %-5d".format("total", "", naive, hinted))
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Replicate.java</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+// Figure 7 of the Raft paper, replayed in lock-step: the new leader of term 8 brings each follower's log
+// in line with its own, using only AppendEntries. A log is just its entries' terms: log.get(i - 1) is index i.
+public class Replicate {
+    record Append(int prevIndex, int prevTerm, List&lt;Integer&gt; entries) { }
+    record Reply(boolean success, int matchIndex, int conflictTerm, int conflictIndex) { }
+
+    static int termAt(List&lt;Integer&gt; log, int index) { return index == 0 ? 0 : log.get(index - 1); }
+
+    /** The follower: Figure 2's AppendEntries receiver, rules 2-4. On a refusal it adds the §5.3 hint. */
+    static Reply receive(List&lt;Integer&gt; log, Append req) {
+        if (req.prevIndex() &gt; log.size()) return new Reply(false, 0, 0, log.size() + 1);   // too short
+        if (termAt(log, req.prevIndex()) != req.prevTerm()) {
+            int conflictTerm = termAt(log, req.prevIndex());
+            int first = req.prevIndex();
+            while (first &gt; 1 &amp;&amp; termAt(log, first - 1) == conflictTerm) first--;       // first index I hold for that term
+            return new Reply(false, 0, conflictTerm, first);
+        }
+        int index = req.prevIndex();
+        for (int term : req.entries()) {
+            index++;
+            if (index &lt;= log.size() &amp;&amp; log.get(index - 1) != term)                     // conflict: delete it and all after
+                while (log.size() &gt;= index) log.remove(log.size() - 1);
+            if (index &gt; log.size()) log.add(term);
+        }
+        return new Reply(true, req.prevIndex() + req.entries().size(), 0, 0);
+    }
+
+    /** The leader, for one follower: returns how many AppendEntries it took until one succeeded. */
+    static int sync(List&lt;Integer&gt; leader, List&lt;Integer&gt; follower, boolean hint, boolean trace) {
+        int nextIndex = 11;                 // "the index just after the last one in its log (11 in Figure 7)"
+        int rpcs = 0;
+        while (true) {
+            int prev = nextIndex - 1;
+            Reply reply = receive(follower, new Append(prev, termAt(leader, prev), List.copyOf(leader.subList(prev, leader.size()))));
+            rpcs++;
+            if (trace) System.out.println(String.format("  prevIndex=%-2d prevTerm=%d  %s", prev, termAt(leader, prev),
+                reply.success() ? "accepted, matchIndex=" + reply.matchIndex()
+                    : "refused (conflictTerm=" + reply.conflictTerm() + ", conflictIndex=" + reply.conflictIndex() + ")"));
+            if (reply.success()) return rpcs;
+            nextIndex = hint ? reply.conflictIndex() : nextIndex - 1;
+        }
+    }
+
+    static String show(List&lt;Integer&gt; log) { return log.stream().map(String::valueOf).collect(Collectors.joining(" ")); }
+
+    public static void main(String[] args) {
+        List&lt;Integer&gt; leader = List.of(1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 8);    // a client command arrived: index 11, term 8
+        Map&lt;String, List&lt;Integer&gt;&gt; followers = new LinkedHashMap&lt;&gt;();
+        followers.put("a", List.of(1, 1, 1, 4, 4, 5, 5, 6, 6));
+        followers.put("b", List.of(1, 1, 1, 4));
+        followers.put("c", List.of(1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 6));
+        followers.put("d", List.of(1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 7, 7));
+        followers.put("e", List.of(1, 1, 1, 4, 4, 4, 4));
+        followers.put("f", List.of(1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3));
+        System.out.println("leader    " + show(leader));
+        System.out.println("(f) backing up one entry per refusal:");
+        sync(leader, new ArrayList&lt;&gt;(followers.get("f")), false, true);
+        System.out.println("(f) with the conflict hint:");
+        sync(leader, new ArrayList&lt;&gt;(followers.get("f")), true, true);
+        System.out.println();
+        System.out.println(String.format("%-9s %-26s %-6s %-5s %s", "follower", "before", "naive", "hint", "after"));
+        int naive = 0, hinted = 0;
+        for (var f : followers.entrySet()) {
+            List&lt;Integer&gt; a = new ArrayList&lt;&gt;(f.getValue()), b = new ArrayList&lt;&gt;(f.getValue());
+            int n = sync(leader, a, false, false);
+            int h = sync(leader, b, true, false);
+            if (!a.equals(leader) || !b.equals(leader)) throw new IllegalStateException("not repaired");
+            naive += n; hinted += h;
+            System.out.println(String.format("%-9s %-26s %-6d %-5d %s", "(" + f.getKey() + ")", show(f.getValue()), n, h, show(a)));
+        }
+        System.out.println(String.format("%-9s %-26s %-6d %-5d", "total", "", naive, hinted));
+    }
+}</code></pre></figure>
+</div>
+<p>Both print exactly this (checked with <code>diff</code>):</p>
+<pre class="out">leader    1 1 1 4 4 5 5 6 6 6 8
+(f) backing up one entry per refusal:
+  prevIndex=10 prevTerm=6  refused (conflictTerm=3, conflictIndex=7)
+  prevIndex=9  prevTerm=6  refused (conflictTerm=3, conflictIndex=7)
+  prevIndex=8  prevTerm=6  refused (conflictTerm=3, conflictIndex=7)
+  prevIndex=7  prevTerm=5  refused (conflictTerm=3, conflictIndex=7)
+  prevIndex=6  prevTerm=5  refused (conflictTerm=2, conflictIndex=4)
+  prevIndex=5  prevTerm=4  refused (conflictTerm=2, conflictIndex=4)
+  prevIndex=4  prevTerm=4  refused (conflictTerm=2, conflictIndex=4)
+  prevIndex=3  prevTerm=1  accepted, matchIndex=11
+(f) with the conflict hint:
+  prevIndex=10 prevTerm=6  refused (conflictTerm=3, conflictIndex=7)
+  prevIndex=6  prevTerm=5  refused (conflictTerm=2, conflictIndex=4)
+  prevIndex=3  prevTerm=1  accepted, matchIndex=11
+
+follower  before                     naive  hint  after
+(a)       1 1 1 4 4 5 5 6 6          2      2     1 1 1 4 4 5 5 6 6 6 8
+(b)       1 1 1 4                    7      2     1 1 1 4 4 5 5 6 6 6 8
+(c)       1 1 1 4 4 5 5 6 6 6 6      1      1     1 1 1 4 4 5 5 6 6 6 8
+(d)       1 1 1 4 4 5 5 6 6 6 7 7    1      1     1 1 1 4 4 5 5 6 6 6 8
+(e)       1 1 1 4 4 4 4              6      3     1 1 1 4 4 5 5 6 6 6 8
+(f)       1 1 1 2 2 2 3 3 3 3 3      8      3     1 1 1 4 4 5 5 6 6 6 8
+total                                25     12</pre>
+<ul>
+  <li><b>Every follower ends identical to the leader.</b> Missing entries (a, b) were appended, extra uncommitted entries (c, d) were overwritten when the term-8 entry arrived at index 11, and the mixed cases (e, f) needed both. The leader never deleted anything of its own: "A leader never overwrites or deletes entries in its own log (the Leader Append-Only Property in Figure 3)."</li>
+  <li><b>The hint pays off on long, wrong tails.</b> Follower (f) holds three term-3 and three term-2 entries the leader never had. Backing up one entry at a time took 8 round trips; with the hint, one refusal per conflicting term, so 3. Over the whole figure: 25 versus 12. The paper is honest that this may not matter: "In practice, we doubt this optimization is necessary, since failures happen infrequently and it is unlikely that there will be many inconsistent entries." It does matter after a long partition, when a minority leader may have piled up thousands of doomed entries.</li>
+  <li><b>matchIndex comes from the message, not the follower's log length.</b> The follower reports <code>prevIndex + entries.size</code>: the last index it knows agrees with the leader. A follower may hold more than that (follower (c) briefly held an extra term-6 entry at 11), and those extras must never be counted.</li>
+  <li><b>Heartbeats are AppendEntries too,</b> so every heartbeat also runs the consistency check and carries <code>leaderCommit</code>. That's how followers learn which entries are committed, and how a follower that was down gets repaired without any special recovery code. The paper: "the leader retries AppendEntries RPCs indefinitely (even after it has responded to the client) until all followers eventually store all log entries."</li>
+</ul>
+<p class="note">Rule 3 says delete only on a <em>conflict</em>, and the practice below shows why the wording matters. On a real network an old AppendEntries can arrive after a newer one. If the follower answered it by cutting its log back to <code>prevIndex</code>, it would erase entries it had already acknowledged, entries the leader may have counted toward a commit. Part 3's chaos test catches exactly that mistake.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><b><code>List&lt;Int&gt;</code> without boxing noise.</b> <code>log[i - 1] != term</code> compares values. Java's <code>log.get(index - 1) != term</code> works only because <code>term</code> is an <code>int</code> and the <code>Integer</code> is unboxed; with two <code>Integer</code>s, <code>!=</code> compares references (Part 3's Java code quiz).</li>
+    <li><b><code>mapOf("a" to …)</code></b> keeps insertion order, like Java's explicit <code>LinkedHashMap</code>. A plain <code>HashMap</code> would print the followers in hash order.</li>
+    <li><b><code>check(…)</code></b> throws <code>IllegalStateException</code> when a condition fails; Java writes the <code>if</code> and the <code>throw</code> by hand.</li>
+    <li><b><code>subList(…).toList()</code></b> and Java's <code>List.copyOf(subList(…))</code> both copy the entries into the message. The code quiz below shows what happens without the copy.</li>
+  </ul>
+</div>
+
+<div class="practice" data-id="p1">
+  <div class="label">Practice · The follower's side of AppendEntries</div>
+<p>Write Figure 2's AppendEntries receiver as one function on a <code>Follower</code>. It returns the follower's term, whether it accepted, and the index of the last entry it now knows matches the leader.</p>
+<ul>
+  <li>Refuse a stale term (rule 1). Adopt a newer one. Refuse if there is no entry at <code>prevIndex</code> with <code>prevTerm</code> (rule 2).</li>
+  <li>Walk the new entries: a <em>conflicting</em> entry (same index, different term) is deleted with everything after it; entries already there are kept; the rest are appended (rules 3–4).</li>
+  <li>Rule 5, plus one guard: <code>commitIndex</code> becomes <code>min(leaderCommit, index of last new entry)</code>, but never goes backwards.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">data class Entry(val term: Int, val cmd: String)
+
+// What the leader sends. Index i lives at log[i - 1]; prevIndex = 0 means "before the first entry".
+data class Append(val term: Int, val prevIndex: Int, val prevTerm: Int, val entries: List&lt;Entry&gt;, val leaderCommit: Int)
+
+data class Reply(val term: Int, val success: Boolean, val matchIndex: Int)
+
+class Follower(var term: Int, val log: MutableList&lt;Entry&gt; = mutableListOf(), var commitIndex: Int = 0) {
+    fun termAt(index: Int) = if (index == 0) 0 else log[index - 1].term
+
+    fun receive(req: Append): Reply =
+        TODO("term checks, the consistency check, then walk the entries, then commitIndex")
+}</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class AppendTest {
+    private fun e(term: Int, cmd: String) = Entry(term, cmd)
+
+    @Test fun `an empty follower takes the first entries`() {
+        val f = Follower(term = 1)
+        assertEquals(Reply(1, true, 2), f.receive(Append(1, 0, 0, listOf(e(1, "a"), e(1, "b")), 0)))
+        assertEquals(listOf(e(1, "a"), e(1, "b")), f.log)
+    }
+
+    @Test fun `a missing or mismatched prevIndex is refused and the log is untouched`() {
+        val f = Follower(2, mutableListOf(e(1, "a"), e(1, "b")))
+        assertEquals("prevIndex 3 doesn't exist", Reply(2, false, 0), f.receive(Append(2, 3, 2, listOf(e(2, "d")), 0)))
+        assertEquals("index 2 has term 1, not 2", Reply(2, false, 0), f.receive(Append(2, 2, 2, listOf(e(2, "d")), 0)))
+        assertEquals(listOf(e(1, "a"), e(1, "b")), f.log)
+    }
+
+    @Test fun `a stale term is refused and a newer one is adopted`() {
+        val f = Follower(5, mutableListOf(e(1, "a")))
+        assertEquals(Reply(5, false, 0), f.receive(Append(4, 1, 1, listOf(e(4, "x")), 1)))
+        assertEquals(Reply(7, true, 1), f.receive(Append(7, 1, 1, emptyList(), 0)))
+        assertEquals(7, f.term)
+    }
+
+    @Test fun `a conflicting entry is deleted with everything after it`() {
+        val f = Follower(3, mutableListOf(e(1, "a"), e(2, "b"), e(2, "c"), e(2, "d")))
+        assertEquals(Reply(3, true, 2), f.receive(Append(3, 1, 1, listOf(e(3, "B")), 0)))
+        assertEquals(listOf(e(1, "a"), e(3, "B")), f.log)
+    }
+
+    @Test fun `a late, shorter AppendEntries does not erase entries that are already there`() {
+        val f = Follower(1)
+        f.receive(Append(1, 0, 0, listOf(e(1, "a"), e(1, "b"), e(1, "c")), 0))
+        val reply = f.receive(Append(1, 0, 0, listOf(e(1, "a")), 0))          // sent earlier, delivered later
+        assertEquals(Reply(1, true, 1), reply)
+        assertEquals("the reordered message must not cut b and c", listOf(e(1, "a"), e(1, "b"), e(1, "c")), f.log)
+    }
+
+    @Test fun `commitIndex is min of leaderCommit and the last new index, and never goes back`() {
+        val f = Follower(1)
+        f.receive(Append(1, 0, 0, listOf(e(1, "a"), e(1, "b"), e(1, "c")), 5))
+        assertEquals("only 3 entries are known to match", 3, f.commitIndex)
+        f.receive(Append(1, 1, 1, emptyList(), 9))                              // a late heartbeat from nextIndex 2
+        assertEquals("a late heartbeat can't un-commit", 3, f.commitIndex)
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+public class Practice {
+    record Entry(int term, String cmd) { }
+    // What the leader sends. Index i lives at log.get(i - 1); prevIndex = 0 means "before the first entry".
+    record Append(int term, int prevIndex, int prevTerm, List&lt;Entry&gt; entries, int leaderCommit) { }
+    record Reply(int term, boolean success, int matchIndex) { }
+
+    static class Follower {
+        int term;
+        final List&lt;Entry&gt; log;
+        int commitIndex = 0;
+        Follower(int term, List&lt;Entry&gt; log) { this.term = term; this.log = new ArrayList&lt;&gt;(log); }
+        int termAt(int index) { return index == 0 ? 0 : log.get(index - 1).term(); }
+
+        Reply receive(Append req) {
+            throw new UnsupportedOperationException("TODO: term checks, the consistency check, then walk the entries, then commitIndex");
+        }
+    }
+
+    // CHECKS
+    static Entry e(int term, String cmd) { return new Entry(term, cmd); }
+
+    public static void main(String[] args) {
+        check("an empty follower takes the first entries", List.of(new Reply(1, true, 2), List.of(e(1, "a"), e(1, "b"))), () -&gt; {
+            Follower f = new Follower(1, List.of());
+            return List.of(f.receive(new Append(1, 0, 0, List.of(e(1, "a"), e(1, "b")), 0)), f.log);
+        });
+        check("a missing or mismatched prevIndex is refused", List.of(new Reply(2, false, 0), new Reply(2, false, 0), List.of(e(1, "a"), e(1, "b"))), () -&gt; {
+            Follower f = new Follower(2, List.of(e(1, "a"), e(1, "b")));
+            return List.of(f.receive(new Append(2, 3, 2, List.of(e(2, "d")), 0)), f.receive(new Append(2, 2, 2, List.of(e(2, "d")), 0)), f.log);
+        });
+        check("a stale term is refused and a newer one is adopted", List.of(new Reply(5, false, 0), new Reply(7, true, 1), 7), () -&gt; {
+            Follower f = new Follower(5, List.of(e(1, "a")));
+            Reply r1 = f.receive(new Append(4, 1, 1, List.of(e(4, "x")), 1));
+            Reply r2 = f.receive(new Append(7, 1, 1, List.of(), 0));
+            return List.of(r1, r2, f.term);
+        });
+        check("a conflicting entry is deleted with everything after it", List.of(new Reply(3, true, 2), List.of(e(1, "a"), e(3, "B"))), () -&gt; {
+            Follower f = new Follower(3, List.of(e(1, "a"), e(2, "b"), e(2, "c"), e(2, "d")));
+            return List.of(f.receive(new Append(3, 1, 1, List.of(e(3, "B")), 0)), f.log);
+        });
+        check("a late, shorter AppendEntries does not erase entries", List.of(new Reply(1, true, 1), List.of(e(1, "a"), e(1, "b"), e(1, "c"))), () -&gt; {
+            Follower f = new Follower(1, List.of());
+            f.receive(new Append(1, 0, 0, List.of(e(1, "a"), e(1, "b"), e(1, "c")), 0));
+            return List.of(f.receive(new Append(1, 0, 0, List.of(e(1, "a")), 0)), f.log);
+        });
+        check("commitIndex is min(leaderCommit, last new index) and never goes back", List.of(3, 3), () -&gt; {
+            Follower f = new Follower(1, List.of());
+            f.receive(new Append(1, 0, 0, List.of(e(1, "a"), e(1, "b"), e(1, "c")), 5));
+            int first = f.commitIndex;
+            f.receive(new Append(1, 1, 1, List.of(), 9));
+            return List.of(first, f.commitIndex);
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>Do the two refusals first and return early: <code>req.term &lt; term</code>, then "is there an entry at <code>prevIndex</code> with <code>prevTerm</code>?" (<code>prevIndex &gt; log.size</code> or <code>termAt(prevIndex) != prevTerm</code>). In between, adopt the leader's term.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>Then walk the entries with a running <code>index</code> starting at <code>prevIndex</code>. For each one: if the follower already has that index with a <em>different</em> term, remove from that index to the end; if the index is now past the end, append. An entry that's already there with the same term is left alone.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>The last new index is <code>prevIndex + entries.size</code>; that's also the reply's <code>matchIndex</code>. Rule 5 becomes <code>if (leaderCommit &gt; commitIndex) commitIndex = maxOf(commitIndex, minOf(leaderCommit, last))</code>. In Java the log is a <code>List</code>, so use <code>log.remove(log.size() - 1)</code> and <code>Math.max</code>/<code>Math.min</code>.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">data class Entry(val term: Int, val cmd: String)
+
+// What the leader sends. Index i lives at log[i - 1]; prevIndex = 0 means "before the first entry".
+data class Append(val term: Int, val prevIndex: Int, val prevTerm: Int, val entries: List&lt;Entry&gt;, val leaderCommit: Int)
+
+data class Reply(val term: Int, val success: Boolean, val matchIndex: Int)
+
+class Follower(var term: Int, val log: MutableList&lt;Entry&gt; = mutableListOf(), var commitIndex: Int = 0) {
+    fun termAt(index: Int) = if (index == 0) 0 else log[index - 1].term
+
+    fun receive(req: Append): Reply {
+        if (req.term &lt; term) return Reply(term, false, 0)                // rule 1: a stale leader
+        term = req.term                                                  // a newer term is adopted
+        if (req.prevIndex &gt; log.size || termAt(req.prevIndex) != req.prevTerm) return Reply(term, false, 0)
+        var index = req.prevIndex
+        for (entry in req.entries) {
+            index++
+            if (index &lt;= log.size &amp;&amp; termAt(index) != entry.term)        // rule 3: a conflict
+                while (log.size &gt;= index) log.removeAt(log.size - 1)
+            if (index &gt; log.size) log += entry                           // rule 4
+        }
+        val last = req.prevIndex + req.entries.size
+        if (req.leaderCommit &gt; commitIndex) commitIndex = maxOf(commitIndex, minOf(req.leaderCommit, last))
+        return Reply(term, true, last)
+    }
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+public class Practice {
+    record Entry(int term, String cmd) { }
+    // What the leader sends. Index i lives at log.get(i - 1); prevIndex = 0 means "before the first entry".
+    record Append(int term, int prevIndex, int prevTerm, List&lt;Entry&gt; entries, int leaderCommit) { }
+    record Reply(int term, boolean success, int matchIndex) { }
+
+    static class Follower {
+        int term;
+        final List&lt;Entry&gt; log;
+        int commitIndex = 0;
+        Follower(int term, List&lt;Entry&gt; log) { this.term = term; this.log = new ArrayList&lt;&gt;(log); }
+        int termAt(int index) { return index == 0 ? 0 : log.get(index - 1).term(); }
+
+        Reply receive(Append req) {
+            if (req.term() &lt; term) return new Reply(term, false, 0);             // rule 1: a stale leader
+            term = req.term();                                                  // a newer term is adopted
+            if (req.prevIndex() &gt; log.size() || termAt(req.prevIndex()) != req.prevTerm()) return new Reply(term, false, 0);
+            int index = req.prevIndex();
+            for (Entry entry : req.entries()) {
+                index++;
+                if (index &lt;= log.size() &amp;&amp; termAt(index) != entry.term())       // rule 3: a conflict
+                    while (log.size() &gt;= index) log.remove(log.size() - 1);
+                if (index &gt; log.size()) log.add(entry);                         // rule 4
+            }
+            int last = req.prevIndex() + req.entries().size();
+            if (req.leaderCommit() &gt; commitIndex) commitIndex = Math.max(commitIndex, Math.min(req.leaderCommit(), last));
+            return new Reply(term, true, last);
+        }
+    }
+
+    // CHECKS
+    static Entry e(int term, String cmd) { return new Entry(term, cmd); }
+
+    public static void main(String[] args) {
+        check("an empty follower takes the first entries", List.of(new Reply(1, true, 2), List.of(e(1, "a"), e(1, "b"))), () -&gt; {
+            Follower f = new Follower(1, List.of());
+            return List.of(f.receive(new Append(1, 0, 0, List.of(e(1, "a"), e(1, "b")), 0)), f.log);
+        });
+        check("a missing or mismatched prevIndex is refused", List.of(new Reply(2, false, 0), new Reply(2, false, 0), List.of(e(1, "a"), e(1, "b"))), () -&gt; {
+            Follower f = new Follower(2, List.of(e(1, "a"), e(1, "b")));
+            return List.of(f.receive(new Append(2, 3, 2, List.of(e(2, "d")), 0)), f.receive(new Append(2, 2, 2, List.of(e(2, "d")), 0)), f.log);
+        });
+        check("a stale term is refused and a newer one is adopted", List.of(new Reply(5, false, 0), new Reply(7, true, 1), 7), () -&gt; {
+            Follower f = new Follower(5, List.of(e(1, "a")));
+            Reply r1 = f.receive(new Append(4, 1, 1, List.of(e(4, "x")), 1));
+            Reply r2 = f.receive(new Append(7, 1, 1, List.of(), 0));
+            return List.of(r1, r2, f.term);
+        });
+        check("a conflicting entry is deleted with everything after it", List.of(new Reply(3, true, 2), List.of(e(1, "a"), e(3, "B"))), () -&gt; {
+            Follower f = new Follower(3, List.of(e(1, "a"), e(2, "b"), e(2, "c"), e(2, "d")));
+            return List.of(f.receive(new Append(3, 1, 1, List.of(e(3, "B")), 0)), f.log);
+        });
+        check("a late, shorter AppendEntries does not erase entries", List.of(new Reply(1, true, 1), List.of(e(1, "a"), e(1, "b"), e(1, "c"))), () -&gt; {
+            Follower f = new Follower(1, List.of());
+            f.receive(new Append(1, 0, 0, List.of(e(1, "a"), e(1, "b"), e(1, "c")), 0));
+            return List.of(f.receive(new Append(1, 0, 0, List.of(e(1, "a")), 0)), f.log);
+        });
+        check("commitIndex is min(leaderCommit, last new index) and never goes back", List.of(3, 3), () -&gt; {
+            Follower f = new Follower(1, List.of());
+            f.receive(new Append(1, 0, 0, List.of(e(1, "a"), e(1, "b"), e(1, "c")), 5));
+            int first = f.commitIndex;
+            f.receive(new Append(1, 1, 1, List.of(), 9));
+            return List.of(first, f.commitIndex);
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> The consistency check is the induction step of Log Matching: once the follower holds the leader's entry at <code>prevIndex</code>, everything before it matches too, so the follower can take the new entries on trust. Deleting only from the first <em>conflict</em> keeps the follower's log a prefix-extension of the leader's, even when the network delivers an old, shorter message after a newer, longer one.</p>
+<p><b>Common mistake.</b> "Delete everything after <code>prevIndex</code>, then append." It passes every in-order test, but a reordered message then erases entries the follower already acknowledged, and the leader may have counted those acknowledgements toward a commit. That's exactly Part 3's <code>TRUNCATE_ON_APPEND</code> mutation, which broke Leader Completeness in 10 of 300 chaos seeds.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1" data-answer="2">
+  <p class="q">A new leader's log ends at index 10. What does it set <code>nextIndex</code> to for every follower?</p>
+  <div class="opts"><button><code>0</code></button><button><code>10</code></button><button><code>11</code></button><button><code>1</code></button></div>
+  <p class="why">Figure 2: nextIndex is "initialized to leader last log index + 1", which is 11. The leader starts optimistic, assuming every follower already matches, and backs up only when a follower refuses.</p>
+  <ol class="whyopts"><li>Index 0 means "before the first entry". Starting there would resend the whole log to every follower.</li><li>10 is the leader's last index. nextIndex is the next entry to send, one past what the follower is assumed to hold.</li><li>One past the leader's last entry: the leader assumes followers match and lets refusals correct it.</li><li>Starting at 1 would ship the entire log on every first message. The paper starts at the end and backs up.</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1" data-answer="0">
+  <p class="q">A follower holds entries 1 to 5. A late AppendEntries arrives with <code>prevLogIndex</code> 2, carrying entries 3 and 4, and every term matches. What does the follower do?</p>
+  <div class="opts"><button>Keeps all five of its entries</button><button>Deletes entry five, a newer one</button><button>Refuses, because its log is longer</button><button>Replaces entries three and four again</button></div>
+  <p class="why">Rule 3 deletes only on a conflict, "same index but different terms". Entries 3 and 4 already match, so nothing changes, and the follower replies success with matchIndex 4. Entry 5 stays, because it may already count toward a commit.</p>
+  <ol class="whyopts"><li>Nothing conflicts, so nothing is deleted, and the reply's matchIndex is 4.</li><li>That's the truncate-after-prevIndex mistake. Entry 5 may already be counted toward a commit.</li><li>A longer log isn't a reason to refuse. The consistency check only asks whether entry 2 matches.</li><li>Writing identical entries again would be harmless, but rule 4 appends only "new entries not already in the log".</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1" data-answer="2">
+  <div class="q"><p>The leader builds a message from a view of its log, then appends. What does this print?</p>
+<pre><code class="language-kotlin">fun main() {
+    val log = mutableListOf("x=1", "x=2")
+    val entries = log.subList(1, log.size)    // the AppendEntries payload, not copied
+    log += "x=3"                              // a client command arrives before the message is sent
+    try {
+        println(entries)
+    } catch (e: ConcurrentModificationException) {
+        println("ConcurrentModificationException")
+    }
+}</code></pre></div>
+  <div class="opts"><button><code>[x=2]</code></button><button><code>[x=2, x=3]</code></button><button><code>ConcurrentModificationException</code></button><button><code>[]</code></button></div>
+  <p class="why"><code>subList</code> returns a view backed by the original list, not a copy. After the backing <code>ArrayList</code> is structurally modified (<code>log += "x=3"</code>), any use of the view throws <code>ConcurrentModificationException</code>. In a simulator, where messages sit in a queue while the leader keeps appending, the view would either throw or change under the follower's feet. That's why the code copies with <code>toList()</code>.</p>
+  <ol class="whyopts"><li>A copy taken before the append would print this. A view isn't a copy.</li><li>The view doesn't grow with its backing list. Using it after a structural change fails instead.</li><li>The view detects that its backing list changed size and refuses to be read.</li><li>The view still covers index 1 onwards. It throws rather than silently showing nothing.</li></ol>
+</div>
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>Commit, apply, and the clients</h2><span class="t">~25 min</span></div>
+
+<p>An entry in a log is only a proposal. "The leader decides when it is safe to apply a log entry to the state machines; such an entry is called committed. Raft guarantees that committed entries are durable and will eventually be executed by all of the available state machines. A log entry is committed once the leader that created the entry has replicated it on a majority of the servers" (§5.3). The leader finds that point from its <code>matchIndex</code> values. Figure 2 states the rule precisely:</p>
+<blockquote>"If there exists an N such that N &gt; commitIndex, a majority of matchIndex[i] ≥ N, and log[N].term == currentTerm: set commitIndex = N (§5.3, §5.4)."</blockquote>
+<p>The last condition is the strange one, and §5.4.2 explains it with Figure 8: "a leader cannot immediately conclude that an entry from a previous term is committed once it is stored on a majority of servers." So "Raft never commits log entries from previous terms by counting replicas. Only log entries from the leader's current term are committed by counting replicas; once an entry from the current term has been committed in this way, then all prior entries are committed indirectly because of the Log Matching Property." The program below plays Figure 8 on five hand-driven servers. Nothing is random: each election and each AppendEntries happens because the script says so, in the order of the paper's caption, and the same story runs with each commit rule.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Figure8.kt</figcaption>
+<pre><code class="language-kotlin">// Figure 8 of the Raft paper on a hand-driven cluster of five servers: no timers, no random delays.
+// Every election and every AppendEntries happens because the script below says so, in the paper's order.
+
+data class Entry(val term: Int, val cmd: String)
+
+class Server(val name: String) {
+    var term = 1
+    var votedFor: String? = null
+    val log = mutableListOf(Entry(1, "x=1"))      // index 1 is committed everywhere before the story starts
+    var commitIndex = 1
+    val applied = mutableListOf("x=1")
+    fun termAt(i: Int) = if (i == 0) 0 else log[i - 1].term
+    fun apply() { while (applied.size &lt; commitIndex) applied += log[applied.size].cmd }
+    fun adopt(t: Int) { if (t &gt; term) { term = t; votedFor = null } }
+}
+
+class Cluster(private val countOldTerms: Boolean) {
+    val s = List(5) { Server("S${it + 1}") }
+    private var leader: Server? = null
+    private val matchIndex = IntArray(5)
+
+    /** The candidate starts a new term and asks the listed voters (the others are down or unreachable). */
+    fun elect(c: Int, voters: List&lt;Int&gt;) {
+        val cand = s[c]
+        cand.term++; cand.votedFor = cand.name
+        val yes = mutableListOf(cand.name)
+        for (v in voters.map { s[it] }) {
+            v.adopt(cand.term)
+            val upToDate = cand.termAt(cand.log.size) &gt; v.termAt(v.log.size) ||
+                (cand.termAt(cand.log.size) == v.termAt(v.log.size) &amp;&amp; cand.log.size &gt;= v.log.size)
+            if (v.votedFor == null &amp;&amp; upToDate) { v.votedFor = cand.name; yes += v.name }
+        }
+        if (yes.size &gt;= 3) {
+            leader = cand; matchIndex.fill(0); matchIndex[c] = cand.log.size
+            println("  ${cand.name} wins term ${cand.term} with votes from ${yes.sorted().joinToString(", ")}")
+        } else println("  ${cand.name} loses term ${cand.term}: only ${yes.sorted().joinToString(", ")} vote for it")
+    }
+
+    fun append(cmd: String) {
+        val l = leader!!
+        l.log += Entry(l.term, cmd)
+        matchIndex[s.indexOf(l)] = l.log.size
+        println("  ${l.name} appends $cmd at index ${l.log.size} in term ${l.term}")
+    }
+
+    /** AppendEntries from the leader to server f until it holds the leader's log up to index upTo. */
+    fun replicate(f: Int, upTo: Int) {
+        val l = leader!!
+        val fo = s[f]
+        var next = upTo + 1
+        while (true) {
+            val prev = next - 1
+            fo.adopt(l.term)
+            if (prev &lt;= fo.log.size &amp;&amp; fo.termAt(prev) == l.termAt(prev)) {
+                for (i in prev + 1..upTo) {
+                    if (i &lt;= fo.log.size &amp;&amp; fo.termAt(i) != l.termAt(i)) {
+                        println("  ${fo.name} overwrites index $i: ${fo.log[i - 1].cmd} (term ${fo.termAt(i)}) is gone")
+                        while (fo.log.size &gt;= i) fo.log.removeAt(fo.log.size - 1)
+                    }
+                    if (i &gt; fo.log.size) fo.log += l.log[i - 1]
+                }
+                fo.commitIndex = maxOf(fo.commitIndex, minOf(l.commitIndex, upTo)); fo.apply()
+                matchIndex[f] = maxOf(matchIndex[f], upTo)
+                break
+            }
+            next--                                       // refused: back up one entry and try again
+        }
+        val sorted = matchIndex.sortedDescending()
+        val n = sorted[2]                                // stored on at least 3 of the 5 servers
+        if (n &gt; l.commitIndex &amp;&amp; (countOldTerms || l.termAt(n) == l.term)) {
+            l.commitIndex = n; l.apply()
+            println("  ${l.name} commits up to index $n (${l.log[n - 1].cmd}, term ${l.termAt(n)}) and applies it")
+        }
+    }
+
+    fun show() {
+        for (x in s) println("  %s log %-7s applied %s".format(x.name,
+            x.log.joinToString(" ") { "${it.term}" }, x.applied.joinToString(", ")))
+        for (i in 1..s.maxOf { it.applied.size }) {
+            val at = s.filter { it.applied.size &gt;= i }.map { it.applied[i - 1] }.toSet()
+            if (at.size &gt; 1) println("  STATE MACHINE SAFETY VIOLATED at index $i: $at")
+        }
+    }
+}
+
+fun story(title: String, countOldTerms: Boolean, ending: String) {
+    println("== $title")
+    val c = Cluster(countOldTerms)
+    println("(a) S1 leads term 2 and copies x=2 to S2 only")
+    c.elect(0, listOf(1, 2, 3, 4)); c.append("x=2"); c.replicate(1, 2)
+    println("(b) S1 crashes; S5 wins with S3 and S4 and takes x=3")
+    c.elect(4, listOf(2, 3)); c.append("x=3")
+    println("(c) S5 crashes; S1 restarts, wins with S2 and S3, sends index 2 to S2 and S3, takes x=4")
+    c.elect(0, listOf(1, 2)); c.elect(0, listOf(1, 2)); c.replicate(1, 2); c.replicate(2, 2); c.append("x=4")
+    if (ending == "d") {
+        println("(d) S1 crashes; S5 restarts and asks S2, S3, S4")
+        c.elect(4, listOf(1, 2, 3)); c.elect(4, listOf(1, 2, 3))
+        for (f in 1..3) c.replicate(f, 2)
+        c.append("x=5"); for (f in 1..3) c.replicate(f, 3)
+        for (f in 1..3) c.replicate(f, 3)            // a heartbeat round tells the followers the commit index
+    } else {
+        println("(e) S1 copies x=4 to S2 and S3 first, then crashes; S5 restarts and asks S2, S3, S4")
+        c.replicate(1, 3); c.replicate(2, 3)
+        c.elect(4, listOf(1, 2, 3)); c.elect(4, listOf(1, 2, 3))
+    }
+    c.show()
+    println()
+}
+
+fun main() {
+    story("Commit by counting copies of ANY term (unsafe)", countOldTerms = true, ending = "d")
+    story("Commit by counting copies of the CURRENT term only (Raft)", countOldTerms = false, ending = "d")
+    story("Raft, when S1 gets x=4 onto a majority before crashing", countOldTerms = false, ending = "e")
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Figure8.java</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+// Figure 8 of the Raft paper on a hand-driven cluster of five servers: no timers, no random delays.
+// Every election and every AppendEntries happens because the script below says so, in the paper's order.
+public class Figure8 {
+    record Entry(int term, String cmd) { }
+
+    static class Server {
+        final String name;
+        int term = 1;
+        String votedFor = null;
+        final List&lt;Entry&gt; log = new ArrayList&lt;&gt;(List.of(new Entry(1, "x=1")));   // index 1 is committed everywhere
+        int commitIndex = 1;
+        final List&lt;String&gt; applied = new ArrayList&lt;&gt;(List.of("x=1"));
+        Server(String name) { this.name = name; }
+        int termAt(int i) { return i == 0 ? 0 : log.get(i - 1).term(); }
+        void apply() { while (applied.size() &lt; commitIndex) applied.add(log.get(applied.size()).cmd()); }
+        void adopt(int t) { if (t &gt; term) { term = t; votedFor = null; } }
+    }
+
+    static class Cluster {
+        private final boolean countOldTerms;
+        final List&lt;Server&gt; s = new ArrayList&lt;&gt;();
+        private Server leader = null;
+        private final int[] matchIndex = new int[5];
+
+        Cluster(boolean countOldTerms) {
+            this.countOldTerms = countOldTerms;
+            for (int i = 0; i &lt; 5; i++) s.add(new Server("S" + (i + 1)));
+        }
+
+        /** The candidate starts a new term and asks the listed voters (the others are down or unreachable). */
+        void elect(int c, List&lt;Integer&gt; voters) {
+            Server cand = s.get(c);
+            cand.term++; cand.votedFor = cand.name;
+            List&lt;String&gt; yes = new ArrayList&lt;&gt;(List.of(cand.name));
+            for (int vi : voters) {
+                Server v = s.get(vi);
+                v.adopt(cand.term);
+                boolean upToDate = cand.termAt(cand.log.size()) &gt; v.termAt(v.log.size())
+                    || (cand.termAt(cand.log.size()) == v.termAt(v.log.size()) &amp;&amp; cand.log.size() &gt;= v.log.size());
+                if (v.votedFor == null &amp;&amp; upToDate) { v.votedFor = cand.name; yes.add(v.name); }
+            }
+            yes.sort(null);
+            if (yes.size() &gt;= 3) {
+                leader = cand; Arrays.fill(matchIndex, 0); matchIndex[c] = cand.log.size();
+                System.out.println("  " + cand.name + " wins term " + cand.term + " with votes from " + String.join(", ", yes));
+            } else System.out.println("  " + cand.name + " loses term " + cand.term + ": only " + String.join(", ", yes) + " vote for it");
+        }
+
+        void append(String cmd) {
+            leader.log.add(new Entry(leader.term, cmd));
+            matchIndex[s.indexOf(leader)] = leader.log.size();
+            System.out.println("  " + leader.name + " appends " + cmd + " at index " + leader.log.size() + " in term " + leader.term);
+        }
+
+        /** AppendEntries from the leader to server f until it holds the leader's log up to index upTo. */
+        void replicate(int f, int upTo) {
+            Server l = leader, fo = s.get(f);
+            int next = upTo + 1;
+            while (true) {
+                int prev = next - 1;
+                fo.adopt(l.term);
+                if (prev &lt;= fo.log.size() &amp;&amp; fo.termAt(prev) == l.termAt(prev)) {
+                    for (int i = prev + 1; i &lt;= upTo; i++) {
+                        if (i &lt;= fo.log.size() &amp;&amp; fo.termAt(i) != l.termAt(i)) {
+                            System.out.println("  " + fo.name + " overwrites index " + i + ": " + fo.log.get(i - 1).cmd() + " (term " + fo.termAt(i) + ") is gone");
+                            while (fo.log.size() &gt;= i) fo.log.remove(fo.log.size() - 1);
+                        }
+                        if (i &gt; fo.log.size()) fo.log.add(l.log.get(i - 1));
+                    }
+                    fo.commitIndex = Math.max(fo.commitIndex, Math.min(l.commitIndex, upTo)); fo.apply();
+                    matchIndex[f] = Math.max(matchIndex[f], upTo);
+                    break;
+                }
+                next--;                                      // refused: back up one entry and try again
+            }
+            int[] sorted = matchIndex.clone();
+            Arrays.sort(sorted);
+            int n = sorted[2];                               // stored on at least 3 of the 5 servers
+            if (n &gt; l.commitIndex &amp;&amp; (countOldTerms || l.termAt(n) == l.term)) {
+                l.commitIndex = n; l.apply();
+                System.out.println("  " + l.name + " commits up to index " + n + " (" + l.log.get(n - 1).cmd() + ", term " + l.termAt(n) + ") and applies it");
+            }
+        }
+
+        void show() {
+            for (Server x : s)
+                System.out.println(String.format("  %s log %-7s applied %s", x.name,
+                    x.log.stream().map(e -&gt; String.valueOf(e.term())).collect(Collectors.joining(" ")), String.join(", ", x.applied)));
+            int most = s.stream().mapToInt(x -&gt; x.applied.size()).max().orElse(0);
+            for (int i = 1; i &lt;= most; i++) {
+                Set&lt;String&gt; at = new LinkedHashSet&lt;&gt;();
+                for (Server x : s) if (x.applied.size() &gt;= i) at.add(x.applied.get(i - 1));
+                if (at.size() &gt; 1) System.out.println("  STATE MACHINE SAFETY VIOLATED at index " + i + ": " + at);
+            }
+        }
+    }
+
+    static void story(String title, boolean countOldTerms, String ending) {
+        System.out.println("== " + title);
+        Cluster c = new Cluster(countOldTerms);
+        System.out.println("(a) S1 leads term 2 and copies x=2 to S2 only");
+        c.elect(0, List.of(1, 2, 3, 4)); c.append("x=2"); c.replicate(1, 2);
+        System.out.println("(b) S1 crashes; S5 wins with S3 and S4 and takes x=3");
+        c.elect(4, List.of(2, 3)); c.append("x=3");
+        System.out.println("(c) S5 crashes; S1 restarts, wins with S2 and S3, sends index 2 to S2 and S3, takes x=4");
+        c.elect(0, List.of(1, 2)); c.elect(0, List.of(1, 2)); c.replicate(1, 2); c.replicate(2, 2); c.append("x=4");
+        if (ending.equals("d")) {
+            System.out.println("(d) S1 crashes; S5 restarts and asks S2, S3, S4");
+            c.elect(4, List.of(1, 2, 3)); c.elect(4, List.of(1, 2, 3));
+            for (int f = 1; f &lt;= 3; f++) c.replicate(f, 2);
+            c.append("x=5"); for (int f = 1; f &lt;= 3; f++) c.replicate(f, 3);
+            for (int f = 1; f &lt;= 3; f++) c.replicate(f, 3);   // a heartbeat round tells the followers the commit index
+        } else {
+            System.out.println("(e) S1 copies x=4 to S2 and S3 first, then crashes; S5 restarts and asks S2, S3, S4");
+            c.replicate(1, 3); c.replicate(2, 3);
+            c.elect(4, List.of(1, 2, 3)); c.elect(4, List.of(1, 2, 3));
+        }
+        c.show();
+        System.out.println();
+    }
+
+    public static void main(String[] args) {
+        story("Commit by counting copies of ANY term (unsafe)", true, "d");
+        story("Commit by counting copies of the CURRENT term only (Raft)", false, "d");
+        story("Raft, when S1 gets x=4 onto a majority before crashing", false, "e");
+    }
+}</code></pre></figure>
+</div>
+<p>Both print exactly this (checked with <code>diff</code>):</p>
+<pre class="out">== Commit by counting copies of ANY term (unsafe)
+(a) S1 leads term 2 and copies x=2 to S2 only
+  S1 wins term 2 with votes from S1, S2, S3, S4, S5
+  S1 appends x=2 at index 2 in term 2
+(b) S1 crashes; S5 wins with S3 and S4 and takes x=3
+  S5 wins term 3 with votes from S3, S4, S5
+  S5 appends x=3 at index 2 in term 3
+(c) S5 crashes; S1 restarts, wins with S2 and S3, sends index 2 to S2 and S3, takes x=4
+  S1 loses term 3: only S1, S2 vote for it
+  S1 wins term 4 with votes from S1, S2, S3
+  S1 commits up to index 2 (x=2, term 2) and applies it
+  S1 appends x=4 at index 3 in term 4
+(d) S1 crashes; S5 restarts and asks S2, S3, S4
+  S5 loses term 4: only S4, S5 vote for it
+  S5 wins term 5 with votes from S2, S3, S4, S5
+  S2 overwrites index 2: x=2 (term 2) is gone
+  S3 overwrites index 2: x=2 (term 2) is gone
+  S5 commits up to index 2 (x=3, term 3) and applies it
+  S5 appends x=5 at index 3 in term 5
+  S5 commits up to index 3 (x=5, term 5) and applies it
+  S1 log 1 2 4   applied x=1, x=2
+  S2 log 1 3 5   applied x=1, x=3, x=5
+  S3 log 1 3 5   applied x=1, x=3, x=5
+  S4 log 1 3 5   applied x=1, x=3, x=5
+  S5 log 1 3 5   applied x=1, x=3, x=5
+  STATE MACHINE SAFETY VIOLATED at index 2: [x=2, x=3]
+
+== Commit by counting copies of the CURRENT term only (Raft)
+(a) S1 leads term 2 and copies x=2 to S2 only
+  S1 wins term 2 with votes from S1, S2, S3, S4, S5
+  S1 appends x=2 at index 2 in term 2
+(b) S1 crashes; S5 wins with S3 and S4 and takes x=3
+  S5 wins term 3 with votes from S3, S4, S5
+  S5 appends x=3 at index 2 in term 3
+(c) S5 crashes; S1 restarts, wins with S2 and S3, sends index 2 to S2 and S3, takes x=4
+  S1 loses term 3: only S1, S2 vote for it
+  S1 wins term 4 with votes from S1, S2, S3
+  S1 appends x=4 at index 3 in term 4
+(d) S1 crashes; S5 restarts and asks S2, S3, S4
+  S5 loses term 4: only S4, S5 vote for it
+  S5 wins term 5 with votes from S2, S3, S4, S5
+  S2 overwrites index 2: x=2 (term 2) is gone
+  S3 overwrites index 2: x=2 (term 2) is gone
+  S5 appends x=5 at index 3 in term 5
+  S5 commits up to index 3 (x=5, term 5) and applies it
+  S1 log 1 2 4   applied x=1
+  S2 log 1 3 5   applied x=1, x=3, x=5
+  S3 log 1 3 5   applied x=1, x=3, x=5
+  S4 log 1 3 5   applied x=1, x=3, x=5
+  S5 log 1 3 5   applied x=1, x=3, x=5
+
+== Raft, when S1 gets x=4 onto a majority before crashing
+(a) S1 leads term 2 and copies x=2 to S2 only
+  S1 wins term 2 with votes from S1, S2, S3, S4, S5
+  S1 appends x=2 at index 2 in term 2
+(b) S1 crashes; S5 wins with S3 and S4 and takes x=3
+  S5 wins term 3 with votes from S3, S4, S5
+  S5 appends x=3 at index 2 in term 3
+(c) S5 crashes; S1 restarts, wins with S2 and S3, sends index 2 to S2 and S3, takes x=4
+  S1 loses term 3: only S1, S2 vote for it
+  S1 wins term 4 with votes from S1, S2, S3
+  S1 appends x=4 at index 3 in term 4
+(e) S1 copies x=4 to S2 and S3 first, then crashes; S5 restarts and asks S2, S3, S4
+  S1 commits up to index 3 (x=4, term 4) and applies it
+  S5 loses term 4: only S4, S5 vote for it
+  S5 loses term 5: only S4, S5 vote for it
+  S1 log 1 2 4   applied x=1, x=2, x=4
+  S2 log 1 2 4   applied x=1
+  S3 log 1 2 4   applied x=1
+  S4 log 1       applied x=1
+  S5 log 1 3     applied x=1
+</pre>
+<ul>
+  <li><b>The unsafe rule committed x=2 in step (c).</b> S1, leader of term 4, saw index 2 on S1, S2 and S3, a majority, and applied it. Then S1 crashed, and S5 won term 5. It could win because S5's last entry is from term 3, later than the term-2 entries on S2 and S3, so the up-to-date check let them vote for it. S5 then overwrote index 2 everywhere it could reach. S1 applied <code>x=2</code> at index 2 while everyone else applied <code>x=3</code>: State Machine Safety is broken, and with it the promise that committed means durable.</li>
+  <li><b>Raft's rule did the same steps safely.</b> x=2 sat on three servers but was never committed, so overwriting it lost nothing anyone had been told. Note that nothing stopped S5 from winning. The election restriction only protects <em>committed</em> entries, and the current-term rule is what keeps "committed" honest.</li>
+  <li><b>Story (e) is the fix in action.</b> Once x=4, an entry from S1's own term, reached a majority, S1 committed index 3 and, indirectly, index 2. Now S2 and S3 end in term 4, later than S5's term 3, so they refuse it, and S5 can never win again. Every entry a leader could have committed is on every future leader: the paper's Leader Completeness Property.</li>
+  <li><b>Each failed election cost a term.</b> S1's first attempt (term 3) failed because S3 had already voted for S5 in term 3. One vote per term, from L57, still holds.</li>
+</ul>
+<p>A new leader would wait a long time to commit old entries if no client wrote anything. §8 adds one more rule: "Raft handles this by having each leader commit a blank no-op entry into the log at the start of its term." The final's simulator does this; the practice below checks that a no-op is enough, because a current-term entry on a majority commits everything before it.</p>
+
+<h3>Applying, and talking to clients</h3>
+<p>Committed entries are then applied, "in log order", to a <dfn>state machine</dfn>: here a small key-value store with <code>put</code> and <code>add</code>. Clients find the leader the way the paper describes: "When a client first starts up, it connects to a randomly-chosen server. If the client's first choice is not the leader, that server will reject the client's request and supply information about the most recent leader it has heard from (AppendEntries requests include the network address of the leader). If the leader crashes, client requests will time out; clients then try again with randomly-chosen servers." That retry is where trouble starts: "if the leader crashes after committing the log entry but before responding to the client, the client will retry the command with a new leader, causing it to be executed a second time. The solution is for clients to assign unique serial numbers to every command. Then, the state machine tracks the latest serial number processed for each client, along with the associated response" (§8).</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Sessions.kt</figcaption>
+<pre><code class="language-kotlin">// Client requests, redirects and retries, and why the state machine must remember serial numbers (§8).
+
+data class Command(val client: Int, val seq: Int, val op: String) {
+    override fun toString() = "c$client#$seq $op"
+}
+
+/** The replicated state machine: a key-value store that remembers each client's last serial number. */
+class Kv(private val dedup: Boolean) {
+    val data = sortedMapOf&lt;String, Long&gt;()
+    private val sessions = mutableMapOf&lt;Int, Pair&lt;Int, String&gt;&gt;()   // client -&gt; (last seq applied, its result)
+
+    fun apply(cmd: Command): String {
+        if (dedup) {
+            val last = sessions[cmd.client]
+            if (last != null &amp;&amp; cmd.seq &lt;= last.first) return last.second   // already executed: answer, don't redo
+        }
+        val (verb, key, arg) = cmd.op.split(" ")
+        val result = when (verb) {
+            "put" -&gt; { data[key] = arg.toLong(); "ok" }
+            "add" -&gt; { val v = (data[key] ?: 0L) + arg.toLong(); data[key] = v; v.toString() }
+            else -&gt; error("unknown op ${cmd.op}")
+        }
+        sessions[cmd.client] = cmd.seq to result
+        return result
+    }
+}
+
+sealed interface Answer
+data class NotLeader(val hint: String?) : Answer
+data class Appended(val index: Int) : Answer
+
+class Server(val name: String, var leader: String?) {
+    fun handle(cmd: Command, log: MutableList&lt;Command&gt;): Answer =
+        if (leader != name) NotLeader(leader) else { log += cmd; Appended(log.size) }
+}
+
+fun main() {
+    val log = mutableListOf&lt;Command&gt;()                    // the committed log, as every server will see it
+    val n1 = Server("n1", leader = "n2")
+    val n2 = Server("n2", leader = "n2")
+    val n3 = Server("n3", leader = "n2")
+    val deposit = Command(7, 1, "add balance 100")
+
+    println("client -&gt; n1: $deposit = ${n1.handle(deposit, log)}")
+    println("client -&gt; n2: $deposit = ${n2.handle(deposit, log)}; committed, applied ... then n2 crashes before replying")
+    for (s in listOf(n1, n3)) s.leader = "n3"             // n3 wins the next election
+    println("client times out, retries the SAME command at n3: = ${n3.handle(deposit, log)}")
+    val withdraw = Command(7, 2, "add balance -30")
+    println("client -&gt; n3: $withdraw = ${n3.handle(withdraw, log)}")
+    println("committed log: $log")
+
+    for (dedup in listOf(false, true)) {
+        val kv = Kv(dedup)
+        val results = log.map { kv.apply(it) }
+        println("${if (dedup) "with sessions:   " else "without sessions:"} results $results, balance ${kv.data["balance"]}")
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Sessions.java</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+
+// Client requests, redirects and retries, and why the state machine must remember serial numbers (§8).
+public class Sessions {
+    record Command(int client, int seq, String op) {
+        @Override public String toString() { return "c" + client + "#" + seq + " " + op; }
+    }
+
+    /** The replicated state machine: a key-value store that remembers each client's last serial number. */
+    static class Kv {
+        private record Last(int seq, String result) { }
+        private final boolean dedup;
+        final Map&lt;String, Long&gt; data = new TreeMap&lt;&gt;();
+        private final Map&lt;Integer, Last&gt; sessions = new HashMap&lt;&gt;();   // client -&gt; last seq applied and its result
+
+        Kv(boolean dedup) { this.dedup = dedup; }
+
+        String apply(Command cmd) {
+            if (dedup) {
+                Last last = sessions.get(cmd.client());
+                if (last != null &amp;&amp; cmd.seq() &lt;= last.seq()) return last.result();   // already executed: answer, don't redo
+            }
+            String[] p = cmd.op().split(" ");
+            String result = switch (p[0]) {
+                case "put" -&gt; { data.put(p[1], Long.parseLong(p[2])); yield "ok"; }
+                case "add" -&gt; {
+                    long v = data.getOrDefault(p[1], 0L) + Long.parseLong(p[2]);
+                    data.put(p[1], v);
+                    yield Long.toString(v);
+                }
+                default -&gt; throw new IllegalStateException("unknown op " + cmd.op());
+            };
+            sessions.put(cmd.client(), new Last(cmd.seq(), result));
+            return result;
+        }
+    }
+
+    sealed interface Answer permits NotLeader, Appended { }
+    record NotLeader(String hint) implements Answer { }
+    record Appended(int index) implements Answer { }
+
+    static class Server {
+        final String name;
+        String leader;
+        Server(String name, String leader) { this.name = name; this.leader = leader; }
+        Answer handle(Command cmd, List&lt;Command&gt; log) {
+            if (!name.equals(leader)) return new NotLeader(leader);
+            log.add(cmd);
+            return new Appended(log.size());
+        }
+    }
+
+    public static void main(String[] args) {
+        List&lt;Command&gt; log = new ArrayList&lt;&gt;();             // the committed log, as every server will see it
+        Server n1 = new Server("n1", "n2"), n2 = new Server("n2", "n2"), n3 = new Server("n3", "n2");
+        Command deposit = new Command(7, 1, "add balance 100");
+
+        System.out.println("client -&gt; n1: " + deposit + " = " + n1.handle(deposit, log));
+        System.out.println("client -&gt; n2: " + deposit + " = " + n2.handle(deposit, log) + "; committed, applied ... then n2 crashes before replying");
+        n1.leader = "n3"; n3.leader = "n3";                // n3 wins the next election
+        System.out.println("client times out, retries the SAME command at n3: = " + n3.handle(deposit, log));
+        Command withdraw = new Command(7, 2, "add balance -30");
+        System.out.println("client -&gt; n3: " + withdraw + " = " + n3.handle(withdraw, log));
+        System.out.println("committed log: " + log);
+
+        for (boolean dedup : List.of(false, true)) {
+            Kv kv = new Kv(dedup);
+            List&lt;String&gt; results = log.stream().map(kv::apply).toList();
+            System.out.println((dedup ? "with sessions:   " : "without sessions:") + " results " + results + ", balance " + kv.data.get("balance"));
+        }
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">client -&gt; n1: c7#1 add balance 100 = NotLeader(hint=n2)
+client -&gt; n2: c7#1 add balance 100 = Appended(index=1); committed, applied ... then n2 crashes before replying
+client times out, retries the SAME command at n3: = Appended(index=2)
+client -&gt; n3: c7#2 add balance -30 = Appended(index=3)
+committed log: [c7#1 add balance 100, c7#1 add balance 100, c7#2 add balance -30]
+without sessions: results [100, 200, 170], balance 170
+with sessions:    results [100, 100, 70], balance 70</pre>
+<p>Java prints the same, except that records print as <code>NotLeader[hint=n2]</code> with square brackets.</p>
+<ul>
+  <li><b>The log really does contain the deposit twice.</b> That isn't a Raft bug: two different leaders each received the command once and each appended it. Raft replicates whatever leaders append, faithfully.</li>
+  <li><b>Deduplication happens when applying, not when appending.</b> Every server applies the same log, so every server's session table skips the same duplicate, and the balance is 70 everywhere. Without sessions, 170 everywhere: consistent, and wrong. L42's idempotency key is the same idea; here the "key" is (client, serial number), and the table is part of the replicated state.</li>
+  <li><b>Raft's promise is about the log; exactly-once is about the client.</b> The paper's goal for clients is <dfn>linearizable</dfn> semantics: "each operation appears to execute instantaneously, exactly once, at some point between its invocation and its response". Part 3 tests the "exactly once" half by counting.</li>
+</ul>
+<p class="note">Bridge: etcd, which L57 named as Kubernetes' Raft-backed store, is what Spring services usually meet this through. You rarely write a session table yourself, but every "retry with an idempotency key" in an API you design is this mechanism, moved one layer up.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><b>Destructuring a split.</b> <code>val (verb, key, arg) = cmd.op.split(" ")</code> names the three parts. Java indexes an array, <code>p[0]</code>, <code>p[1]</code>, <code>p[2]</code>, and an out-of-range index fails only at run time (so does a Kotlin list too short for three names).</li>
+    <li><b><code>when</code> as an expression</b> returns the result directly; Java's switch expression needs <code>yield</code> inside each block branch (JEP 361).</li>
+    <li><b><code>Pair</code> and <code>to</code></b>: <code>cmd.seq to result</code> stores two values without a class. Java declares <code>record Last(int seq, String result)</code>.</li>
+    <li><b>Sealed interfaces in both.</b> <code>sealed interface Answer</code> with data classes matches Java's <code>sealed interface Answer permits NotLeader, Appended</code> with records; Kotlin needs no <code>permits</code> list.</li>
+  </ul>
+</div>
+
+<div class="practice" data-id="p2">
+  <div class="label">Practice · When may the leader commit?</div>
+<p>Write the leader's commit rule from Figure 2 as a pure function. <code>matchIndex</code> has one slot per server, the leader's own included; <code>logTerms[i - 1]</code> is the term of the leader's entry at index <code>i</code>.</p>
+<ul>
+  <li>Find the highest index N that a majority of servers hold (<code>matchIndex ≥ N</code>).</li>
+  <li>Commit up to N only if N is past <code>commitIndex</code> <b>and</b> the entry at N is from <code>currentTerm</code> (§5.4.2). Otherwise keep <code>commitIndex</code>.</li>
+  <li>It must work for any cluster size, odd or even.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">// matchIndex: one slot per server (the leader included). logTerms[i - 1]: the term of the leader's entry at index i.
+fun advanceCommit(matchIndex: IntArray, logTerms: List&lt;Int&gt;, currentTerm: Int, commitIndex: Int): Int =
+    TODO("the highest N held by a majority; commit it only if logTerms[N - 1] == currentTerm")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class CommitTest {
+    @Test fun `five servers - the highest index on three of them commits`() {
+        assertEquals(4, advanceCommit(intArrayOf(5, 4, 4, 2, 1), listOf(3, 3, 3, 3, 3), currentTerm = 3, commitIndex = 1))
+    }
+
+    @Test fun `figure 8 (c) - an old-term entry on a majority is not committed`() {
+        assertEquals("index 2 is from term 2, the leader is in term 4",
+            1, advanceCommit(intArrayOf(3, 2, 2, 1, 1), listOf(1, 2, 4), currentTerm = 4, commitIndex = 1))
+    }
+
+    @Test fun `figure 8 (e) - a current-term entry on a majority commits everything before it too`() {
+        assertEquals(3, advanceCommit(intArrayOf(3, 3, 3, 1, 1), listOf(1, 2, 4), currentTerm = 4, commitIndex = 1))
+    }
+
+    @Test fun `four servers need three copies`() {
+        assertEquals("only 7 and 9 hold index 7; 5, 7 and 9 hold index 5",
+            5, advanceCommit(intArrayOf(7, 5, 3, 9), List(9) { 2 }, currentTerm = 2, commitIndex = 0))
+    }
+
+    @Test fun `the commit index never goes backwards`() {
+        assertEquals(6, advanceCommit(intArrayOf(6, 3, 3, 0, 0), List(6) { 1 }, currentTerm = 1, commitIndex = 6))
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+
+public class Practice {
+    // matchIndex: one slot per server (the leader included). logTerms.get(i - 1): the term of the leader's entry at index i.
+    static int advanceCommit(int[] matchIndex, List&lt;Integer&gt; logTerms, int currentTerm, int commitIndex) {
+        throw new UnsupportedOperationException("TODO: the highest N held by a majority; commit it only if its term is currentTerm");
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("five servers - the highest index on three of them commits", 4,
+            () -&gt; advanceCommit(new int[] {5, 4, 4, 2, 1}, List.of(3, 3, 3, 3, 3), 3, 1));
+        check("figure 8 (c) - an old-term entry on a majority is not committed", 1,
+            () -&gt; advanceCommit(new int[] {3, 2, 2, 1, 1}, List.of(1, 2, 4), 4, 1));
+        check("figure 8 (e) - a current-term entry commits everything before it too", 3,
+            () -&gt; advanceCommit(new int[] {3, 3, 3, 1, 1}, List.of(1, 2, 4), 4, 1));
+        check("four servers need three copies", 5,
+            () -&gt; advanceCommit(new int[] {7, 5, 3, 9}, List.of(2, 2, 2, 2, 2, 2, 2, 2, 2), 2, 0));
+        check("the commit index never goes backwards", 6,
+            () -&gt; advanceCommit(new int[] {6, 3, 3, 0, 0}, List.of(1, 1, 1, 1, 1, 1), 1, 6));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>Sort a copy of <code>matchIndex</code> from highest to lowest. The first <code>size / 2 + 1</code> slots are a majority, so the value in the last of them, <code>sorted[size / 2]</code>, is held by at least a majority.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>That value N is the only candidate you need. Entries' terms never decrease along a log, so if the entry at N isn't from the current term, no lower index is either. Return N only if <code>N &gt; commitIndex</code> and <code>logTerms[N - 1] == currentTerm</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>Kotlin: <code>matchIndex.sortedDescending()[matchIndex.size / 2]</code>. Java has no descending sort for <code>int[]</code>: sort ascending with <code>Arrays.sort</code> on a <code>clone()</code> and read <code>sorted[length - 1 - length / 2]</code>.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">// matchIndex: one slot per server (the leader included). logTerms[i - 1]: the term of the leader's entry at index i.
+fun advanceCommit(matchIndex: IntArray, logTerms: List&lt;Int&gt;, currentTerm: Int, commitIndex: Int): Int {
+    val sorted = matchIndex.sortedDescending()
+    val n = sorted[matchIndex.size / 2]          // sorted[0..size/2] is a majority, all holding n or more
+    return if (n &gt; commitIndex &amp;&amp; logTerms[n - 1] == currentTerm) n else commitIndex
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+
+public class Practice {
+    // matchIndex: one slot per server (the leader included). logTerms.get(i - 1): the term of the leader's entry at index i.
+    static int advanceCommit(int[] matchIndex, List&lt;Integer&gt; logTerms, int currentTerm, int commitIndex) {
+        int[] sorted = matchIndex.clone();
+        Arrays.sort(sorted);                                       // ascending
+        int n = sorted[sorted.length - 1 - sorted.length / 2];     // the top size/2 + 1 all hold n or more
+        return n &gt; commitIndex &amp;&amp; logTerms.get(n - 1) == currentTerm ? n : commitIndex;
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("five servers - the highest index on three of them commits", 4,
+            () -&gt; advanceCommit(new int[] {5, 4, 4, 2, 1}, List.of(3, 3, 3, 3, 3), 3, 1));
+        check("figure 8 (c) - an old-term entry on a majority is not committed", 1,
+            () -&gt; advanceCommit(new int[] {3, 2, 2, 1, 1}, List.of(1, 2, 4), 4, 1));
+        check("figure 8 (e) - a current-term entry commits everything before it too", 3,
+            () -&gt; advanceCommit(new int[] {3, 3, 3, 1, 1}, List.of(1, 2, 4), 4, 1));
+        check("four servers need three copies", 5,
+            () -&gt; advanceCommit(new int[] {7, 5, 3, 9}, List.of(2, 2, 2, 2, 2, 2, 2, 2, 2), 2, 0));
+        check("the commit index never goes backwards", 6,
+            () -&gt; advanceCommit(new int[] {6, 3, 3, 0, 0}, List.of(1, 1, 1, 1, 1, 1), 1, 6));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> The descending sort lines servers up by how much of the log they hold; whoever sits at position <code>size / 2</code> marks the most that a majority has. Checking the entry's term is §5.4.2: "Raft never commits log entries from previous terms by counting replicas." Once a current-term entry commits, everything before it is committed indirectly, because Log Matching makes those prefixes identical.</p>
+<p><b>Common mistake.</b> Dropping the term check. It passes every test except Figure 8 (c), where index 2 sits on three servers yet a future leader can still overwrite it. A second one: taking <code>sorted[size / 2]</code> of an <em>ascending</em> sort. For 5 servers that happens to be the same slot; for 4 it picks a value only two servers hold.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2" data-answer="1">
+  <p class="q">The leader of term 4 sees an entry from term 2 stored on 3 of 5 servers. May it commit that entry now?</p>
+  <div class="opts"><button>Yes, three copies are a majority</button><button>Only after a current-term entry commits</button><button>Only once every server stores it</button><button>Never, old entries are always dropped</button></div>
+  <p class="why">Figure 8 shows a majority-replicated old entry being overwritten by a later leader. Raft commits it only indirectly, once an entry from the leader's own term reaches a majority; that's why a new leader commits a no-op straight away.</p>
+  <ol class="whyopts"><li>Figure 8 (d): S5 overwrote exactly such an entry after it sat on three servers.</li><li>A current-term entry on a majority commits it, and every entry before it, indirectly.</li><li>The paper mentions this as safe but unnecessary. Raft's rule is the current-term entry, and it doesn't wait for every server.</li><li>Old entries the leader holds are kept and committed indirectly. Only conflicting <em>follower</em> entries get overwritten.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2" data-answer="2">
+  <p class="q">A leader commits and applies a client's deposit, then crashes before replying. The client retries at the new leader. What prevents the deposit happening twice?</p>
+  <div class="opts"><button>The new leader rejects all retries</button><button>The log refuses any duplicate entries</button><button>The state machine's per-client serial numbers</button><button>The client waits for a heartbeat</button></div>
+  <p class="why">The retry is appended again, so the log holds the command twice. Every state machine remembers each client's last serial number and its result, skips the repeat and returns the stored result: §8's solution, shown in Sessions.kt.</p>
+  <ol class="whyopts"><li>A leader can't tell a retry of a lost request from a new one; it must accept both and let the state machine decide.</li><li>Raft's log has no idea what commands mean. It replicated the duplicate faithfully, as Sessions.kt shows.</li><li>The session table turns the second copy into "answer with the stored result", on every server alike.</li><li>Heartbeats are between servers. They tell the client nothing about whether its deposit already happened.</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2" data-answer="1">
+  <p class="q">A client sends a write to a follower. What does the follower do?</p>
+  <div class="opts"><button>Forwards it and waits silently</button><button>Rejects it, naming the leader</button><button>Appends it to its log</button><button>Drops it without any reply</button></div>
+  <p class="why">§8: the server "will reject the client's request and supply information about the most recent leader it has heard from". It knows the leader from the <code>leaderId</code> in the AppendEntries it receives.</p>
+  <ol class="whyopts"><li>Some systems forward, but Raft as described rejects and lets the client go to the leader itself.</li><li>The client retries at the named leader, which is the only server allowed to append.</li><li>Only the leader appends client commands. A follower's log changes only through AppendEntries.</li><li>Dropping it would make the client wait for a timeout. The redirect saves that round trip.</li></ol>
+</div>
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>Chaos, persistence and checkers</h2><span class="t">~22 min</span></div>
+
+<p>L57's simulator had random delays and partitions. A real network is worse: it loses messages, delivers some twice, and delivers them out of order. Machines don't only disconnect; they crash and come back with nothing but what was on disk. The final's simulator models all of it in one class, <code>World</code>: a seeded random number generator, virtual time, and a <code>send</code> that may drop, duplicate and delay each message independently, so reordering comes for free.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · raft/Net.kt</figcaption>
+<pre><code class="language-kotlin">package raft
+
+import java.util.PriorityQueue
+import java.util.Random
+
+/** How badly the network behaves. Every message gets its own random delay, so messages also arrive out of order. */
+data class Faults(val loss: Double = 0.0, val duplicate: Double = 0.0, val minDelay: Int = 2, val maxDelay: Int = 10)
+
+/** Virtual time, an event queue and an unreliable network. One seed replays one history exactly. */
+class World(seed: Long, var faults: Faults) {
+    val rnd = Random(seed)
+    var now = 0L
+        private set
+    private var seq = 0L
+    private class Ev(val at: Long, val seq: Long, val action: () -&gt; Unit)
+    private val queue = PriorityQueue&lt;Ev&gt;(compareBy&lt;Ev&gt;({ it.at }, { it.seq }))
+    private val cut = mutableSetOf&lt;Pair&lt;Int, Int&gt;&gt;()
+    var sent = 0
+    var lost = 0
+    var duplicated = 0
+
+    fun schedule(delayMs: Long, action: () -&gt; Unit) { queue += Ev(now + delayMs, seq++, action) }
+
+    fun runUntil(timeMs: Long) {
+        while (queue.isNotEmpty() &amp;&amp; queue.peek().at &lt;= timeMs) {
+            val ev = queue.poll()
+            now = ev.at
+            ev.action()
+        }
+        now = timeMs
+    }
+
+    fun linkUp(from: Int, to: Int) = (from to to) !in cut
+
+    /** Send one message: it may be cut by a partition, lost, duplicated, and is delayed at random. */
+    fun send(from: Int, to: Int, deliver: () -&gt; Unit) {
+        sent++
+        if (!linkUp(from, to)) return
+        if (rnd.nextDouble() &lt; faults.loss) { lost++; return }
+        val copies = if (rnd.nextDouble() &lt; faults.duplicate) { duplicated++; 2 } else 1
+        repeat(copies) {
+            val delay = faults.minDelay + rnd.nextInt(faults.maxDelay - faults.minDelay + 1)
+            schedule(delay.toLong()) { if (linkUp(from, to)) deliver() }
+        }
+    }
+
+    /** Cut every link between [side] and the other servers 0 until n. Clients (addresses &gt;= n) stay connected. */
+    fun partition(side: Set&lt;Int&gt;, n: Int) {
+        for (a in 0 until n) for (b in 0 until n) if ((a in side) != (b in side)) cut += a to b
+    }
+
+    fun heal() = cut.clear()
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · raft/World.java</figcaption>
+<pre><code class="language-java">package raft;
+
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.PriorityQueue;
+import java.util.Random;
+import java.util.Set;
+
+/** How badly the network behaves. Every message gets its own random delay, so messages also arrive out of order. */
+record Faults(double loss, double duplicate, int minDelay, int maxDelay) {
+    static Faults reliable() { return new Faults(0, 0, 2, 10); }
+}
+
+/** Virtual time, an event queue and an unreliable network. One seed replays one history exactly. */
+public class World {
+    final Random rnd;
+    Faults faults;
+    private long now = 0;
+    private long seq = 0;
+    private record Ev(long at, long seq, Runnable action) { }
+    private final PriorityQueue&lt;Ev&gt; queue =
+        new PriorityQueue&lt;&gt;(Comparator.comparingLong(Ev::at).thenComparingLong(Ev::seq));
+    private final Set&lt;Long&gt; cut = new HashSet&lt;&gt;();        // a link from -&gt; to, packed into one long
+    int sent = 0, lost = 0, duplicated = 0;
+
+    World(long seed, Faults faults) { this.rnd = new Random(seed); this.faults = faults; }
+
+    long now() { return now; }
+
+    void schedule(long delayMs, Runnable action) { queue.add(new Ev(now + delayMs, seq++, action)); }
+
+    void runUntil(long timeMs) {
+        while (!queue.isEmpty() &amp;&amp; queue.peek().at() &lt;= timeMs) {
+            Ev ev = queue.poll();
+            now = ev.at();
+            ev.action().run();
+        }
+        now = timeMs;
+    }
+
+    private static long link(int from, int to) { return ((long) from &lt;&lt; 32) | to; }
+
+    boolean linkUp(int from, int to) { return !cut.contains(link(from, to)); }
+
+    /** Send one message: it may be cut by a partition, lost, duplicated, and is delayed at random. */
+    void send(int from, int to, Runnable deliver) {
+        sent++;
+        if (!linkUp(from, to)) return;
+        if (rnd.nextDouble() &lt; faults.loss()) { lost++; return; }
+        int copies = 1;
+        if (rnd.nextDouble() &lt; faults.duplicate()) { duplicated++; copies = 2; }
+        for (int k = 0; k &lt; copies; k++) {
+            int delay = faults.minDelay() + rnd.nextInt(faults.maxDelay() - faults.minDelay() + 1);
+            schedule(delay, () -&gt; { if (linkUp(from, to)) deliver.run(); });
+        }
+    }
+
+    /** Cut every link between side and the other servers 0..n-1. Clients (addresses &gt;= n) stay connected. */
+    void partition(Set&lt;Integer&gt; side, int n) {
+        for (int a = 0; a &lt; n; a++)
+            for (int b = 0; b &lt; n; b++)
+                if (side.contains(a) != side.contains(b)) cut.add(link(a, b));
+    }
+
+    void heal() { cut.clear(); }
+}</code></pre></figure>
+</div>
+<p><b>Crashes and persistence.</b> Each node's <code>currentTerm</code>, <code>votedFor</code> and <code>log</code> live in a <code>Disk</code> object that outlives the node. A crash marks the node down; a restart builds a brand-new <code>Node</code> on the same <code>Disk</code>, so its commit index, its state machine, its votes and its leader bookkeeping are gone. That is Figure 2's split between persistent state ("Updated on stable storage before responding to RPCs") and volatile state. Because the simulation writes to the <code>Disk</code> before it sends any reply, "before responding" holds by construction; in a real server, that's the <code>fsync</code> from L56.</p>
+
+<h3>Checking the four properties</h3>
+<p>A chaos test needs something to assert. Figure 3 of the paper lists the properties Raft "guarantees … is true at all times"; four of them are checked here, as the simulation runs:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · raft/Invariants.kt</figcaption>
+<pre><code class="language-kotlin">package raft
+
+/** Figure 3's safety properties, checked while the simulation runs. Each check records the first few violations. */
+class Invariants {
+    private val leaders = sortedMapOf&lt;Long, MutableSet&lt;Int&gt;&gt;()   // term -&gt; who became leader in it
+    private val committed = sortedMapOf&lt;Int, Entry&gt;()            // index -&gt; the entry a leader committed there
+    private val applied = sortedMapOf&lt;Int, Entry&gt;()              // index -&gt; the first entry any node applied there
+    val violations = mutableListOf&lt;String&gt;()
+
+    private fun fail(text: String) { if (violations.size &lt; 5) violations += text }
+
+    /** Election Safety, and Leader Completeness: a new leader must hold every entry committed so far. */
+    fun onLeader(term: Long, id: Int, log: List&lt;Entry&gt;) {
+        val ids = leaders.getOrPut(term) { mutableSetOf() }
+        ids += id
+        if (ids.size &gt; 1) fail("Election Safety: term $term has leaders ${ids.sorted().map { "n${it + 1}" }}")
+        for ((index, entry) in committed) {
+            if (index &gt; log.size || log[index - 1] != entry)
+                fail("Leader Completeness: n${id + 1}, leader of term $term, lacks committed index $index ($entry)")
+        }
+    }
+
+    fun onCommit(index: Int, entry: Entry) {
+        val first = committed.putIfAbsent(index, entry)
+        if (first != null &amp;&amp; first != entry) fail("Committed twice: index $index was $first, now $entry")
+    }
+
+    /** State Machine Safety: nobody applies a different entry at an index someone already applied. */
+    fun onApply(id: Int, index: Int, entry: Entry) {
+        val first = applied.putIfAbsent(index, entry)
+        if (first != null &amp;&amp; first != entry) fail("State Machine Safety: n${id + 1} applied $entry at index $index, another node applied $first")
+    }
+
+    /** Log Matching: if two logs hold an entry with the same index and term, they are identical up to there. */
+    fun checkLogMatching(logs: List&lt;List&lt;Entry&gt;&gt;) {
+        for (a in logs.indices) for (b in a + 1 until logs.size) {
+            val x = logs[a]
+            val y = logs[b]
+            var i = minOf(x.size, y.size)
+            while (i &gt; 0 &amp;&amp; x[i - 1].term != y[i - 1].term) i--
+            if (x.subList(0, i) != y.subList(0, i))
+                fail("Log Matching: n${a + 1} and n${b + 1} agree on the term at index $i but differ before it")
+        }
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · raft/Invariants.java</figcaption>
+<pre><code class="language-java">package raft;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+
+/** Figure 3's safety properties, checked while the simulation runs. Each check records the first few violations. */
+public class Invariants {
+    private final Map&lt;Long, Set&lt;Integer&gt;&gt; leaders = new TreeMap&lt;&gt;();   // term -&gt; who became leader in it
+    private final Map&lt;Integer, Entry&gt; committed = new TreeMap&lt;&gt;();     // index -&gt; the entry a leader committed there
+    private final Map&lt;Integer, Entry&gt; applied = new TreeMap&lt;&gt;();       // index -&gt; the first entry any node applied there
+    final List&lt;String&gt; violations = new ArrayList&lt;&gt;();
+
+    private void fail(String text) { if (violations.size() &lt; 5) violations.add(text); }
+
+    /** Election Safety, and Leader Completeness: a new leader must hold every entry committed so far. */
+    void onLeader(long term, int id, List&lt;Entry&gt; log) {
+        Set&lt;Integer&gt; ids = leaders.computeIfAbsent(term, t -&gt; new TreeSet&lt;&gt;());
+        ids.add(id);
+        if (ids.size() &gt; 1) fail("Election Safety: term " + term + " has leaders " + ids.stream().map(i -&gt; "n" + (i + 1)).toList());
+        for (var e : committed.entrySet()) {
+            int index = e.getKey();
+            if (index &gt; log.size() || !log.get(index - 1).equals(e.getValue()))
+                fail("Leader Completeness: n" + (id + 1) + ", leader of term " + term + ", lacks committed index " + index + " (" + e.getValue() + ")");
+        }
+    }
+
+    void onCommit(int index, Entry entry) {
+        Entry first = committed.putIfAbsent(index, entry);
+        if (first != null &amp;&amp; !first.equals(entry)) fail("Committed twice: index " + index + " was " + first + ", now " + entry);
+    }
+
+    /** State Machine Safety: nobody applies a different entry at an index someone already applied. */
+    void onApply(int id, int index, Entry entry) {
+        Entry first = applied.putIfAbsent(index, entry);
+        if (first != null &amp;&amp; !first.equals(entry))
+            fail("State Machine Safety: n" + (id + 1) + " applied " + entry + " at index " + index + ", another node applied " + first);
+    }
+
+    /** Log Matching: if two logs hold an entry with the same index and term, they are identical up to there. */
+    void checkLogMatching(List&lt;List&lt;Entry&gt;&gt; logs) {
+        for (int a = 0; a &lt; logs.size(); a++)
+            for (int b = a + 1; b &lt; logs.size(); b++) {
+                List&lt;Entry&gt; x = logs.get(a), y = logs.get(b);
+                int i = Math.min(x.size(), y.size());
+                while (i &gt; 0 &amp;&amp; x.get(i - 1).term() != y.get(i - 1).term()) i--;
+                if (!x.subList(0, i).equals(y.subList(0, i)))
+                    fail("Log Matching: n" + (a + 1) + " and n" + (b + 1) + " agree on the term at index " + i + " but differ before it");
+            }
+    }
+}</code></pre></figure>
+</div>
+<ul>
+  <li><b>Election Safety</b> is checked whenever anyone becomes leader. <b>Leader Completeness</b> is checked at the same moment: every entry committed so far must already be in the new leader's log.</li>
+  <li><b>State Machine Safety</b> is checked whenever any node applies anything. <b>Log Matching</b> compares every pair of logs every 50 ms of virtual time.</li>
+  <li>Two more checks sit in the harness, because they are about the whole system: <b>exactly once</b> (each client increments its own counter, so its k-th acknowledged increment must have returned k) and <b>convergence</b> (once the chaos stops, every node ends with the same log, commit index and data).</li>
+</ul>
+<p>The harness runs 4 s of chaos with 10% loss, 10% duplication and 2–30 ms delays. Every 100 ms it may crash a node, restart one, reboot one within 30 ms, cut the network into two random sides, or heal it, while three clients keep sending increments. Then it heals everything, makes the network reliable, restarts all nodes and lets them settle for 4 s. To see whether the checks can see anything, the reference simulator has five deliberate mistakes behind a switch, and <code>./gradlew run --args=long</code> sweeps each one over 300 seeds (and the two rarest over 5,000):</p>
+<pre class="out">== 300 chaos seeds each: 10% loss, 10% duplication, 2-30 ms delays, crashes, partitions
+correct                  0 of 300 seeds fail
+FORGET_VOTE              0 of 300 seeds fail
+NO_UP_TO_DATE          190 of 300 seeds fail  first: seed 1, Leader Completeness: n1, leader of term 8, lacks committed index 14 (3:c1#3 add k1 1)
+OLD_TERM_COMMIT          0 of 300 seeds fail
+TRUNCATE_ON_APPEND      10 of 300 seeds fail  first: seed 40, Leader Completeness: n4, leader of term 10, lacks committed index 39 (5:c0#7 add k0 1)
+NO_DEDUP               298 of 300 seeds fail  first: seed 1, Exactly once: client 0 got [1, 2, 4]
+FORGET_VOTE              1 of 5000 seeds fail  first: seed 3708, Election Safety: term 1 has leaders [n3, n5]
+OLD_TERM_COMMIT          0 of 5000 seeds fail</pre>
+<p>Java prints the same, seed for seed. Counted over 200 seeds, the chaos really does exercise the hard paths (<code>--args=stats</code>):</p>
+<pre class="out">200 chaos seeds: 348850 messages sent, 17927 lost, 16007 duplicated; 4697 elections, 1582 step-downs, 239 log repairs; 5703 client commands acknowledged after 20819 redirects and 14261 timeouts</pre>
+<ul>
+  <li><b>The correct simulator passed every check on every seed</b>, and again over seeds 1–5,000 in a separate sweep.</li>
+  <li><b>Some mistakes are loud.</b> Skip the session table and almost every seed double-applies an increment. Skip the up-to-date check and stale leaders lose committed entries in most seeds.</li>
+  <li><b>Some are quiet.</b> Truncating after <code>prevIndex</code> (Part 1's practice mistake) needs a reordered AppendEntries at just the wrong moment: 10 seeds in 300. Forgetting to persist <code>votedFor</code> needs a node to vote, reboot within the same election and vote again: <b>1 seed in 5,000</b>, where n3 and n5 both led term 1.</li>
+  <li><b>And Figure 8 was never found at all</b>, in 5,000 seeds. Its interleaving needs three leader changes in a precise order, and the no-op each new leader commits makes the window even smaller. That's why Part 2 replayed it by hand, why the final tests the commit rule directly, and why the Raft authors also wrote a formal specification and proof. Exhaustive state-space search does what random seeds can't: <a href="e27-fuzzing-and-formal-methods.html">E27 Fuzzing &amp; Formal Methods</a>.</li>
+</ul>
+
+<h3>Linearizability, named</h3>
+<p>The exactly-once check counts; it doesn't check <em>order</em>. The full correctness condition for a replicated key-value store is <dfn>linearizability</dfn>, introduced by Herlihy and Wing in 1990 in <a href="http://cs.brown.edu/~mph/HerlihyW90/p463-herlihy.pdf">"Linearizability: A Correctness Condition for Concurrent Objects"</a>. Jepsen's summary: it "implies that every operation appears to take place atomically, in some order, consistent with the real-time ordering of those operations: e.g., if operation A completes before operation B begins, then B should logically take effect after A" (<a href="https://jepsen.io/consistency/models/linearizable">Jepsen: Linearizability</a>). Checking it means recording every client operation's invocation and completion times, then searching for one sequential order that respects real time and explains every result. Kyle Kingsbury's <a href="https://github.com/jepsen-io/knossos">Knossos</a> does that search: "Given a history of operations by a set of clients, and some singlethreaded model, attempts to show that the history is not linearizable with respect to that model." The search is exponential in the worst case, which is why it's a tool you use, not one you write in an afternoon. Note one trap the paper itself flags: reads that skip the log can be stale, because "the leader responding to the request might have been superseded by a newer leader of which it is unaware" (§8). This simulator sends every operation through the log, which avoids that.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><b><code>Pair</code> as a set element.</b> <code>(from to to) !in cut</code> stores links as pairs with value equality. The Java version packs both ints into one <code>long</code> instead, to avoid writing a record just for a key.</li>
+    <li><b><code>sortedMapOf</code> and <code>getOrPut</code></b> replace <code>new TreeMap&lt;&gt;()</code> and <code>computeIfAbsent(term, t -&gt; new TreeSet&lt;&gt;())</code>.</li>
+    <li><b><code>putIfAbsent</code></b> is the same call in both: it returns the earlier value, so "first writer wins, later ones are compared" is one line.</li>
+    <li><b>Lambdas capture variables.</b> <code>schedule(delay) { if (linkUp(from, to)) deliver() }</code> works in both, because <code>from</code>, <code>to</code> and <code>deliver</code> never change; Java's lambda could not capture a variable that does (L14).</li>
+  </ul>
+</div>
+
+<div class="practice" data-id="p3">
+  <div class="label">Practice · Two safety checkers</div>
+<p>A chaos test is only as good as its checks. Write two of Figure 3's properties as functions over snapshots of the cluster. Index <code>i</code> is at position <code>i - 1</code>.</p>
+<ul>
+  <li><code>logsMatch(a, b)</code>: Log Matching for one pair of logs. If both logs hold an entry with the same index and the same term, they must be identical in every entry up to that index.</li>
+  <li><code>firstUnsafeIndex(applied)</code>: State Machine Safety. Each node's list is the commands it applied, in order. Return the first index where two nodes applied different commands, or <code>null</code> (Java: <code>-1</code>) if there is none.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">data class Entry(val term: Int, val cmd: String)
+
+fun logsMatch(a: List&lt;Entry&gt;, b: List&lt;Entry&gt;): Boolean =
+    TODO("find the highest index where both logs have an entry with the same term; compare the prefixes up to it")
+
+fun firstUnsafeIndex(applied: List&lt;List&lt;String&gt;&gt;): Int? =
+    TODO("for each index, collect what every node that got that far applied there")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class CheckerTest {
+    private fun log(vararg e: String) = e.map { val (t, c) = it.split(":"); Entry(t.toInt(), c) }
+
+    @Test fun `identical logs and a plain prefix match`() {
+        assertEquals(true, logsMatch(log("1:a", "1:b", "2:c"), log("1:a", "1:b", "2:c")))
+        assertEquals(true, logsMatch(log("1:a", "1:b", "2:c"), log("1:a")))
+    }
+
+    @Test fun `logs that differ only after their last common term still match`() {
+        assertEquals("Figure 7 (f) vs the leader: they share index 3, term 1", true,
+            logsMatch(log("1:a", "1:b", "1:c", "4:d"), log("1:a", "1:b", "1:c", "2:x", "3:y")))
+    }
+
+    @Test fun `same index and term at 3 but different entries before it is a violation`() {
+        assertEquals(false, logsMatch(log("1:a", "1:b", "2:c"), log("1:a", "1:z", "2:c")))
+    }
+
+    @Test fun `same index and term but a different command is a violation`() {
+        assertEquals(false, logsMatch(log("1:a", "2:b"), log("1:a", "2:q")))
+    }
+
+    @Test fun `state machine safety finds the first index where two nodes disagree`() {
+        assertEquals(null, firstUnsafeIndex(listOf(listOf("x=1", "x=2"), listOf("x=1"), emptyList())))
+        assertEquals("Figure 8 (d) with the unsafe rule", 2,
+            firstUnsafeIndex(listOf(listOf("x=1", "x=2"), listOf("x=1", "x=3", "x=5"), listOf("x=1", "x=3"))))
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+
+public class Practice {
+    record Entry(int term, String cmd) { }
+
+    static boolean logsMatch(List&lt;Entry&gt; a, List&lt;Entry&gt; b) {
+        throw new UnsupportedOperationException("TODO: find the highest index where both logs have the same term; compare the prefixes");
+    }
+
+    // The first index where two nodes applied different commands, or -1 if there is none.
+    static int firstUnsafeIndex(List&lt;List&lt;String&gt;&gt; applied) {
+        throw new UnsupportedOperationException("TODO: for each index, collect what every node that got that far applied");
+    }
+
+    // CHECKS
+    static List&lt;Entry&gt; log(String... es) {
+        List&lt;Entry&gt; out = new ArrayList&lt;&gt;();
+        for (String s : es) { String[] p = s.split(":"); out.add(new Entry(Integer.parseInt(p[0]), p[1])); }
+        return out;
+    }
+
+    public static void main(String[] args) {
+        check("identical logs and a plain prefix match", List.of(true, true), () -&gt; List.of(
+            logsMatch(log("1:a", "1:b", "2:c"), log("1:a", "1:b", "2:c")), logsMatch(log("1:a", "1:b", "2:c"), log("1:a"))));
+        check("logs that differ only after their last common term still match", true,
+            () -&gt; logsMatch(log("1:a", "1:b", "1:c", "4:d"), log("1:a", "1:b", "1:c", "2:x", "3:y")));
+        check("same index and term at 3 but different entries before it", false,
+            () -&gt; logsMatch(log("1:a", "1:b", "2:c"), log("1:a", "1:z", "2:c")));
+        check("same index and term but a different command", false,
+            () -&gt; logsMatch(log("1:a", "2:b"), log("1:a", "2:q")));
+        check("state machine safety finds the first index where two nodes disagree", List.of(-1, 2), () -&gt; List.of(
+            firstUnsafeIndex(List.of(List.of("x=1", "x=2"), List.of("x=1"), List.of())),
+            firstUnsafeIndex(List.of(List.of("x=1", "x=2"), List.of("x=1", "x=3", "x=5"), List.of("x=1", "x=3")))));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>For <code>logsMatch</code>, start at the shorter log's length and walk down until both logs have the same term at that index (or you reach 0). That index is the only one you need to check: if the logs agree up to it, they agree up to every lower match too.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>"Agree up to it" means the whole prefixes are equal: <code>a.subList(0, i) == b.subList(0, i)</code>. Data classes and records compare by value, so <code>==</code> (Kotlin) and <code>equals</code> (Java) compare term and command.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>For <code>firstUnsafeIndex</code>, loop <code>i</code> from 1 to the longest list. Put the i-th command of every node whose list is at least <code>i</code> long into a set; a set with more than one element is a violation, so return <code>i</code>. A node that applied less isn't wrong, only behind.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">data class Entry(val term: Int, val cmd: String)
+
+fun logsMatch(a: List&lt;Entry&gt;, b: List&lt;Entry&gt;): Boolean {
+    var i = minOf(a.size, b.size)
+    while (i &gt; 0 &amp;&amp; a[i - 1].term != b[i - 1].term) i--       // the highest index with the same term in both
+    return a.subList(0, i) == b.subList(0, i)                 // the logs must agree all the way up to it
+}
+
+fun firstUnsafeIndex(applied: List&lt;List&lt;String&gt;&gt;): Int? {
+    val longest = applied.maxOfOrNull { it.size } ?: 0
+    for (i in 1..longest) {
+        if (applied.filter { it.size &gt;= i }.map { it[i - 1] }.toSet().size &gt; 1) return i
+    }
+    return null
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+
+public class Practice {
+    record Entry(int term, String cmd) { }
+
+    static boolean logsMatch(List&lt;Entry&gt; a, List&lt;Entry&gt; b) {
+        int i = Math.min(a.size(), b.size());
+        while (i &gt; 0 &amp;&amp; a.get(i - 1).term() != b.get(i - 1).term()) i--;   // the highest index with the same term in both
+        return a.subList(0, i).equals(b.subList(0, i));                      // the logs must agree all the way up to it
+    }
+
+    // The first index where two nodes applied different commands, or -1 if there is none.
+    static int firstUnsafeIndex(List&lt;List&lt;String&gt;&gt; applied) {
+        int longest = applied.stream().mapToInt(List::size).max().orElse(0);
+        for (int i = 1; i &lt;= longest; i++) {
+            Set&lt;String&gt; at = new HashSet&lt;&gt;();
+            for (List&lt;String&gt; node : applied) if (node.size() &gt;= i) at.add(node.get(i - 1));
+            if (at.size() &gt; 1) return i;
+        }
+        return -1;
+    }
+
+    // CHECKS
+    static List&lt;Entry&gt; log(String... es) {
+        List&lt;Entry&gt; out = new ArrayList&lt;&gt;();
+        for (String s : es) { String[] p = s.split(":"); out.add(new Entry(Integer.parseInt(p[0]), p[1])); }
+        return out;
+    }
+
+    public static void main(String[] args) {
+        check("identical logs and a plain prefix match", List.of(true, true), () -&gt; List.of(
+            logsMatch(log("1:a", "1:b", "2:c"), log("1:a", "1:b", "2:c")), logsMatch(log("1:a", "1:b", "2:c"), log("1:a"))));
+        check("logs that differ only after their last common term still match", true,
+            () -&gt; logsMatch(log("1:a", "1:b", "1:c", "4:d"), log("1:a", "1:b", "1:c", "2:x", "3:y")));
+        check("same index and term at 3 but different entries before it", false,
+            () -&gt; logsMatch(log("1:a", "1:b", "2:c"), log("1:a", "1:z", "2:c")));
+        check("same index and term but a different command", false,
+            () -&gt; logsMatch(log("1:a", "2:b"), log("1:a", "2:q")));
+        check("state machine safety finds the first index where two nodes disagree", List.of(-1, 2), () -&gt; List.of(
+            firstUnsafeIndex(List.of(List.of("x=1", "x=2"), List.of("x=1"), List.of())),
+            firstUnsafeIndex(List.of(List.of("x=1", "x=2"), List.of("x=1", "x=3", "x=5"), List.of("x=1", "x=3")))));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> Log Matching says agreement on one (index, term) pair forces agreement on the whole prefix, so a checker must compare the prefix, not the pair. The highest common-term index is the strongest claim the two logs make; checking it covers every lower one. State Machine Safety only compares what was <em>applied</em>, so a node that is behind is fine and a node that applied something different is not.</p>
+<p><b>Common mistake.</b> Comparing only the entry at that index. Two logs with the same term-2 entry at index 3 but different entries at index 2 then look healthy, which is exactly the inconsistency the AppendEntries consistency check exists to prevent. A checker that can't see a violation turns a red chaos run into a false green.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3" data-answer="1">
+  <p class="q">The sweep caught the unpersisted <code>votedFor</code> in only 1 seed of 5,000. What should you conclude?</p>
+  <div class="opts"><button>The bug is harmless in practice</button><button>Random testing misses rare interleavings easily</button><button>The invariants are checked too rarely</button><button>Five thousand seeds prove it safe</button></div>
+  <p class="why">When it struck, two nodes led the same term, the worst failure Raft has. Random chaos is cheap and finds common bugs, but rare interleavings need far more runs, targeted scenarios like Figure 8, or exhaustive model checking.</p>
+  <ol class="whyopts"><li>In that one seed two leaders ran term 1 at once. A production cluster runs far more elections than a test.</li><li>The bug needs a reboot inside one election plus a second request; random schedules rarely line that up.</li><li>Election Safety is checked at every single election, so it saw the violation the moment it happened.</li><li>Passing seeds only show which schedules were tried. Seed 3,708 proves the bug was there all along.</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3" data-answer="2">
+  <div class="q"><p>A node object is replaced on restart, but its disk is not. What does this print?</p>
+<pre><code class="language-kotlin">class Node(val disk: MutableMap&lt;String, Int&gt;) {
+    var commitIndex = 0
+}
+
+fun main() {
+    val disk = mutableMapOf("term" to 0)
+    var node = Node(disk)
+    node.disk["term"] = 5
+    node.commitIndex = 9
+    node = Node(disk)                         // crash and restart: a new object, the same disk
+    println("${node.disk["term"]} ${node.commitIndex}")
+}</code></pre></div>
+  <div class="opts"><button><code>0 0</code></button><button><code>5 9</code></button><button><code>5 0</code></button><button><code>0 9</code></button></div>
+  <p class="why">The new <code>Node</code> receives the same map, so the term written before the crash is still 5. <code>commitIndex</code> is a field of the old object, and the new one starts at 0. That's exactly the simulator's split: persistent state on the <code>Disk</code>, volatile state rebuilt.</p>
+  <ol class="whyopts"><li>The map is shared, not copied, so the new node sees the term 5 written before the restart.</li><li><code>commitIndex</code> belongs to the discarded object. The new node starts with its initial value.</li><li>The term lives on the shared "disk"; the commit index was volatile and starts over at 0.</li><li>That would need the term lost and the commit index kept, the opposite of what survives.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3" data-answer="1">
+  <div class="q"><p>A voter that should answer a duplicated RequestVote the same way. What does this print?</p>
+<pre><code class="language-java">public class VoteCheck {
+    static Integer votedFor = null;
+
+    // One vote per term, but a duplicated request from the same candidate gets the same answer.
+    static boolean grant(Integer candidate) {
+        if (votedFor == null) votedFor = candidate;
+        return votedFor == candidate;
+    }
+
+    public static void main(String[] args) {
+        Integer a = 7, b = 7, c = 1000, d = 1000;
+        votedFor = null;
+        boolean small = grant(a) &amp;&amp; grant(b);
+        votedFor = null;
+        boolean large = grant(c) &amp;&amp; grant(d);
+        System.out.println(small + " " + large);
+    }
+}</code></pre></div>
+  <div class="opts"><button><code>true true</code></button><button><code>true false</code></button><button><code>false false</code></button><button><code>false true</code></button></div>
+  <p class="why"><code>votedFor == candidate</code> compares two <code>Integer</code> references. Values from −128 to 127 come from a shared cache, so the two 7s are one object, but each 1000 is boxed separately, so the duplicate request from candidate 1000 is refused. Compare with <code>Objects.equals</code> or <code>.equals</code>. Kotlin's <code>==</code> calls <code>equals</code>, so it has no such trap.</p>
+  <ol class="whyopts"><li>The 7s are cached, but two separate boxings of 1000 are different objects, and <code>==</code> compares references.</li><li>The cached 7s are one object; the two 1000s are not, so the repeat is refused.</li><li>The first <code>grant</code> in each pair sets <code>votedFor</code> to that very object, so it returns true.</li><li>The small values are the ones that compare equal by reference, thanks to the <code>Integer</code> cache.</li></ol>
+</div>
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p5" data-title="Final exercise"><h2>Replication, built and attacked</h2><span class="t">~90 min</span></div>
+
+<p>Build the whole thing. This is a real build, honestly about 90 minutes with the parts fresh in your mind; split it over two sittings if you like. Kotlin first, then Java.</p>
+<div class="task">
+  <ol>
+    <li><b>Set up (~5 min).</b> A Gradle application with package <code>raft</code>, as in L57's final. Copy in <code>Net.kt</code> and <code>Invariants.kt</code> from Part 3, and the <code>Command</code> and <code>Kv</code> classes from Part 2's <code>Sessions.kt</code>, changed so that a command with <code>seq = 0</code> (a no-op, or a test's direct proposal) skips the session table. Start <code>Raft.kt</code> from L57's Part 3 <code>Election.kt</code>: its timers, terms and votes carry over.</li>
+    <li><b>Disk and node (~10 min).</b> A <code>Disk</code> with <code>term</code>, <code>votedFor</code> and <code>log</code>; a <code>Node</code> on top with every volatile field from Figure 2, a <code>Kv</code>, and <code>nextIndex</code>/<code>matchIndex</code>. <code>restart(id)</code> builds a fresh <code>Node</code> on the same <code>Disk</code>; old timers must notice they belong to a dead node.</li>
+    <li><b>Replication (~25 min).</b> Heartbeats every 50 ms that carry whatever each follower is missing; your Part 1 receiver, with the conflict hint; the leader jumping <code>nextIndex</code> back on a refusal and retrying at once; your Part 2 <code>advanceCommit</code>; applying in order; a no-op appended on winning an election.</li>
+    <li><b>Clients (~15 min).</b> Three clients, each with one request in flight: random first server, follow redirects, retry at a random server after 100 ms. The leader remembers which client waits for which index and replies once it applies it. Ignore duplicated redirects, or they multiply.</li>
+    <li><b>Chaos harness and tests (~35 min).</b> Part 3's harness, then at least nine tests, all seeded: the four properties over 200 chaos seeds, convergence, exactly once, the Figure 8 commit rule, a minority leader that can't commit, and a restart that keeps term, vote and log but rebuilds the KV. Run the 200 chaos runs once and share them between tests.</li>
+    <li><b>Attack it.</b> Predict which tests fail, then replace rule 3 in your receiver with "delete everything after <code>prevIndex</code>, then append" and run <code>./gradlew test</code>. Put it back.</li>
+  </ol>
+</div>
+<div class="rating-group">
+  <div class="rating" data-id="final-kt" data-label="Final: Raft log replication with chaos tests (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-jv" data-label="Final: Raft log replication with chaos tests (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-ch" data-label="Final: predicting which tests the truncation mistake breaks"><span class="who">CHAOS</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+</div>
+
+<details class="solution"><summary>Reference solution: the simulator (both languages)</summary>
+<p>The <code>Bug</code> switches exist only for Part 3's mutation sweep; your version doesn't need them.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · raft/Raft.kt</figcaption>
+<pre><code class="language-kotlin">package raft
+
+// Raft (§5 and §8 of the paper): election, log replication, commit, a KV state machine with client sessions,
+// and crash-restart with persistent state, all inside World's unreliable network. No snapshots, no membership changes.
+
+enum class Role { FOLLOWER, CANDIDATE, LEADER }
+
+/** Deliberate mistakes, switched on only by Part 3's mutation sweep. */
+enum class Bug { FORGET_VOTE, NO_UP_TO_DATE, OLD_TERM_COMMIT, TRUNCATE_ON_APPEND, NO_DEDUP }
+
+data class Entry(val term: Long, val cmd: Command) {
+    override fun toString() = "$term:$cmd"
+}
+
+sealed interface Msg
+data class RequestVote(val term: Long, val from: Int, val lastIndex: Int, val lastTerm: Long) : Msg
+data class VoteReply(val term: Long, val from: Int, val granted: Boolean) : Msg
+data class AppendEntries(
+    val term: Long, val from: Int, val prevIndex: Int, val prevTerm: Long,
+    val entries: List&lt;Entry&gt;, val leaderCommit: Int,
+) : Msg
+data class AppendReply(
+    val term: Long, val from: Int, val success: Boolean, val matchIndex: Int,
+    val conflictTerm: Long, val conflictIndex: Int,          // the §5.3 hint, used when success is false
+) : Msg
+data class ClientRequest(val cmd: Command, val attempt: Int) : Msg
+data class ClientReply(val seq: Int, val attempt: Int, val ok: Boolean, val result: String, val leaderHint: Int?) : Msg
+
+/** Persistent state (Figure 2): survives a crash. Every change is "on disk" before the next message is sent. */
+class Disk {
+    var term = 0L
+    var votedFor: Int? = null
+    val log = mutableListOf&lt;Entry&gt;()        // log[i - 1] holds index i
+}
+
+/** One server. Everything except [disk] is volatile and is lost in a crash. */
+class Node(val id: Int, val disk: Disk, n: Int, dedup: Boolean) {
+    var role = Role.FOLLOWER
+    var commitIndex = 0
+    var lastApplied = 0
+    val kv = Kv(dedup)
+    val votes = mutableSetOf&lt;Int&gt;()
+    val nextIndex = IntArray(n)
+    val matchIndex = IntArray(n)
+    var leaderHint: Int? = null
+    var timerEpoch = 0
+    val waiting = mutableMapOf&lt;Int, Int&gt;()  // leader only: log index -&gt; client address waiting for its result
+
+    val term get() = disk.term
+    val log get() = disk.log
+    fun lastIndex() = log.size
+    fun lastTerm() = log.lastOrNull()?.term ?: 0L
+    fun termAt(index: Int) = if (index == 0) 0L else log[index - 1].term
+
+    /** The election restriction (§5.4.1): is a candidate's log at least as up-to-date as mine? */
+    fun isUpToDate(lastIndex: Int, lastTerm: Long) =
+        lastTerm &gt; lastTerm() || (lastTerm == lastTerm() &amp;&amp; lastIndex &gt;= lastIndex())
+}
+
+/** The commit rule (Figure 2): the highest index stored on a majority, but only if it is from the current term. */
+fun majorityCommit(matchIndex: IntArray, termAt: (Int) -&gt; Long, currentTerm: Long, commitIndex: Int, anyTerm: Boolean = false): Int {
+    val sorted = matchIndex.sortedDescending()
+    val n = sorted[matchIndex.size / 2]     // sorted[0..size/2] is a majority, all holding index n or more
+    return if (n &gt; commitIndex &amp;&amp; (anyTerm || termAt(n) == currentTerm)) n else commitIndex
+}
+
+class Cluster(seed: Long, val n: Int = 5, faults: Faults = Faults(), val bugs: Set&lt;Bug&gt; = emptySet(), clientCount: Int = 0) {
+    val world = World(seed, faults)
+    val disks = List(n) { Disk() }
+    val nodes = MutableList(n) { Node(it, disks[it], n, Bug.NO_DEDUP !in bugs) }
+    private val up = BooleanArray(n) { true }
+    val check = Invariants()
+    val clients = List(clientCount) { Client(it) }
+    val history = mutableListOf&lt;String&gt;()
+    var elections = 0; var stepDowns = 0; var repairs = 0; var redirects = 0; var retries = 0
+
+    private fun note(text: String) { history += "${world.now} $text" }
+    fun isUp(id: Int) = up[id]
+    private fun alive(node: Node) = up[node.id] &amp;&amp; nodes[node.id] === node
+
+    private fun send(from: Int, to: Int, msg: Msg) = world.send(from, to) {
+        if (to &gt;= n) clients[to - n].receive(msg as ClientReply)
+        else if (up[to]) receive(nodes[to], msg)
+    }
+
+    private fun resetTimer(node: Node) {
+        val epoch = ++node.timerEpoch
+        world.schedule(150L + world.rnd.nextInt(151)) {
+            if (alive(node) &amp;&amp; node.timerEpoch == epoch &amp;&amp; node.role != Role.LEADER) startElection(node)
+        }
+    }
+
+    private fun startElection(node: Node) {
+        node.role = Role.CANDIDATE
+        node.disk.term++
+        node.disk.votedFor = node.id
+        node.votes.clear(); node.votes += node.id
+        elections++
+        resetTimer(node)
+        val rv = RequestVote(node.term, node.id, node.lastIndex(), node.lastTerm())
+        for (peer in 0 until n) if (peer != node.id) send(node.id, peer, rv)
+    }
+
+    private fun receive(node: Node, msg: Msg) {
+        if (msg is ClientRequest) return onClientRequest(node, msg)
+        val term = when (msg) {
+            is RequestVote -&gt; msg.term; is VoteReply -&gt; msg.term
+            is AppendEntries -&gt; msg.term; is AppendReply -&gt; msg.term; else -&gt; 0L
+        }
+        if (term &gt; node.term) {                       // a newer term always wins (§5.1)
+            if (node.role != Role.FOLLOWER) { stepDowns++; note("n${node.id + 1} steps down in term $term") }
+            node.disk.term = term; node.disk.votedFor = null
+            node.role = Role.FOLLOWER; node.waiting.clear()
+        }
+        when (msg) {
+            is RequestVote -&gt; {
+                val grant = msg.term == node.term &amp;&amp;
+                    (node.disk.votedFor == null || node.disk.votedFor == msg.from) &amp;&amp;
+                    (Bug.NO_UP_TO_DATE in bugs || node.isUpToDate(msg.lastIndex, msg.lastTerm))
+                if (grant) { node.disk.votedFor = msg.from; resetTimer(node) }
+                send(node.id, msg.from, VoteReply(node.term, node.id, grant))
+            }
+            is VoteReply -&gt; if (node.role == Role.CANDIDATE &amp;&amp; msg.term == node.term &amp;&amp; msg.granted) {
+                node.votes += msg.from
+                if (node.votes.size &gt; n / 2) becomeLeader(node)
+            }
+            is AppendEntries -&gt; onAppendEntries(node, msg)
+            is AppendReply -&gt; if (node.role == Role.LEADER &amp;&amp; msg.term == node.term) onAppendReply(node, msg)
+            else -&gt; {}
+        }
+    }
+
+    private fun onAppendEntries(node: Node, msg: AppendEntries) {
+        fun reply(ok: Boolean, match: Int, cTerm: Long, cIndex: Int) =
+            send(node.id, msg.from, AppendReply(node.term, node.id, ok, match, cTerm, cIndex))
+        if (msg.term &lt; node.term) return reply(false, 0, 0, 0)                     // rule 1: a stale leader
+        node.role = Role.FOLLOWER
+        node.leaderHint = msg.from
+        resetTimer(node)
+        if (msg.prevIndex &gt; node.lastIndex()) return reply(false, 0, 0, node.lastIndex() + 1)   // rule 2: too short
+        if (node.termAt(msg.prevIndex) != msg.prevTerm) {                         // rule 2: wrong term there
+            val conflictTerm = node.termAt(msg.prevIndex)
+            var first = msg.prevIndex
+            while (first &gt; 1 &amp;&amp; node.termAt(first - 1) == conflictTerm) first--
+            return reply(false, 0, conflictTerm, first)
+        }
+        if (Bug.TRUNCATE_ON_APPEND in bugs) {
+            while (node.log.size &gt; msg.prevIndex) node.log.removeAt(node.log.size - 1)
+        }
+        var index = msg.prevIndex
+        for (entry in msg.entries) {
+            index++
+            if (index &lt;= node.lastIndex() &amp;&amp; node.termAt(index) != entry.term) {   // rule 3: conflict -&gt; cut the tail
+                while (node.log.size &gt;= index) node.log.removeAt(node.log.size - 1)
+                repairs++
+            }
+            if (index &gt; node.lastIndex()) node.log += entry                        // rule 4: append what's new
+        }
+        val match = msg.prevIndex + msg.entries.size
+        if (msg.leaderCommit &gt; node.commitIndex) {                                 // rule 5, never moving backwards
+            node.commitIndex = maxOf(node.commitIndex, minOf(msg.leaderCommit, match))
+            apply(node)
+        }
+        reply(true, match, 0, 0)
+    }
+
+    private fun onAppendReply(leader: Node, msg: AppendReply) {
+        val f = msg.from
+        if (!msg.success) {                         // jump back past the conflicting term (§5.3), then retry now
+            leader.nextIndex[f] = maxOf(1, minOf(msg.conflictIndex, leader.lastIndex() + 1))
+            return sendAppend(leader, f)
+        }
+        leader.matchIndex[f] = maxOf(leader.matchIndex[f], msg.matchIndex)
+        leader.nextIndex[f] = leader.matchIndex[f] + 1
+        val old = leader.commitIndex
+        val now = majorityCommit(leader.matchIndex, leader::termAt, leader.term, old, Bug.OLD_TERM_COMMIT in bugs)
+        if (now &gt; old) {
+            leader.commitIndex = now
+            for (i in old + 1..now) check.onCommit(i, leader.log[i - 1])
+            apply(leader)
+        }
+    }
+
+    private fun apply(node: Node) {
+        while (node.lastApplied &lt; node.commitIndex) {
+            node.lastApplied++
+            val entry = node.log[node.lastApplied - 1]
+            val result = node.kv.apply(entry.cmd)
+            check.onApply(node.id, node.lastApplied, entry)
+            val client = node.waiting.remove(node.lastApplied)
+            if (client != null &amp;&amp; node.role == Role.LEADER)
+                send(node.id, client, ClientReply(entry.cmd.seq, -1, true, result, node.id))
+        }
+    }
+
+    private fun becomeLeader(node: Node) {
+        node.role = Role.LEADER
+        note("n${node.id + 1} is leader of term ${node.term}")
+        check.onLeader(node.term, node.id, node.log.toList())
+        node.log += Entry(node.term, Command(-1, 0, "noop"))     // §8: commit an entry from this term at once
+        node.nextIndex.fill(node.lastIndex())                     // just after the last entry before the no-op
+        node.matchIndex.fill(0)
+        node.matchIndex[node.id] = node.lastIndex()
+        heartbeats(node, node.term)
+    }
+
+    private fun sendAppend(leader: Node, peer: Int) {
+        val prev = leader.nextIndex[peer] - 1
+        val entries = leader.log.subList(prev, leader.log.size).toList()    // a copy: the log keeps growing
+        send(leader.id, peer, AppendEntries(leader.term, leader.id, prev, leader.termAt(prev), entries, leader.commitIndex))
+    }
+
+    private fun heartbeats(node: Node, term: Long) {
+        if (!alive(node) || node.role != Role.LEADER || node.term != term) return
+        for (peer in 0 until n) if (peer != node.id) sendAppend(node, peer)
+        world.schedule(50) { heartbeats(node, term) }
+    }
+
+    private fun onClientRequest(node: Node, req: ClientRequest) {
+        val client = n + req.cmd.client
+        if (node.role != Role.LEADER) {
+            send(node.id, client, ClientReply(req.cmd.seq, req.attempt, false, "", node.leaderHint))
+            return
+        }
+        node.log += Entry(node.term, req.cmd)
+        node.matchIndex[node.id] = node.lastIndex()
+        node.waiting[node.lastIndex()] = client
+        for (peer in 0 until n) if (peer != node.id) sendAppend(node, peer)
+    }
+
+    /** For scripted tests: hand a command straight to node [id]. Only a leader accepts it. */
+    fun propose(id: Int, op: String): Boolean {
+        val node = nodes[id]
+        if (!up[id] || node.role != Role.LEADER) return false
+        node.log += Entry(node.term, Command(-1, 0, op))
+        node.matchIndex[id] = node.lastIndex()
+        return true
+    }
+
+    fun start() {
+        for (node in nodes) resetTimer(node)
+        for (c in clients) c.next()
+    }
+
+    fun crash(id: Int) { up[id] = false; note("n${id + 1} crashes") }
+
+    fun restart(id: Int) {
+        if (Bug.FORGET_VOTE in bugs) disks[id].votedFor = null    // the bug: votedFor was never written to disk
+        nodes[id] = Node(id, disks[id], n, Bug.NO_DEDUP !in bugs) // fresh volatile state, same disk
+        up[id] = true
+        note("n${id + 1} restarts in term ${disks[id].term}")
+        resetTimer(nodes[id])
+    }
+
+    fun partition(side: Set&lt;Int&gt;) { world.partition(side, n); note("partition $side") }
+    fun heal() { world.heal(); note("heal") }
+    fun leader(): Node? = nodes.filter { up[it.id] &amp;&amp; it.role == Role.LEADER }.maxByOrNull { it.term }
+
+    /** Run to [timeMs], checking Log Matching every 50 ms of virtual time. */
+    fun runUntil(timeMs: Long) {
+        while (world.now &lt; timeMs) {
+            world.runUntil(minOf(timeMs, world.now + 50))
+            check.checkLogMatching(nodes.map { it.log })
+        }
+    }
+
+    /** A client with one request in flight: on a timeout it tries a random server, on a redirect the hinted one. */
+    inner class Client(val id: Int) {
+        var seq = 0
+        var pending: Command? = null
+        var active = true
+        private var target = 0
+        private var attempt = 0
+        val results = mutableListOf&lt;String&gt;()       // the result of each acknowledged command, in order
+
+        fun next() {
+            if (!active) return
+            seq++
+            pending = Command(id, seq, "add k$id 1")
+            target = world.rnd.nextInt(n)
+            transmit()
+        }
+
+        private fun transmit() {
+            val cmd = pending ?: return
+            val mine = ++attempt
+            send(n + id, target, ClientRequest(cmd, mine))
+            world.schedule(100) {
+                if (attempt == mine &amp;&amp; pending === cmd) { retries++; target = world.rnd.nextInt(n); transmit() }
+            }
+        }
+
+        fun receive(r: ClientReply) {
+            val cmd = pending ?: return
+            if (r.seq != cmd.seq) return
+            if (r.ok) {
+                results += r.result
+                pending = null
+                world.schedule(5) { next() }
+            } else if (r.attempt == attempt) {        // ignore duplicated or late redirects
+                redirects++
+                attempt++
+                target = r.leaderHint ?: world.rnd.nextInt(n)
+                world.schedule(5) { transmit() }
+            }
+        }
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · raft/Cluster.java</figcaption>
+<pre><code class="language-java">package raft;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.function.IntToLongFunction;
+
+// Raft (§5 and §8 of the paper): election, log replication, commit, a KV state machine with client sessions,
+// and crash-restart with persistent state, all inside World's unreliable network. No snapshots, no membership changes.
+
+enum Role { FOLLOWER, CANDIDATE, LEADER }
+
+/** Deliberate mistakes, switched on only by Part 3's mutation sweep. */
+enum Bug { FORGET_VOTE, NO_UP_TO_DATE, OLD_TERM_COMMIT, TRUNCATE_ON_APPEND, NO_DEDUP }
+
+record Entry(long term, Command cmd) {
+    @Override public String toString() { return term + ":" + cmd; }
+}
+
+sealed interface Msg permits RequestVote, VoteReply, AppendEntries, AppendReply, ClientRequest, ClientReply { }
+record RequestVote(long term, int from, int lastIndex, long lastTerm) implements Msg { }
+record VoteReply(long term, int from, boolean granted) implements Msg { }
+record AppendEntries(long term, int from, int prevIndex, long prevTerm, List&lt;Entry&gt; entries, int leaderCommit) implements Msg { }
+record AppendReply(long term, int from, boolean success, int matchIndex,
+                   long conflictTerm, int conflictIndex) implements Msg { }   // the §5.3 hint, used when success is false
+record ClientRequest(Command cmd, int attempt) implements Msg { }
+record ClientReply(int seq, int attempt, boolean ok, String result, Integer leaderHint) implements Msg { }
+
+/** Persistent state (Figure 2): survives a crash. Every change is "on disk" before the next message is sent. */
+class Disk {
+    long term = 0;
+    Integer votedFor = null;
+    final List&lt;Entry&gt; log = new ArrayList&lt;&gt;();      // log.get(i - 1) holds index i
+}
+
+/** One server. Everything except disk is volatile and is lost in a crash. */
+class Node {
+    final int id;
+    final Disk disk;
+    Role role = Role.FOLLOWER;
+    int commitIndex = 0;
+    int lastApplied = 0;
+    final Kv kv;
+    final Set&lt;Integer&gt; votes = new LinkedHashSet&lt;&gt;();
+    final int[] nextIndex;
+    final int[] matchIndex;
+    Integer leaderHint = null;
+    int timerEpoch = 0;
+    final Map&lt;Integer, Integer&gt; waiting = new LinkedHashMap&lt;&gt;();  // leader only: log index -&gt; client address
+
+    Node(int id, Disk disk, int n, boolean dedup) {
+        this.id = id; this.disk = disk; this.kv = new Kv(dedup);
+        nextIndex = new int[n]; matchIndex = new int[n];
+    }
+
+    long term() { return disk.term; }
+    List&lt;Entry&gt; log() { return disk.log; }
+    int lastIndex() { return disk.log.size(); }
+    long lastTerm() { return disk.log.isEmpty() ? 0 : disk.log.get(disk.log.size() - 1).term(); }
+    long termAt(int index) { return index == 0 ? 0 : disk.log.get(index - 1).term(); }
+
+    /** The election restriction (§5.4.1): is a candidate's log at least as up-to-date as mine? */
+    boolean isUpToDate(int lastIndex, long lastTerm) {
+        return lastTerm &gt; lastTerm() || (lastTerm == lastTerm() &amp;&amp; lastIndex &gt;= lastIndex());
+    }
+}
+
+public class Cluster {
+    /** The commit rule (Figure 2): the highest index stored on a majority, but only if it is from the current term. */
+    static int majorityCommit(int[] matchIndex, IntToLongFunction termAt, long currentTerm, int commitIndex, boolean anyTerm) {
+        int[] sorted = matchIndex.clone();
+        Arrays.sort(sorted);                                       // ascending
+        int n = sorted[sorted.length - 1 - sorted.length / 2];     // the top size/2 + 1 all hold index n or more
+        return n &gt; commitIndex &amp;&amp; (anyTerm || termAt.applyAsLong(n) == currentTerm) ? n : commitIndex;
+    }
+
+    final int n;
+    final Set&lt;Bug&gt; bugs;
+    final World world;
+    final List&lt;Disk&gt; disks = new ArrayList&lt;&gt;();
+    final List&lt;Node&gt; nodes = new ArrayList&lt;&gt;();
+    private final boolean[] up;
+    final Invariants check = new Invariants();
+    final List&lt;Client&gt; clients = new ArrayList&lt;&gt;();
+    final List&lt;String&gt; history = new ArrayList&lt;&gt;();
+    int elections = 0, stepDowns = 0, repairs = 0, redirects = 0, retries = 0;
+
+    Cluster(long seed, int n, Faults faults, Set&lt;Bug&gt; bugs, int clientCount) {
+        this.n = n; this.bugs = bugs;
+        world = new World(seed, faults);
+        up = new boolean[n];
+        for (int i = 0; i &lt; n; i++) {
+            disks.add(new Disk());
+            nodes.add(new Node(i, disks.get(i), n, !bugs.contains(Bug.NO_DEDUP)));
+            up[i] = true;
+        }
+        for (int c = 0; c &lt; clientCount; c++) clients.add(new Client(c));
+    }
+
+    Cluster(long seed, int n) { this(seed, n, Faults.reliable(), Set.of(), 0); }
+
+    private void note(String text) { history.add(world.now() + " " + text); }
+    boolean isUp(int id) { return up[id]; }
+    private boolean alive(Node node) { return up[node.id] &amp;&amp; nodes.get(node.id) == node; }
+
+    private void send(int from, int to, Msg msg) {
+        world.send(from, to, () -&gt; {
+            if (to &gt;= n) clients.get(to - n).receive((ClientReply) msg);
+            else if (up[to]) receive(nodes.get(to), msg);
+        });
+    }
+
+    private void resetTimer(Node node) {
+        int epoch = ++node.timerEpoch;
+        world.schedule(150 + world.rnd.nextInt(151), () -&gt; {
+            if (alive(node) &amp;&amp; node.timerEpoch == epoch &amp;&amp; node.role != Role.LEADER) startElection(node);
+        });
+    }
+
+    private void startElection(Node node) {
+        node.role = Role.CANDIDATE;
+        node.disk.term++;
+        node.disk.votedFor = node.id;
+        node.votes.clear(); node.votes.add(node.id);
+        elections++;
+        resetTimer(node);
+        var rv = new RequestVote(node.term(), node.id, node.lastIndex(), node.lastTerm());
+        for (int peer = 0; peer &lt; n; peer++) if (peer != node.id) send(node.id, peer, rv);
+    }
+
+    private void receive(Node node, Msg msg) {
+        if (msg instanceof ClientRequest req) { onClientRequest(node, req); return; }
+        long term = switch (msg) {
+            case RequestVote m -&gt; m.term();
+            case VoteReply m -&gt; m.term();
+            case AppendEntries m -&gt; m.term();
+            case AppendReply m -&gt; m.term();
+            default -&gt; 0L;
+        };
+        if (term &gt; node.term()) {                       // a newer term always wins (§5.1)
+            if (node.role != Role.FOLLOWER) { stepDowns++; note("n" + (node.id + 1) + " steps down in term " + term); }
+            node.disk.term = term; node.disk.votedFor = null;
+            node.role = Role.FOLLOWER; node.waiting.clear();
+        }
+        switch (msg) {
+            case RequestVote rv -&gt; {
+                boolean grant = rv.term() == node.term()
+                    &amp;&amp; (node.disk.votedFor == null || node.disk.votedFor == rv.from())
+                    &amp;&amp; (bugs.contains(Bug.NO_UP_TO_DATE) || node.isUpToDate(rv.lastIndex(), rv.lastTerm()));
+                if (grant) { node.disk.votedFor = rv.from(); resetTimer(node); }
+                send(node.id, rv.from(), new VoteReply(node.term(), node.id, grant));
+            }
+            case VoteReply vr -&gt; {
+                if (node.role == Role.CANDIDATE &amp;&amp; vr.term() == node.term() &amp;&amp; vr.granted()) {
+                    node.votes.add(vr.from());
+                    if (node.votes.size() &gt; n / 2) becomeLeader(node);
+                }
+            }
+            case AppendEntries ae -&gt; onAppendEntries(node, ae);
+            case AppendReply ar -&gt; { if (node.role == Role.LEADER &amp;&amp; ar.term() == node.term()) onAppendReply(node, ar); }
+            default -&gt; { }
+        }
+    }
+
+    private void reply(Node node, AppendEntries msg, boolean ok, int match, long cTerm, int cIndex) {
+        send(node.id, msg.from(), new AppendReply(node.term(), node.id, ok, match, cTerm, cIndex));
+    }
+
+    private void onAppendEntries(Node node, AppendEntries msg) {
+        if (msg.term() &lt; node.term()) { reply(node, msg, false, 0, 0, 0); return; }        // rule 1: a stale leader
+        node.role = Role.FOLLOWER;
+        node.leaderHint = msg.from();
+        resetTimer(node);
+        if (msg.prevIndex() &gt; node.lastIndex()) { reply(node, msg, false, 0, 0, node.lastIndex() + 1); return; }  // rule 2: too short
+        if (node.termAt(msg.prevIndex()) != msg.prevTerm()) {                            // rule 2: wrong term there
+            long conflictTerm = node.termAt(msg.prevIndex());
+            int first = msg.prevIndex();
+            while (first &gt; 1 &amp;&amp; node.termAt(first - 1) == conflictTerm) first--;
+            reply(node, msg, false, 0, conflictTerm, first);
+            return;
+        }
+        List&lt;Entry&gt; log = node.log();
+        if (bugs.contains(Bug.TRUNCATE_ON_APPEND)) {
+            while (log.size() &gt; msg.prevIndex()) log.remove(log.size() - 1);
+        }
+        int index = msg.prevIndex();
+        for (Entry entry : msg.entries()) {
+            index++;
+            if (index &lt;= node.lastIndex() &amp;&amp; node.termAt(index) != entry.term()) {     // rule 3: conflict -&gt; cut the tail
+                while (log.size() &gt;= index) log.remove(log.size() - 1);
+                repairs++;
+            }
+            if (index &gt; node.lastIndex()) log.add(entry);                               // rule 4: append what's new
+        }
+        int match = msg.prevIndex() + msg.entries().size();
+        if (msg.leaderCommit() &gt; node.commitIndex) {                                    // rule 5, never moving backwards
+            node.commitIndex = Math.max(node.commitIndex, Math.min(msg.leaderCommit(), match));
+            apply(node);
+        }
+        reply(node, msg, true, match, 0, 0);
+    }
+
+    private void onAppendReply(Node leader, AppendReply msg) {
+        int f = msg.from();
+        if (!msg.success()) {                         // jump back past the conflicting term (§5.3), then retry now
+            leader.nextIndex[f] = Math.max(1, Math.min(msg.conflictIndex(), leader.lastIndex() + 1));
+            sendAppend(leader, f);
+            return;
+        }
+        leader.matchIndex[f] = Math.max(leader.matchIndex[f], msg.matchIndex());
+        leader.nextIndex[f] = leader.matchIndex[f] + 1;
+        int old = leader.commitIndex;
+        int now = majorityCommit(leader.matchIndex, leader::termAt, leader.term(), old, bugs.contains(Bug.OLD_TERM_COMMIT));
+        if (now &gt; old) {
+            leader.commitIndex = now;
+            for (int i = old + 1; i &lt;= now; i++) check.onCommit(i, leader.log().get(i - 1));
+            apply(leader);
+        }
+    }
+
+    private void apply(Node node) {
+        while (node.lastApplied &lt; node.commitIndex) {
+            node.lastApplied++;
+            Entry entry = node.log().get(node.lastApplied - 1);
+            String result = node.kv.apply(entry.cmd());
+            check.onApply(node.id, node.lastApplied, entry);
+            Integer client = node.waiting.remove(node.lastApplied);
+            if (client != null &amp;&amp; node.role == Role.LEADER)
+                send(node.id, client, new ClientReply(entry.cmd().seq(), -1, true, result, node.id));
+        }
+    }
+
+    private void becomeLeader(Node node) {
+        node.role = Role.LEADER;
+        note("n" + (node.id + 1) + " is leader of term " + node.term());
+        check.onLeader(node.term(), node.id, List.copyOf(node.log()));
+        node.log().add(new Entry(node.term(), new Command(-1, 0, "noop")));   // §8: commit an entry from this term at once
+        Arrays.fill(node.nextIndex, node.lastIndex());                          // just after the last entry before the no-op
+        Arrays.fill(node.matchIndex, 0);
+        node.matchIndex[node.id] = node.lastIndex();
+        heartbeats(node, node.term());
+    }
+
+    private void sendAppend(Node leader, int peer) {
+        int prev = leader.nextIndex[peer] - 1;
+        List&lt;Entry&gt; entries = List.copyOf(leader.log().subList(prev, leader.log().size()));   // a copy: the log keeps growing
+        send(leader.id, peer, new AppendEntries(leader.term(), leader.id, prev, leader.termAt(prev), entries, leader.commitIndex));
+    }
+
+    private void heartbeats(Node node, long term) {
+        if (!alive(node) || node.role != Role.LEADER || node.term() != term) return;
+        for (int peer = 0; peer &lt; n; peer++) if (peer != node.id) sendAppend(node, peer);
+        world.schedule(50, () -&gt; heartbeats(node, term));
+    }
+
+    private void onClientRequest(Node node, ClientRequest req) {
+        int client = n + req.cmd().client();
+        if (node.role != Role.LEADER) {
+            send(node.id, client, new ClientReply(req.cmd().seq(), req.attempt(), false, "", node.leaderHint));
+            return;
+        }
+        node.log().add(new Entry(node.term(), req.cmd()));
+        node.matchIndex[node.id] = node.lastIndex();
+        node.waiting.put(node.lastIndex(), client);
+        for (int peer = 0; peer &lt; n; peer++) if (peer != node.id) sendAppend(node, peer);
+    }
+
+    /** For scripted tests: hand a command straight to node id. Only a leader accepts it. */
+    boolean propose(int id, String op) {
+        Node node = nodes.get(id);
+        if (!up[id] || node.role != Role.LEADER) return false;
+        node.log().add(new Entry(node.term(), new Command(-1, 0, op)));
+        node.matchIndex[id] = node.lastIndex();
+        return true;
+    }
+
+    void start() {
+        for (Node node : nodes) resetTimer(node);
+        for (Client c : clients) c.next();
+    }
+
+    void crash(int id) { up[id] = false; note("n" + (id + 1) + " crashes"); }
+
+    void restart(int id) {
+        if (bugs.contains(Bug.FORGET_VOTE)) disks.get(id).votedFor = null;    // the bug: votedFor was never written to disk
+        nodes.set(id, new Node(id, disks.get(id), n, !bugs.contains(Bug.NO_DEDUP)));  // fresh volatile state, same disk
+        up[id] = true;
+        note("n" + (id + 1) + " restarts in term " + disks.get(id).term);
+        resetTimer(nodes.get(id));
+    }
+
+    void partition(Set&lt;Integer&gt; side) { world.partition(side, n); note("partition " + side); }
+    void heal() { world.heal(); note("heal"); }
+
+    Node leader() {
+        Node best = null;
+        for (Node node : nodes)
+            if (up[node.id] &amp;&amp; node.role == Role.LEADER &amp;&amp; (best == null || node.term() &gt; best.term())) best = node;
+        return best;
+    }
+
+    /** Run to timeMs, checking Log Matching every 50 ms of virtual time. */
+    void runUntil(long timeMs) {
+        while (world.now() &lt; timeMs) {
+            world.runUntil(Math.min(timeMs, world.now() + 50));
+            check.checkLogMatching(nodes.stream().map(Node::log).toList());
+        }
+    }
+
+    /** A client with one request in flight: on a timeout it tries a random server, on a redirect the hinted one. */
+    class Client {
+        final int id;
+        int seq = 0;
+        Command pending = null;
+        boolean active = true;
+        private int target = 0;
+        private int attempt = 0;
+        final List&lt;String&gt; results = new ArrayList&lt;&gt;();   // the result of each acknowledged command, in order
+
+        Client(int id) { this.id = id; }
+
+        void next() {
+            if (!active) return;
+            seq++;
+            pending = new Command(id, seq, "add k" + id + " 1");
+            target = world.rnd.nextInt(n);
+            transmit();
+        }
+
+        private void transmit() {
+            Command cmd = pending;
+            if (cmd == null) return;
+            int mine = ++attempt;
+            send(n + id, target, new ClientRequest(cmd, mine));
+            world.schedule(100, () -&gt; {
+                if (attempt == mine &amp;&amp; pending == cmd) { retries++; target = world.rnd.nextInt(n); transmit(); }
+            });
+        }
+
+        void receive(ClientReply r) {
+            Command cmd = pending;
+            if (cmd == null || r.seq() != cmd.seq()) return;
+            if (r.ok()) {
+                results.add(r.result());
+                pending = null;
+                world.schedule(5, this::next);
+            } else if (r.attempt() == attempt) {        // ignore duplicated or late redirects
+                redirects++;
+                attempt++;
+                target = Objects.requireNonNullElseGet(r.leaderHint(), () -&gt; world.rnd.nextInt(n));
+                world.schedule(5, this::transmit);
+            }
+        }
+    }
+}</code></pre></figure>
+</div>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · raft/Kv.kt</figcaption>
+<pre><code class="language-kotlin">package raft
+
+/** A client command. seq &gt; 0 means it comes from a client session; seq = 0 is internal (the leader's no-op). */
+data class Command(val client: Int, val seq: Int, val op: String) {
+    override fun toString() = if (seq == 0) op else "c$client#$seq $op"
+}
+
+/** The replicated state machine: a key-value store that remembers each client's last serial number (§8). */
+class Kv(private val dedup: Boolean = true) {
+    val data = sortedMapOf&lt;String, Long&gt;()
+    private val sessions = mutableMapOf&lt;Int, Pair&lt;Int, String&gt;&gt;()   // client -&gt; (last seq applied, its result)
+
+    fun apply(cmd: Command): String {
+        if (cmd.op == "noop") return ""
+        if (dedup &amp;&amp; cmd.seq &gt; 0) {
+            val last = sessions[cmd.client]
+            if (last != null &amp;&amp; cmd.seq &lt;= last.first) return last.second   // already executed: answer, don't redo
+        }
+        val (verb, key, arg) = cmd.op.split(" ")
+        val result = when (verb) {
+            "put" -&gt; { data[key] = arg.toLong(); "ok" }
+            "add" -&gt; { val v = (data[key] ?: 0L) + arg.toLong(); data[key] = v; v.toString() }
+            else -&gt; error("unknown op ${cmd.op}")
+        }
+        if (cmd.seq &gt; 0) sessions[cmd.client] = cmd.seq to result
+        return result
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · raft/Kv.java</figcaption>
+<pre><code class="language-java">package raft;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.TreeMap;
+
+/** A client command. seq &gt; 0 means it comes from a client session; seq = 0 is internal (the leader's no-op). */
+record Command(int client, int seq, String op) {
+    @Override public String toString() { return seq == 0 ? op : "c" + client + "#" + seq + " " + op; }
+}
+
+/** The replicated state machine: a key-value store that remembers each client's last serial number (§8). */
+public class Kv {
+    private record Last(int seq, String result) { }
+    private final boolean dedup;
+    final Map&lt;String, Long&gt; data = new TreeMap&lt;&gt;();
+    private final Map&lt;Integer, Last&gt; sessions = new HashMap&lt;&gt;();     // client -&gt; last seq applied and its result
+
+    Kv(boolean dedup) { this.dedup = dedup; }
+
+    String apply(Command cmd) {
+        if (cmd.op().equals("noop")) return "";
+        if (dedup &amp;&amp; cmd.seq() &gt; 0) {
+            Last last = sessions.get(cmd.client());
+            if (last != null &amp;&amp; cmd.seq() &lt;= last.seq()) return last.result();   // already executed: answer, don't redo
+        }
+        String[] p = cmd.op().split(" ");
+        String result = switch (p[0]) {
+            case "put" -&gt; { data.put(p[1], Long.parseLong(p[2])); yield "ok"; }
+            case "add" -&gt; {
+                long v = data.getOrDefault(p[1], 0L) + Long.parseLong(p[2]);
+                data.put(p[1], v);
+                yield Long.toString(v);
+            }
+            default -&gt; throw new IllegalStateException("unknown op " + cmd.op());
+        };
+        if (cmd.seq() &gt; 0) sessions.put(cmd.client(), new Last(cmd.seq(), result));
+        return result;
+    }
+}</code></pre></figure>
+</div>
+<p>The chaos harness, the whole-system checks and the sweep:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · raft/App.kt</figcaption>
+<pre><code class="language-kotlin">package raft
+
+val CHAOS = Faults(loss = 0.10, duplicate = 0.10, minDelay = 2, maxDelay = 30)
+
+/** 4 s of chaos (crashes, reboots, partitions) on a lossy network. Then the chaos stops: heal, restart, settle for 4 s. */
+fun chaos(seed: Long, bugs: Set&lt;Bug&gt; = emptySet(), faults: Faults = CHAOS): Cluster {
+    val c = Cluster(seed, n = 5, faults = faults, bugs = bugs, clientCount = 3)
+    c.start()
+    for (t in 100L..4_000L step 100) {
+        c.runUntil(t)
+        val victim = c.world.rnd.nextInt(c.n)
+        when (c.world.rnd.nextInt(6)) {
+            0 -&gt; if (!c.isUp(victim)) c.restart(victim)
+                 else if ((0 until c.n).count { !c.isUp(it) } &lt; 2) c.crash(victim)
+            1 -&gt; if (!c.isUp(victim)) c.restart(victim)
+            2 -&gt; c.partition((0 until c.n).filter { c.world.rnd.nextBoolean() }.toSet())
+            3 -&gt; c.heal()
+            4 -&gt; if (c.isUp(victim)) {                              // a quick reboot, 1-30 ms later
+                c.crash(victim)
+                c.world.schedule(1L + c.world.rnd.nextInt(30)) { if (!c.isUp(victim)) c.restart(victim) }
+            }
+            else -&gt; {}
+        }
+    }
+    for (client in c.clients) client.active = false
+    c.world.faults = Faults()
+    c.heal()
+    for (id in 0 until c.n) if (!c.isUp(id)) c.restart(id)
+    c.runUntil(8_000)
+    return c
+}
+
+/** Exactly once: each client's k-th acknowledged increment must have returned k. */
+fun exactlyOnce(c: Cluster): List&lt;String&gt; = c.clients.mapNotNull { client -&gt;
+    val expected = (1..client.results.size).map { it.toString() }
+    if (client.results == expected) null else "Exactly once: client ${client.id} got ${client.results.take(12)}"
+}
+
+/** After the chaos stops, every node holds the same log, has committed all of it, and has the same KV data. */
+fun converged(c: Cluster): List&lt;String&gt; {
+    val first = c.nodes[0]
+    val same = c.nodes.all { it.log == first.log &amp;&amp; it.commitIndex == first.log.size &amp;&amp; it.kv.data == first.kv.data }
+    return if (same) emptyList() else listOf("Not converged: commit ${c.nodes.map { it.commitIndex }}, log ${c.nodes.map { it.log.size }}")
+}
+
+fun verdict(c: Cluster) = c.check.violations + exactlyOnce(c) + converged(c)
+
+fun sweep(label: String, bugs: Set&lt;Bug&gt;, seeds: LongRange) {
+    var failed = 0
+    var first = ""
+    for (seed in seeds) {
+        val v = verdict(chaos(seed, bugs))
+        if (v.isNotEmpty()) { failed++; if (first.isEmpty()) first = "first: seed $seed, ${v[0]}" }
+    }
+    println("%-20s %5d of %d seeds fail  %s".format(label, failed, seeds.count(), first))
+}
+
+fun main(args: Array&lt;String&gt;) {
+    if (args.firstOrNull() == "stats") {
+        var sent = 0L; var lost = 0L; var dup = 0L; var el = 0L; var sd = 0L; var rep = 0L; var red = 0L; var ret = 0L; var acked = 0L
+        for (seed in 1L..200L) {
+            val c = chaos(seed)
+            sent += c.world.sent; lost += c.world.lost; dup += c.world.duplicated
+            el += c.elections; sd += c.stepDowns; rep += c.repairs; red += c.redirects; ret += c.retries
+            acked += c.clients.sumOf { it.results.size }
+        }
+        println("200 chaos seeds: $sent messages sent, $lost lost, $dup duplicated; $el elections, $sd step-downs, " +
+            "$rep log repairs; $acked client commands acknowledged after $red redirects and $ret timeouts")
+        return
+    }
+    println("== 300 chaos seeds each: 10% loss, 10% duplication, 2-30 ms delays, crashes, partitions")
+    sweep("correct", emptySet(), 1L..300L)
+    for (bug in Bug.entries) sweep(bug.name, setOf(bug), 1L..300L)
+    if (args.firstOrNull() == "long") for (bug in listOf(Bug.FORGET_VOTE, Bug.OLD_TERM_COMMIT)) sweep(bug.name, setOf(bug), 1L..5000L)
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · raft/App.java</figcaption>
+<pre><code class="language-java">package raft;
+
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.IntStream;
+
+public class App {
+    static final Faults CHAOS = new Faults(0.10, 0.10, 2, 30);
+
+    /** 4 s of chaos (crashes, reboots, partitions) on a lossy network. Then the chaos stops: heal, restart, settle for 4 s. */
+    static Cluster chaos(long seed, Set&lt;Bug&gt; bugs) {
+        Cluster c = new Cluster(seed, 5, CHAOS, bugs, 3);
+        c.start();
+        for (long t = 100; t &lt;= 4_000; t += 100) {
+            c.runUntil(t);
+            int victim = c.world.rnd.nextInt(c.n);
+            switch (c.world.rnd.nextInt(6)) {
+                case 0 -&gt; {
+                    if (!c.isUp(victim)) c.restart(victim);
+                    else if (IntStream.range(0, c.n).filter(i -&gt; !c.isUp(i)).count() &lt; 2) c.crash(victim);
+                }
+                case 1 -&gt; { if (!c.isUp(victim)) c.restart(victim); }
+                case 2 -&gt; {
+                    Set&lt;Integer&gt; side = new LinkedHashSet&lt;&gt;();
+                    for (int i = 0; i &lt; c.n; i++) if (c.world.rnd.nextBoolean()) side.add(i);
+                    c.partition(side);
+                }
+                case 3 -&gt; c.heal();
+                case 4 -&gt; {
+                    if (c.isUp(victim)) {                         // a quick reboot, 1-30 ms later
+                        c.crash(victim);
+                        c.world.schedule(1 + c.world.rnd.nextInt(30), () -&gt; { if (!c.isUp(victim)) c.restart(victim); });
+                    }
+                }
+                default -&gt; { }
+            }
+        }
+        for (var client : c.clients) client.active = false;
+        c.world.faults = Faults.reliable();
+        c.heal();
+        for (int id = 0; id &lt; c.n; id++) if (!c.isUp(id)) c.restart(id);
+        c.runUntil(8_000);
+        return c;
+    }
+
+    static Cluster chaos(long seed) { return chaos(seed, Set.of()); }
+
+    /** Exactly once: each client's k-th acknowledged increment must have returned k. */
+    static List&lt;String&gt; exactlyOnce(Cluster c) {
+        List&lt;String&gt; out = new ArrayList&lt;&gt;();
+        for (var client : c.clients) {
+            List&lt;String&gt; expected = IntStream.rangeClosed(1, client.results.size()).mapToObj(Integer::toString).toList();
+            if (!client.results.equals(expected))
+                out.add("Exactly once: client " + client.id + " got " + client.results.subList(0, Math.min(12, client.results.size())));
+        }
+        return out;
+    }
+
+    /** After the chaos stops, every node holds the same log, has committed all of it, and has the same KV data. */
+    static List&lt;String&gt; converged(Cluster c) {
+        Node first = c.nodes.get(0);
+        boolean same = c.nodes.stream().allMatch(nd -&gt; nd.log().equals(first.log())
+            &amp;&amp; nd.commitIndex == first.log().size() &amp;&amp; nd.kv.data.equals(first.kv.data));
+        return same ? List.of() : List.of("Not converged: commit " + c.nodes.stream().map(nd -&gt; nd.commitIndex).toList()
+            + ", log " + c.nodes.stream().map(nd -&gt; nd.log().size()).toList());
+    }
+
+    static List&lt;String&gt; verdict(Cluster c) {
+        List&lt;String&gt; all = new ArrayList&lt;&gt;(c.check.violations);
+        all.addAll(exactlyOnce(c));
+        all.addAll(converged(c));
+        return all;
+    }
+
+    static void sweep(String label, Set&lt;Bug&gt; bugs, long from, long to) {
+        int failed = 0;
+        String first = "";
+        for (long seed = from; seed &lt;= to; seed++) {
+            List&lt;String&gt; v = verdict(chaos(seed, bugs));
+            if (!v.isEmpty()) { failed++; if (first.isEmpty()) first = "first: seed " + seed + ", " + v.get(0); }
+        }
+        System.out.println(String.format("%-20s %5d of %d seeds fail  %s", label, failed, to - from + 1, first));
+    }
+
+    public static void main(String[] args) {
+        String mode = args.length &gt; 0 ? args[0] : "";
+        if (mode.equals("stats")) {
+            long sent = 0, lost = 0, dup = 0, el = 0, sd = 0, rep = 0, red = 0, ret = 0, acked = 0;
+            for (long seed = 1; seed &lt;= 200; seed++) {
+                Cluster c = chaos(seed);
+                sent += c.world.sent; lost += c.world.lost; dup += c.world.duplicated;
+                el += c.elections; sd += c.stepDowns; rep += c.repairs; red += c.redirects; ret += c.retries;
+                acked += c.clients.stream().mapToInt(cl -&gt; cl.results.size()).sum();
+            }
+            System.out.println("200 chaos seeds: " + sent + " messages sent, " + lost + " lost, " + dup + " duplicated; " + el
+                + " elections, " + sd + " step-downs, " + rep + " log repairs; " + acked
+                + " client commands acknowledged after " + red + " redirects and " + ret + " timeouts");
+            return;
+        }
+        System.out.println("== 300 chaos seeds each: 10% loss, 10% duplication, 2-30 ms delays, crashes, partitions");
+        sweep("correct", Set.of(), 1, 300);
+        for (Bug bug : Bug.values()) sweep(bug.name(), Set.of(bug), 1, 300);
+        if (mode.equals("long")) for (Bug bug : List.of(Bug.FORGET_VOTE, Bug.OLD_TERM_COMMIT)) sweep(bug.name(), Set.of(bug), 1, 5000);
+    }
+}</code></pre></figure>
+</div>
+</details>
+
+<details class="solution"><summary>Reference solution: the eleven tests, real output and the red run</summary>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · RaftTest.kt</figcaption>
+<pre><code class="language-kotlin">package raft
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+class RaftTest {
+    companion object {
+        val runs by lazy { (1L..200L).map { chaos(it) } }     // shared: 200 seeded chaos runs, computed once
+    }
+
+    private fun noViolation(property: String) = runs.forEachIndexed { i, c -&gt;
+        val v = c.check.violations.filter { it.startsWith(property) }
+        assertTrue(v.isEmpty(), "seed ${i + 1}: $v")
+    }
+
+    @Test fun `election safety - at most one leader per term, over 200 chaos seeds`() = noViolation("Election Safety")
+
+    @Test fun `log matching - same index and term means identical prefixes, checked every 50 ms`() = noViolation("Log Matching")
+
+    @Test fun `leader completeness - every new leader holds every committed entry`() = noViolation("Leader Completeness")
+
+    @Test fun `state machine safety - no two nodes apply different entries at one index`() = noViolation("State Machine Safety")
+
+    @Test fun `after the chaos stops, every node converges on one log, one commit index and one KV state`() =
+        runs.forEachIndexed { i, c -&gt; assertEquals(emptyList(), converged(c), "seed ${i + 1}") }
+
+    @Test fun `exactly once - each client's k-th acknowledged increment returned k, despite retries and duplicates`() =
+        runs.forEachIndexed { i, c -&gt;
+            assertEquals(emptyList(), exactlyOnce(c), "seed ${i + 1}")
+            assertTrue(c.clients.sumOf { it.results.size } &gt; 0, "seed ${i + 1}: no progress at all")
+        }
+
+    @Test fun `figure 8 - an old-term entry on a majority is not committed until a current-term entry is`() {
+        val terms = listOf(1L, 2L, 4L)                       // S1's log in Figure 8(c): index 1, 2, 3
+        val termAt = { i: Int -&gt; terms[i - 1] }
+        assertEquals(1, majorityCommit(intArrayOf(3, 2, 2, 1, 1), termAt, currentTerm = 4, commitIndex = 1))
+        assertEquals(2, majorityCommit(intArrayOf(3, 2, 2, 1, 1), termAt, 4, 1, anyTerm = true), "the unsafe rule")
+        assertEquals(3, majorityCommit(intArrayOf(3, 3, 3, 1, 1), termAt, 4, 1), "Figure 8(e)")
+    }
+
+    @Test fun `seven nodes holding figure 7's logs converge on one log`() {
+        val figure7 = listOf(
+            listOf(1, 1, 1, 4, 4, 5, 5, 6, 6, 6),            // the leader for term 8
+            listOf(1, 1, 1, 4, 4, 5, 5, 6, 6),               // (a)
+            listOf(1, 1, 1, 4),                              // (b)
+            listOf(1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 6),         // (c)
+            listOf(1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 7, 7),      // (d)
+            listOf(1, 1, 1, 4, 4, 4, 4),                     // (e)
+            listOf(1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3),         // (f)
+        )
+        val c = Cluster(seed = 5, n = 7)
+        for ((id, terms) in figure7.withIndex()) {
+            terms.forEachIndexed { i, t -&gt; c.disks[id].log += Entry(t.toLong(), Command(-1, 0, "put i${i + 1} $t")) }
+            c.disks[id].term = if (id == 0) 8 else terms.last().toLong()
+        }
+        c.start()
+        c.runUntil(3_000)
+        val leader = assertNotNull(c.leader())
+        assertTrue(c.nodes.all { it.log == leader.log &amp;&amp; it.commitIndex == leader.log.size }, "${c.nodes.map { it.log.size }}")
+        assertEquals(emptyList(), c.check.violations)
+    }
+
+    @Test fun `a leader cut off in a minority cannot commit, and its entry is dropped after the heal`() {
+        val c = Cluster(seed = 7)
+        c.start()
+        c.runUntil(1_000)
+        val old = assertNotNull(c.leader())
+        c.partition(setOf(old.id, (0 until c.n).first { it != old.id }))
+        val before = old.commitIndex
+        assertTrue(c.propose(old.id, "put x 3"))           // accepted...
+        c.runUntil(2_000)
+        assertEquals(before, old.commitIndex)               // ...but never committed
+        val fresh = assertNotNull(c.leader())
+        assertTrue(fresh.term &gt; old.term)
+        c.heal()
+        c.runUntil(3_000)
+        assertTrue(c.nodes.none { node -&gt; node.log.any { it.cmd.op == "put x 3" } })
+    }
+
+    @Test fun `a restarted node keeps term, vote and log, and rebuilds its KV by replaying the log`() {
+        val c = Cluster(seed = 2)
+        c.start()
+        c.runUntil(1_000)
+        val leader = assertNotNull(c.leader())
+        for (v in 1..3) c.propose(leader.id, "put x$v $v")
+        c.runUntil(1_500)
+        val f = (0 until c.n).first { it != leader.id }
+        val term = c.disks[f].term
+        val vote = c.disks[f].votedFor
+        val log = c.disks[f].log.toList()
+        c.crash(f)
+        c.restart(f)
+        assertEquals(Triple(term, vote, log), Triple(c.nodes[f].term, c.disks[f].votedFor, c.nodes[f].log))
+        assertEquals(0, c.nodes[f].commitIndex)             // volatile: learned again from the leader
+        assertTrue(c.nodes[f].kv.data.isEmpty())
+        c.runUntil(2_500)
+        assertEquals(mapOf("x1" to 1L, "x2" to 2L, "x3" to 3L), c.nodes[f].kv.data)
+    }
+
+    @Test fun `one seed always replays the same history`() {
+        val a = chaos(3)
+        val b = chaos(3)
+        assertEquals(a.history, b.history)
+        assertEquals(a.world.sent, b.world.sent)
+        assertNotEquals(a.history, chaos(4).history)
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · RaftTest.java</figcaption>
+<pre><code class="language-java">package raft;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.IntToLongFunction;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+class RaftTest {
+    private static List&lt;Cluster&gt; runs;                  // shared: 200 seeded chaos runs, computed once
+
+    private static synchronized List&lt;Cluster&gt; runs() {
+        if (runs == null) {
+            runs = new ArrayList&lt;&gt;();
+            for (long seed = 1; seed &lt;= 200; seed++) runs.add(App.chaos(seed));
+        }
+        return runs;
+    }
+
+    private void noViolation(String property) {
+        for (int i = 0; i &lt; runs().size(); i++) {
+            List&lt;String&gt; v = runs().get(i).check.violations.stream().filter(s -&gt; s.startsWith(property)).toList();
+            assertTrue(v.isEmpty(), "seed " + (i + 1) + ": " + v);
+        }
+    }
+
+    @Test @DisplayName("election safety - at most one leader per term, over 200 chaos seeds")
+    void electionSafety() { noViolation("Election Safety"); }
+
+    @Test @DisplayName("log matching - same index and term means identical prefixes, checked every 50 ms")
+    void logMatching() { noViolation("Log Matching"); }
+
+    @Test @DisplayName("leader completeness - every new leader holds every committed entry")
+    void leaderCompleteness() { noViolation("Leader Completeness"); }
+
+    @Test @DisplayName("state machine safety - no two nodes apply different entries at one index")
+    void stateMachineSafety() { noViolation("State Machine Safety"); }
+
+    @Test @DisplayName("after the chaos stops, every node converges on one log, one commit index and one KV state")
+    void converges() {
+        for (int i = 0; i &lt; runs().size(); i++) assertEquals(List.of(), App.converged(runs().get(i)), "seed " + (i + 1));
+    }
+
+    @Test @DisplayName("exactly once - each client's k-th acknowledged increment returned k, despite retries and duplicates")
+    void exactlyOnce() {
+        for (int i = 0; i &lt; runs().size(); i++) {
+            Cluster c = runs().get(i);
+            assertEquals(List.of(), App.exactlyOnce(c), "seed " + (i + 1));
+            assertTrue(c.clients.stream().mapToInt(cl -&gt; cl.results.size()).sum() &gt; 0, "seed " + (i + 1) + ": no progress at all");
+        }
+    }
+
+    @Test @DisplayName("figure 8 - an old-term entry on a majority is not committed until a current-term entry is")
+    void figure8() {
+        long[] terms = {1, 2, 4};                           // S1's log in Figure 8(c): index 1, 2, 3
+        IntToLongFunction termAt = i -&gt; terms[i - 1];
+        assertEquals(1, Cluster.majorityCommit(new int[] {3, 2, 2, 1, 1}, termAt, 4, 1, false));
+        assertEquals(2, Cluster.majorityCommit(new int[] {3, 2, 2, 1, 1}, termAt, 4, 1, true), "the unsafe rule");
+        assertEquals(3, Cluster.majorityCommit(new int[] {3, 3, 3, 1, 1}, termAt, 4, 1, false), "Figure 8(e)");
+    }
+
+    @Test @DisplayName("seven nodes holding figure 7's logs converge on one log")
+    void figure7() {
+        int[][] figure7 = {
+            {1, 1, 1, 4, 4, 5, 5, 6, 6, 6},                 // the leader for term 8
+            {1, 1, 1, 4, 4, 5, 5, 6, 6},                    // (a)
+            {1, 1, 1, 4},                                   // (b)
+            {1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 6},              // (c)
+            {1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 7, 7},           // (d)
+            {1, 1, 1, 4, 4, 4, 4},                          // (e)
+            {1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3},              // (f)
+        };
+        Cluster c = new Cluster(5, 7);
+        for (int id = 0; id &lt; figure7.length; id++) {
+            int[] terms = figure7[id];
+            for (int i = 0; i &lt; terms.length; i++)
+                c.disks.get(id).log.add(new Entry(terms[i], new Command(-1, 0, "put i" + (i + 1) + " " + terms[i])));
+            c.disks.get(id).term = id == 0 ? 8 : terms[terms.length - 1];
+        }
+        c.start();
+        c.runUntil(3_000);
+        Node leader = c.leader();
+        assertNotNull(leader);
+        assertTrue(c.nodes.stream().allMatch(nd -&gt; nd.log().equals(leader.log()) &amp;&amp; nd.commitIndex == leader.log().size()),
+            c.nodes.stream().map(nd -&gt; nd.log().size()).toList().toString());
+        assertEquals(List.of(), c.check.violations);
+    }
+
+    @Test @DisplayName("a leader cut off in a minority cannot commit, and its entry is dropped after the heal")
+    void minority() {
+        Cluster c = new Cluster(7, 5);
+        c.start();
+        c.runUntil(1_000);
+        Node old = c.leader();
+        assertNotNull(old);
+        int other = old.id == 0 ? 1 : 0;
+        c.partition(Set.of(old.id, other));
+        int before = old.commitIndex;
+        assertTrue(c.propose(old.id, "put x 3"));            // accepted...
+        c.runUntil(2_000);
+        assertEquals(before, old.commitIndex);               // ...but never committed
+        Node fresh = c.leader();
+        assertNotNull(fresh);
+        assertTrue(fresh.term() &gt; old.term());
+        c.heal();
+        c.runUntil(3_000);
+        assertTrue(c.nodes.stream().noneMatch(nd -&gt; nd.log().stream().anyMatch(e -&gt; e.cmd().op().equals("put x 3"))));
+    }
+
+    @Test @DisplayName("a restarted node keeps term, vote and log, and rebuilds its KV by replaying the log")
+    void restart() {
+        Cluster c = new Cluster(2, 5);
+        c.start();
+        c.runUntil(1_000);
+        Node leader = c.leader();
+        assertNotNull(leader);
+        for (int v = 1; v &lt;= 3; v++) c.propose(leader.id, "put x" + v + " " + v);
+        c.runUntil(1_500);
+        int f = leader.id == 0 ? 1 : 0;
+        long term = c.disks.get(f).term;
+        Integer vote = c.disks.get(f).votedFor;
+        List&lt;Entry&gt; log = List.copyOf(c.disks.get(f).log);
+        c.crash(f);
+        c.restart(f);
+        assertEquals(term, c.nodes.get(f).term());
+        assertEquals(vote, c.disks.get(f).votedFor);
+        assertEquals(log, c.nodes.get(f).log());
+        assertEquals(0, c.nodes.get(f).commitIndex);         // volatile: learned again from the leader
+        assertTrue(c.nodes.get(f).kv.data.isEmpty());
+        c.runUntil(2_500);
+        assertEquals(Map.of("x1", 1L, "x2", 2L, "x3", 3L), c.nodes.get(f).kv.data);
+    }
+
+    @Test @DisplayName("one seed always replays the same history")
+    void deterministic() {
+        Cluster a = App.chaos(3), b = App.chaos(3);
+        assertEquals(a.history, b.history);
+        assertEquals(a.world.sent, b.world.sent);
+        assertNotEquals(a.history, App.chaos(4).history);
+    }
+}</code></pre></figure>
+</div>
+<p><code>./gradlew test</code>, 11 green tests in each language, in a few seconds:</p>
+<div class="pair">
+<pre class="out">RaftTest &gt; after the chaos stops, every node converges on one log, one commit index and one KV state() PASSED
+RaftTest &gt; state machine safety - no two nodes apply different entries at one index() PASSED
+RaftTest &gt; log matching - same index and term means identical prefixes, checked every 50 ms() PASSED
+RaftTest &gt; leader completeness - every new leader holds every committed entry() PASSED
+RaftTest &gt; a restarted node keeps term, vote and log, and rebuilds its KV by replaying the log() PASSED
+RaftTest &gt; figure 8 - an old-term entry on a majority is not committed until a current-term entry is() PASSED
+RaftTest &gt; election safety - at most one leader per term, over 200 chaos seeds() PASSED
+RaftTest &gt; a leader cut off in a minority cannot commit, and its entry is dropped after the heal() PASSED
+RaftTest &gt; exactly once - each client's k-th acknowledged increment returned k, despite retries and duplicates() PASSED
+RaftTest &gt; one seed always replays the same history() PASSED
+RaftTest &gt; seven nodes holding figure 7's logs converge on one log() PASSED
+BUILD SUCCESSFUL in 2s</pre>
+<pre class="out">RaftTest &gt; state machine safety - no two nodes apply different entries at one index PASSED
+RaftTest &gt; leader completeness - every new leader holds every committed entry PASSED
+RaftTest &gt; a leader cut off in a minority cannot commit, and its entry is dropped after the heal PASSED
+RaftTest &gt; one seed always replays the same history PASSED
+RaftTest &gt; seven nodes holding figure 7's logs converge on one log PASSED
+RaftTest &gt; figure 8 - an old-term entry on a majority is not committed until a current-term entry is PASSED
+RaftTest &gt; after the chaos stops, every node converges on one log, one commit index and one KV state PASSED
+RaftTest &gt; election safety - at most one leader per term, over 200 chaos seeds PASSED
+RaftTest &gt; a restarted node keeps term, vote and log, and rebuilds its KV by replaying the log PASSED
+RaftTest &gt; exactly once - each client's k-th acknowledged increment returned k, despite retries and duplicates PASSED
+RaftTest &gt; log matching - same index and term means identical prefixes, checked every 50 ms PASSED
+BUILD SUCCESSFUL in 860ms</pre>
+</div>
+<ul>
+  <li><b>Figure 7 as a test.</b> Seven nodes start with the figure's seven logs on disk. Whoever wins the election, every log ends identical to the winner's, and no check fires.</li>
+  <li><b>Figure 8 as a unit test.</b> Random chaos never found it, so the test feeds Figure 8 (c)'s exact <code>matchIndex</code> values to <code>majorityCommit</code> and checks both rules.</li>
+</ul>
+<p><b>The red run.</b> With rule 3 replaced by "delete everything after <code>prevIndex</code>", four tests fail:</p>
+<pre class="err">
+RaftTest &gt; after the chaos stops, every node converges on one log, one commit index and one KV state() FAILED
+    org.opentest4j.AssertionFailedError: seed 102 ==&gt; expected: &lt;[]&gt; but was: &lt;[Not converged: commit [44, 44, 44, 44, 44], log [44, 44, 44, 44, 44]]&gt;
+RaftTest &gt; state machine safety - no two nodes apply different entries at one index() FAILED
+    org.opentest4j.AssertionFailedError: seed 40: [State Machine Safety: n4 applied 10:noop at index 39, another node applied 5:c0#7 add k0 1, State Machine Safety: n1 applied 10:noop at index 39, another node applied 5:c0#7 add k0 1, State Machine Safety: n3
+RaftTest &gt; leader completeness - every new leader holds every committed entry() FAILED
+    org.opentest4j.AssertionFailedError: seed 40: [Leader Completeness: n4, leader of term 10, lacks committed index 39 (5:c0#7 add k0 1)]
+RaftTest &gt; exactly once - each client's k-th acknowledged increment returned k, despite retries and duplicates() FAILED
+    org.opentest4j.AssertionFailedError: seed 49 ==&gt; expected: &lt;[]&gt; but was: &lt;[Exactly once: client 0 got [1, 2, 3, 4, 4, 5, 6, 7, 8, 9, 10, 11]]&gt;
+11 tests completed, 4 failed
+
+BUILD FAILED in 711ms
+4 actionable tasks: 1 executed, 3 up-to-date</pre>
+<p>Seed 40 shows the mechanism. A follower acknowledged index 39, the leader counted it toward a majority and committed it, and then a late, shorter AppendEntries made that follower cut it again. The next leader didn't have it (Leader Completeness), applied a no-op at index 39 where others had applied the increment (State Machine Safety). In seed 49 the same loss made a client see the result <code>4</code> twice (exactly once), and in seed 102 the nodes ended with the same log lengths but different data. Election Safety and Log Matching still passed: a single leader per term and matching prefixes are not enough when a follower quietly forgets what it promised.</p>
+</details>
+<label class="done"><input type="checkbox" class="part-done" data-part="p5"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="1">
+  <p class="q">L56 + E24: a node appends entries with <code>write()</code> but no <code>fsync</code>, then replies success. What can a power cut do?</p>
+  <div class="opts"><button>Nothing, the OS kernel saves it</button><button>Lose an acknowledged entry, breaking commits</button><button>Only slow down the next election</button><button>Corrupt the leader's log, never followers</button></div>
+  <p class="why">The leader counted that acknowledgement toward a majority, perhaps committed and answered a client. If the entry was still in the page cache, the follower comes back without it, the same failure as the red run's forgetful follower, caused by the disk instead of the code.</p>
+  <ol class="whyopts"><li>The page cache is memory. L56 showed that only <code>fsync</code> forces data to the device.</li><li>The leader may have committed on that acknowledgement; after the power cut it no longer exists.</li><li>Elections are the least of it: a committed entry can disappear from the majority that held it.</li><li>Followers are exactly where it hurts, because their acknowledgements decide what is committed.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="2">
+  <p class="q">L43 + E24: a 5-node Raft cluster loses 2 nodes for an hour. What happens to client writes?</p>
+  <div class="opts"><button>They stop until both nodes return</button><button>They continue, but only on followers</button><button>They continue, three form a majority</button><button>They succeed but are never applied</button></div>
+  <p class="why">Commit needs a majority of 5, which is 3. The three survivors elect a leader and commit as usual; the two returning nodes are repaired by AppendEntries when they come back. A third failure would stop writes: that's the availability side of L43's CAP trade-off.</p>
+  <ol class="whyopts"><li>A majority is 3 of 5, and 3 are still up, so nothing needs to wait.</li><li>Followers never accept client writes. The surviving three still elect a leader for that.</li><li>Three of five is a majority, enough to elect a leader and to commit.</li><li>Committed entries are applied on every live node in log order, right away.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="0">
+  <p class="q">L57 + E24: what does a new leader's no-op entry achieve?</p>
+  <div class="opts"><button>It commits older entries without waiting</button><button>It announces the leader to clients</button><button>It resets every follower's election timeout</button><button>It deletes conflicting entries on followers</button></div>
+  <p class="why">Old-term entries can't be committed by counting. A current-term entry can, and committing it commits everything before it, so the no-op lets a leader learn its commit index immediately, without waiting for a client write (§8).</p>
+  <ol class="whyopts"><li>Once the no-op reaches a majority, every earlier entry is committed indirectly.</li><li>Clients learn the leader from redirects, not from log entries.</li><li>Any AppendEntries resets the timeout, including empty heartbeats. The no-op adds nothing there.</li><li>The consistency check and rule 3 repair followers, with or without a no-op.</li></ol>
+</div>
+<div class="quiz" data-id="e-4" data-group="Exit quiz" data-answer="3">
+  <p class="q">L27 + E24: what does a linearizability checker such as Knossos verify about a recorded history?</p>
+  <div class="opts"><button>Every replica stores the same log entries</button><button>No two leaders ever exist at once</button><button>All writes eventually reach every single replica</button><button>Each operation appears atomic, in real-time order</button></div>
+  <p class="why">Linearizability is about what clients observe: some single order of operations, consistent with real time, explains every result. Like L27's memory model it's a promise about ordering, but over whole operations seen from outside.</p>
+  <ol class="whyopts"><li>That's a Raft-internal property. A history checker sees only client calls and results.</li><li>That's Election Safety, a property of the servers, not of what clients observed.</li><li>That's eventual delivery, a much weaker promise with no real-time order at all.</li><li>One sequential order, respecting real time, must explain every result the clients saw.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>List AppendEntries' six arguments and the follower's five receiver rules from memory.</li>
+    <li>Why is one matching (prevIndex, prevTerm) enough to trust everything before it?</li>
+    <li>Draw Figure 8 (a)–(d) as five rows of terms. Where does counting copies go wrong?</li>
+    <li>What goes on disk, and what is rebuilt after a restart? Name the bug if <code>votedFor</code> isn't saved.</li>
+    <li>A client's command is in the log twice. Which component makes it run once, and with what data?</li>
+    <li>Name the four safety properties you checked and one mistake that only a rare seed exposed.</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary source for this elective</b>
+  The Raft paper, <a href="https://raft.github.io/raft.pdf">"In Search of an Understandable Consensus Algorithm (Extended Version)"</a> by Ongaro and Ousterhout: Figure 2 is the specification you implemented, §5.3 and §5.4 are Parts 1 and 2, and §8 covers clients. Keep <a href="https://raft.github.io/">raft.github.io</a>'s visualisation open while you build. For the testing side, Jepsen's <a href="https://jepsen.io/consistency/models/linearizable">consistency models</a> pages and <a href="https://github.com/jepsen-io/knossos">Knossos</a> show how real databases' histories are checked, and Herlihy and Wing's <a href="http://cs.brown.edu/~mph/HerlihyW90/p463-herlihy.pdf">1990 paper</a> defines linearizability itself.
+</div>
+
+<p><b>Reference sheet:</b> <a href="../reference/system-design.html">System Design &amp; Caching</a>.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "why can't the leader commit an old entry it can see on three servers?", "does my receiver need the conflict hint?", "why did my chaos test pass with a bug in it?" or "how would I add snapshots?" are exactly the right kind. Paste a failing seed's history for a second opinion.</p>
+
+<div class="lesson-nav">
+  <a href="0057-time-order-and-agreement.html">← L57 · Time, Order &amp; Agreement</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

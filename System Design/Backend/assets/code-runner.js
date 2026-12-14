@@ -12,8 +12,9 @@ class CodeRunner {
     this.solutionCode = (options.solutionCode || '').trim();
     this.hints = options.hints || [];
     this.testSuite = options.tests || [];
-    this.successMessage = options.successMessage || 'Superb work! Your implementation accurately satisfies the concurrency, rolling window, and accuracy invariants.';
+    this.successMessage = options.successMessage || 'Superb work! Your implementation accurately satisfies all invariants and edge cases.';
     this.storageKey = `coderunner_${this.id}`;
+    this.passStorageKey = `coderunner_${this.id}_passed`;
 
     if (this.container) {
       this.init();
@@ -176,6 +177,9 @@ class CodeRunner {
     resetBtn.addEventListener('click', () => {
       if (confirm('Reset your code to the starting template?')) {
         textarea.value = this.initialCode;
+        localStorage.removeItem(this.passStorageKey);
+        const testCountBadge = this.container.querySelector('.test-badge-count');
+        if (testCountBadge) testCountBadge.innerText = `0/${this.testSuite.length} Passed`;
         this.saveCode();
       }
     });
@@ -199,19 +203,25 @@ class CodeRunner {
     const textarea = this.container.querySelector('.code-textarea');
     const saved = localStorage.getItem(this.storageKey);
     textarea.value = saved !== null ? saved : this.initialCode;
+    if (localStorage.getItem(this.passStorageKey)) {
+      const testCountBadge = this.container.querySelector('.test-badge-count');
+      if (testCountBadge) testCountBadge.innerText = `✓ ${this.testSuite.length}/${this.testSuite.length} Passed`;
+    }
   }
 
-  runTests() {
+  async runTests() {
     const textarea = this.container.querySelector('.code-textarea');
     const userCode = textarea.value;
     const consoleBox = this.container.querySelector('.console-output');
     const testCountBadge = this.container.querySelector('.test-badge-count');
     const logCountBadge = this.container.querySelector('.log-count');
+    const runBtn = this.container.querySelector('.run-btn');
 
     // Switch to tests tab
     this.container.querySelector('[data-tab="tests"]').click();
+    if (runBtn) runBtn.disabled = true;
 
-    // Hijack logs
+    // Hijack logs across both sync and async test execution
     const logs = [];
     const originalLog = console.log;
     const originalError = console.error;
@@ -231,20 +241,21 @@ class CodeRunner {
     const startTime = performance.now();
 
     try {
-      // Execute user code in a scope
+      // Execute user code in an isolated function scope
       const executionFn = new Function(userCode + `\n; return {
         ${this.testSuite.map(t => t.exportSymbol).filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(', ')}
       };`);
 
       const exports = executionFn();
 
-      // Run each test
-      this.testSuite.forEach((test, idx) => {
+      // Run each test sequentially (awaiting async testFns!)
+      for (let idx = 0; idx < this.testSuite.length; idx++) {
+        const test = this.testSuite[idx];
         const card = document.getElementById(`${this.id}_test_${idx}`);
         const statusSpan = card.querySelector('.test-status');
 
         try {
-          test.testFn(exports);
+          await test.testFn(exports);
           card.className = 'test-suite-card test-pass';
           statusSpan.innerHTML = '✓ Passed';
           passedCount++;
@@ -253,7 +264,7 @@ class CodeRunner {
           statusSpan.innerHTML = `✗ Failed: ${err.message}`;
           logs.push(`[TEST FAILURE] Test ${idx + 1} (${test.name}): ${err.message}`);
         }
-      });
+      }
 
     } catch (syntaxErr) {
       this.testSuite.forEach((test, idx) => {
@@ -261,12 +272,13 @@ class CodeRunner {
         card.className = 'test-suite-card test-fail';
         card.querySelector('.test-status').innerHTML = '✗ Syntax / Runtime Error';
       });
-      logs.push('[RUNTIME FATAL] ' + syntaxErr.stack || syntaxErr.message);
+      logs.push('[RUNTIME FATAL] ' + (syntaxErr.stack || syntaxErr.message));
     } finally {
-      // Restore console
+      // Restore console & re-enable button
       console.log = originalLog;
       console.error = originalError;
       console.warn = originalWarn;
+      if (runBtn) runBtn.disabled = false;
     }
 
     const duration = (performance.now() - startTime).toFixed(1);
@@ -281,6 +293,11 @@ class CodeRunner {
 
     const summaryEl = this.container.querySelector('.test-summary');
     if (passedCount === this.testSuite.length) {
+      localStorage.setItem(this.passStorageKey, JSON.stringify({
+        passed: true,
+        total: this.testSuite.length,
+        completedAt: new Date().toISOString()
+      }));
       summaryEl.innerHTML = `
         <div class="callout callout-tip" style="margin: 0;">
           <div class="callout-title">🎉 All ${passedCount} Tests Passing!</div>
@@ -288,6 +305,7 @@ class CodeRunner {
         </div>
       `;
     } else {
+      localStorage.removeItem(this.passStorageKey);
       summaryEl.innerHTML = `
         <div class="callout callout-danger" style="margin: 0;">
           <div class="callout-title">⚠️ ${this.testSuite.length - passedCount} Tests Failing</div>

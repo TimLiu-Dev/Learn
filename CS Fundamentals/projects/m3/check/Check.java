@@ -219,7 +219,9 @@ public class Check {
             Profile, don't guess. Record a flight recording of one run:
               LOGREPORT_OPTS="-XX:StartFlightRecording=filename=rec.jfr,settings=profile" \\
                 build/install/logreport/bin/logreport <the large log>
-              jfr view hot-methods rec.jfr     (or open rec.jfr in IntelliJ: Run > Open Profiler Snapshot)
+              jfr view hot-methods rec.jfr
+              jfr print --stack-depth 10 --events jdk.ExecutionSample rec.jfr | head -40   (who calls it?)
+            or open rec.jfr in IntelliJ (Profiler tool window, Open Snapshot), as in L24.
             Fix the frame at the top, re-measure, and repeat. The large log is in""" + " "
             + "<java.io.tmpdir>/m3-clinic, or make it with: java tools/LogGen.java --out large.log";
 
@@ -227,7 +229,8 @@ public class Check {
             Hint: something keeps every line or every request alive: a list of all lines, a list of all
             records, or a cache that never forgets. Find it with a heap dump:
               LOGREPORT_OPTS="-XX:+HeapDumpOnOutOfMemoryError" JAVA_OPTS=-Xmx64m build/install/logreport/bin/logreport <large log>
-            then open the .hprof file in IntelliJ and sort by retained size.""";
+            then open the .hprof file in IntelliJ (Profiler tool window, Open Snapshot) or Eclipse MAT and look
+            at what retains the most memory, as in L24. Delete the .hprof afterwards: it is as big as the heap.""";
 
     // ---------------------------------------------------------------- baseline
 
@@ -839,17 +842,18 @@ public class Check {
             + "2026-03-02T10:10:00.000Z 10.0.0.10 u0001 GET /iota 200 500 10\n"
             + "2026-03-02T10:11:00.000Z 10.0.0.11 u0002 GET /lambda 200 500 10\n"
             + "2026-03-02T11:00:00.000Z 10.0.0.9 u0004 GET /zeta 200 500 10\n"
-            + "2026-03-02T11:00:00.000Z 10.0.0.9 u0004 GET /alpha 200 500 10\n",
+            + "2026-03-02T11:00:00.000Z 10.0.0.9 u0004 GET /alpha 200 500 10\n"
+            + "2026-03-02T11:30:00.000Z 10.0.0.9 u0005 GET /slow 200 900 10\n",
             "LOG REPORT\n"
-            + "lines          : 14\n"
-            + "parsed         : 14\n"
+            + "lines          : 15\n"
+            + "parsed         : 15\n"
             + "malformed      : 0\n"
             + "first request  : 2026-03-02T10:00:00.000Z\n"
-            + "last request   : 2026-03-02T11:00:00.000Z\n"
-            + "bytes served   : 140\n"
+            + "last request   : 2026-03-02T11:30:00.000Z\n"
+            + "bytes served   : 150\n"
             + "\n"
             + "STATUS CODES\n"
-            + "200        14  100.0%\n"
+            + "200        15  100.0%\n"
             + "\n"
             + "ENDPOINTS\n"
             + " requests    p50    p95    p99    max  endpoint\n"
@@ -864,20 +868,23 @@ public class Check {
             + "        1    500    500    500    500  GET /lambda\n"
             + "        1    500    500    500    500  GET /mid\n"
             + "        1    500    500    500    500  GET /omega\n"
+            + "        1    900    900    900    900  GET /slow\n"
             + "        1    500    500    500    500  GET /theta\n"
             + "\n"
             + "USERS\n"
-            + "distinct users : 4\n"
-            + "sessions       : 4\n"
+            + "distinct users : 5\n"
+            + "sessions       : 5\n"
             + "per user (avg) : 1.00\n"
             + "most sessions  :\n"
             + "  u0001      1\n"
             + "  u0002      1\n"
             + "  u0003      1\n"
             + "  u0004      1\n"
+            + "  u0005      1\n"
             + "\n"
             + "SLOWEST REQUESTS\n"
             + "      ms     line status  request\n"
+            + "     900       15    200  GET /slow\n"
             + "     500        1    200  GET /zeta\n"
             + "     500        2    200  GET /alpha\n"
             + "     500        3    200  GET /mid\n"
@@ -886,8 +893,7 @@ public class Check {
             + "     500        6    200  GET /gamma\n"
             + "     500        7    200  GET /delta\n"
             + "     500        8    200  GET /kappa\n"
-            + "     500        9    200  GET /eta\n"
-            + "     500       10    200  GET /theta\n",
+            + "     500        9    200  GET /eta\n",
             "Equal request counts sort by endpoint name; equal latencies keep file order; equal session counts sort by user name."},
         {"crlf_no_final_newline.log",
             "2026-03-02T10:00:00.000Z 10.0.0.1 u0001 GET /api/orders/1 200 40 100\r\n"

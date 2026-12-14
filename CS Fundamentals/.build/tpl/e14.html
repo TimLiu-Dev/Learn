@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E14 · RPC Beyond REST</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cmds th code, .vs th code { text-transform: none; letter-spacing: 0; }
+</style>
+</head>
+<body data-lesson="e14">
+<main>
+
+<div class="kicker">Elective E14 · Networking &amp; security · take after L32 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>RPC Beyond REST</h1>
+<p class="subtitle">L32 compared REST, gRPC and GraphQL in one table and decoded a single varint. This elective goes underneath all three: the protobuf bytes that make gRPC small and let old and new versions talk, the rules gRPC adds on top (deadlines, status codes, streaming), and what a GraphQL server actually does with a query, including the N+1 trap and the batching that fixes it.</p>
+
+<p class="note"><b>Optional.</b> No core lesson depends on this elective. It assumes L30 (sockets and length-prefixed framing), L31 (HTTP/2 in outline) and L32 (REST, the REST/gRPC/GraphQL comparison, and the optional varint deep dive, which you don't need to have read). No libraries: every encoder, decoder and executor here is written by hand, and every output comes from a real run on JDK 26.0.1 and Kotlin 2.4.20.</p>
+
+<div class="lesson-meta">
+  <span><b>~90–105 min</b> · warm-up + 3 parts + final</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  A mini RPC system of your own over TCP: protobuf-style messages encoded by hand, a deadline on every call, gRPC's status codes, and a compatibility test in which an old client reads a reply from a newer server that added a field, and doesn't break. On the way you'll match protobuf.dev's example bytes exactly, watch a deadline save 300 ms of wasted work, and cut a GraphQL query from 4 database calls to 2.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · The protobuf wire format by hand</a><span class="t">22 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · gRPC semantics without the framework</a><span class="t">18 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · GraphQL execution, N+1 and batching</a><span class="t">22 min</span></li>
+  <li data-part="p4"><a href="#p4">Final exercise: a mini RPC with deadlines and versions</a><span class="t">20 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e14/</code>. The Java examples are single files you run with <code>java File.java</code>.</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L30 and L32</h2><span class="t">~5 min</span></div>
+<div class="warmup">
+  <div class="label">From memory: no peeking</div>
+  <ol>
+    <li>Name two things gRPC gives you that REST over JSON doesn't, and one place gRPC can't easily go. (L32)</li>
+    <li>Write the two calls that read one length-prefixed frame from a <code>DataInputStream</code>. (L30)</li>
+  </ol>
+</div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="1">
+  <p class="q">The protobuf bytes <code>08 96 01</code> start with <code>08</code>. What is that byte? (L32)</p>
+  <div class="opts"><button>The message length in bytes</button><button>Field 1's tag, varint type</button><button>The first byte of 150</button><button>A schema version number field</button></div>
+  <p class="why">A tag is <code>(field_number &lt;&lt; 3) | wire_type</code>, so <code>08</code> is field 1 with wire type 0 (VARINT). The value 150 follows as <code>96 01</code>. Part 1 builds the whole format from this.</p>
+  <ol class="whyopts"><li>A top-level protobuf message carries no length of its own. Framing it is the transport's job.</li><li><code>1 &lt;&lt; 3 | 0</code> is 8: field number 1, wire type VARINT.</li><li>150 is the next two bytes, <code>96 01</code>. One byte can't hold 150 with a continuation bit.</li><li>Protobuf has no version field. Compatibility comes from field numbers, as Part 1 shows.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="3">
+  <p class="q">A protocol sends <code>writeInt(n)</code>, then <code>n</code> bytes. How must the reader read each message? (L30)</p>
+  <div class="opts"><button>Read lines until it finds a newline</button><button>Call read once with a big buffer</button><button>Keep reading until the socket is closed</button><button>Read the int, then exactly n bytes</button></div>
+  <p class="why">TCP is a byte stream, so one <code>read</code> can return part of a message or parts of two. <code>readInt()</code> then <code>readFully</code> of exactly <code>n</code> bytes recovers the boundaries. The final reuses this framing.</p>
+  <ol class="whyopts"><li>That's newline framing, a different protocol. Binary payloads can contain newline bytes anyway.</li><li>A single read returns whatever has arrived: maybe half a message, maybe two.</li><li>Then the connection could carry only one message, and the reader couldn't reply on it.</li><li><code>readInt</code> gives the length, and <code>readFully</code> keeps reading until all of it has arrived.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>The protobuf wire format by hand</h2><span class="t">~22 min</span></div>
+
+<h3>Records: tag, then payload</h3>
+<p>A protobuf message on the wire is just a sequence of records. Field names never travel: "When a message is encoded, each key-value pair is turned into a record consisting of the field number, a wire type and a payload. The wire type tells the parser how big the payload after it is. This allows old parsers to skip over new fields they don't understand" (<a href="https://protobuf.dev/programming-guides/encoding/">Protocol Buffers: Encoding</a>). The tag is a varint, <code>(field_number &lt;&lt; 3) | wire_type</code>, and there are six wire types, of which four are in use today:</p>
+<table class="cmds">
+  <tr><th>ID</th><th>Name</th><th>Used for</th><th>Payload</th></tr>
+  <tr><td>0</td><td>VARINT</td><td>int32, int64, uint32, uint64, sint32, sint64, bool, enum</td><td>one varint</td></tr>
+  <tr><td>1</td><td>I64</td><td>fixed64, sfixed64, double</td><td>exactly 8 bytes</td></tr>
+  <tr><td>2</td><td>LEN</td><td>string, bytes, embedded messages, packed repeated fields</td><td>a varint length, then that many bytes</td></tr>
+  <tr><td>5</td><td>I32</td><td>fixed32, sfixed32, float</td><td>exactly 4 bytes</td></tr>
+</table>
+<p>(IDs 3 and 4, SGROUP and EGROUP, are listed as "deprecated".) A <dfn>varint</dfn> stores 7 bits per byte, low bits first, with the top bit meaning "another byte follows", so values below 128 take one byte. Three consequences worth knowing:</p>
+<ul>
+  <li><b>Small field numbers are cheaper.</b> "Field numbers in the range 1 through 15 take one byte to encode. Field numbers in the range 16 through 2047 take two bytes" (<a href="https://protobuf.dev/programming-guides/proto3/#assigning">proto3 guide</a>). Give the most frequent fields 1–15.</li>
+  <li><b>Negative <code>int32</code>s are expensive.</b> They're sign-extended to 64 bits, so "all ten bytes must be used". <code>sint32</code> fixes it with <dfn>ZigZag</dfn>: "Positive integers p are encoded as 2 * p (the even numbers), while negative integers n are encoded as 2 * |n| - 1 (the odd numbers)", computed as <code>(n &lt;&lt; 1) ^ (n &gt;&gt; 31)</code>.</li>
+  <li><b>A nested message is just bytes in a LEN record</b>, encoded "exactly the same way as strings are encoded". So is a packed repeated field: one LEN record holding every element back to back.</li>
+</ul>
+<p>Here is a writer and a reader in about 60 lines, checked against the examples on the protobuf.dev encoding page:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Proto.kt</figcaption>
+<!--CODE:e14/Proto.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Proto.java</figcaption>
+<!--CODE:e14/Proto.java--></figure>
+</div>
+<pre class="out">Test1 { a: 150 }                  08 96 01                             = protobuf.dev
+Test2 { b: "testing" }            12 07 74 65 73 74 69 6e 67           = protobuf.dev
+Test3 { c: { a: 150 } }           1a 03 08 96 01                       = protobuf.dev
+Test4 { d: "hello", e: [1,2,3] }  22 05 68 65 6c 6c 6f 2a 03 01 02 03  = protobuf.dev
+int32  -2 -> fe ff ff ff ff ff ff ff ff 01
+sint32 -2 -> 08 03   (tag 08, then ZigZag(-2) = 3)
+v2 bytes: 08 07 12 04 44 75 6e 65 18 ad 0f
+  v1 reader: id = 7
+  v1 reader: title = Dune
+  v1 reader: unknown field 3 (wire type 0), kept, value 1965</pre>
+<p>(Both languages print exactly this.) All four messages match the bytes printed in the docs, byte for byte. Read them:</p>
+<ul>
+  <li><b><code>12 07 …</code></b>: <code>0x12</code> is <code>2 &lt;&lt; 3 | 2</code>, field 2, LEN. Then the length 7, then the UTF-8 bytes of "testing".</li>
+  <li><b><code>1a 03 [08 96 01]</code></b>: field 3, LEN, length 3, and the three bytes inside are Test1, unchanged. Nesting costs two bytes.</li>
+  <li><b><code>2a 03 01 02 03</code></b>: the repeated field 5 is packed, so <code>[1, 2, 3]</code> costs one tag and one length, not three tags.</li>
+  <li><b>−2 as <code>int32</code> is ten bytes; as <code>sint32</code> it's one</b> (after the tag). The docs' table agrees: −2 ZigZags to 3. Choose <code>sint32</code> for fields that are often negative.</li>
+  <li><b>The last four lines are backward compatibility.</b> A v2 writer added field 3 (<code>18 ad 0f</code>: tag 3/VARINT, then 1965). The v1 reader has never heard of field 3, but the wire type says "a varint", so it reads past it and carries on.</li>
+</ul>
+
+<h3>Schema evolution: the rules</h3>
+<p>Because records are identified only by number and wire type, evolving a schema comes down to a few rules from the <a href="https://protobuf.dev/programming-guides/proto3/#updating">proto3 guide</a>:</p>
+<ul>
+  <li><b>Adding fields is safe.</b> "Messages created by your new code can be parsed by your old code: old binaries simply ignore the new field when parsing." Going the other way, a field the old writer never set reads as its default (0, "", false).</li>
+  <li><b>Unknown fields survive.</b> "Proto3 messages preserve unknown fields and include them during parsing and in the serialized output." So a v1 service that reads a v2 message and passes it on doesn't strip the v2 data.</li>
+  <li><b>Removing a field is safe, but its number is gone forever.</b> "Field numbers should never be reused." Mark it <code>reserved</code>, because "Reusing a field number makes decoding wire-format messages ambiguous", and the consequences listed include "Leaked PII/SPII" and "Data corruption". Changing a field's number counts as deleting it and adding a new one.</li>
+</ul>
+<p class="callout"><b>Bridge.</b> This is why Android apps can talk to a backend that deploys every day: an app version from six months ago still parses today's responses. JSON has the same property only if every client ignores unknown keys, which is a library setting (L32's "when the JSON doesn't match"), not a guarantee of the format.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li>A local function, <code>fun readVarint()</code> inside <code>read</code>, can update the enclosing <code>var pos</code>. Java lambdas and local classes can't assign captured locals, so the Java version passes an <code>int[] pos</code> around: a one-element array as a mutable box.</li>
+    <li><code>buildList { }</code> and <code>when</code> as an expression build the record list. Default and named arguments (<code>Field(number, wt, bytes = take(8))</code>) replace Java's record constructor with <code>null</code> placeholders.</li>
+    <li>The bit fiddling is identical, just spelled <code>shl</code>, <code>ushr</code>, <code>and</code>, <code>or</code>. Both languages need <code>and 0xFF</code> on every byte, because the JVM's <code>byte</code> is signed in both.</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: evolve a schema three ways</div>
+  <p>Write a v1 reader for <code>Book { uint32 id = 1; string title = 2; }</code> that returns the proto3 defaults for missing fields and skips unknown ones. Feed it three byte strings, built with your own writer: (1) from an old writer that never set the title, (2) from v2, which added <code>uint32 year = 3</code>, (3) from a v3 that deleted <code>title</code> and reused number 2 for <code>string isbn = 2</code>. Predict each result before running.</p>
+  <details class="solution"><summary>Reference solutions and output</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · Ex1.kt</figcaption>
+<!--CODE:e14/Ex1.kt--></figure>
+      <figure class="java"><figcaption>JAVA · Ex1.java</figcaption>
+<!--CODE:e14/Ex1.java--></figure>
+    </div>
+<pre class="out">field missing     -> {id=7, title=}
+field added (3)   -> {id=7, title=Dune}
+number 2 reused   -> {id=7, title=978-0441013593}</pre>
+    <p>The first two are the safe changes. The third is the danger the guide describes: same number, same wire type, so nothing fails. The old reader confidently shows an ISBN as the book's title, and nothing in the bytes can tell it otherwise. That's why deleted numbers go into <code>reserved</code>.</p>
+  </details>
+</div>
+
+<!--PRACTICE:e14/practice/p1-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1 · Protobuf wire format" data-answer="2">
+  <p class="q">An old binary parses a message containing a field number it has never seen. What lets it continue?</p>
+  <div class="opts"><button>A schema hash in every message</button><button>The field's name in the record</button><button>The wire type in the tag</button><button>A length prefix on every record</button></div>
+  <p class="why">"The wire type tells the parser how big the payload after it is. This allows old parsers to skip over new fields they don't understand" (protobuf.dev Encoding).</p>
+  <ol class="whyopts"><li>Protobuf sends no schema information at all. Both sides must already agree on the <code>.proto</code>.</li><li>Names never travel. Only the number and the wire type do.</li><li>From the wire type alone it knows whether to skip a varint, 8 bytes, 4 bytes or a length-prefixed block.</li><li>Only LEN records have a length. Varints and fixed-size values don't need one.</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1 · Protobuf wire format" data-answer="0">
+  <p class="q">You delete <code>string title = 2</code> from a message. What should you do with the number 2?</p>
+  <div class="opts"><button>Reserve it so it's never reused</button><button>Give it to the next field</button><button>Renumber other fields to close it</button><button>Nothing, numbers don't reach the wire</button></div>
+  <p class="why">"Field numbers should never be reused." Old data and old clients still use 2 to mean a title, and a new field 2 of the same wire type would be silently misread (Ex1's last line). Renumbering is worse still: every field changes meaning.</p>
+  <ol class="whyopts"><li>A <code>reserved</code> entry makes the compiler reject any future reuse.</li><li>Old readers would decode the new field as a title: silent data corruption.</li><li>Changing a number counts as deleting the field and adding a new one, for every field you touch.</li><li>Numbers are exactly what reaches the wire. Names are what stays behind.</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1 · Protobuf wire format" data-answer="3">
+  <div class="q"><p>Kotlin. Field 16 holds a string. What does this print?</p>
+<!--CODE:e14/cq/Tag.kt--></div>
+  <div class="opts"><button><code>18</code> then <code>1 byte</code></button><button><code>130</code> then <code>1 byte</code></button><button><code>18</code> then <code>2 bytes</code></button><button><code>130</code> then <code>2 bytes</code></button></div>
+  <p class="why"><code>16 shl 3</code> is 128, <code>or 2</code> makes 130. A varint byte holds 7 bits, so anything from 128 up needs a second byte. That's the docs' rule: field numbers 16 to 2047 cost two bytes of tag.</p>
+  <ol class="whyopts"><li>18 is <code>16 + 2</code>: adding instead of shifting. The number must move left by 3 bits first.</li><li>The value is right, but 130 is above 127, so it needs a continuation byte.</li><li>18 would fit in one byte. It's the wrong value: the field number is shifted, not added.</li><li>128 + 2 = 130, and 130 needs two 7-bit varint bytes.</li></ol>
+</div>
+<div class="quiz" data-id="p1-4" data-group="Part 1 · Protobuf wire format" data-answer="1">
+  <div class="q"><p>Java. ZigZag for a <code>sint32</code>. What does this print?</p>
+<!--CODE:e14/cq/ZigZag.java--></div>
+  <div class="opts"><button>Prints 6</button><button>Prints 5</button><button>Prints -6</button><button>Prints 3</button></div>
+  <p class="why"><code>-3 &lt;&lt; 1</code> is -6, and <code>-3 &gt;&gt; 31</code> is -1 (all ones). <code>-6 ^ -1</code> flips every bit, giving 5. That matches the rule "negative integers n are encoded as 2 * |n| - 1": 2 × 3 − 1 = 5.</p>
+  <ol class="whyopts"><li>6 would be ZigZag(+3), an even number. Negatives map to odd numbers.</li><li>2 × 3 − 1 = 5: negatives become the odd numbers.</li><li>That's only the left shift. XOR with the all-ones sign mask flips it to 5.</li><li>3 is the original magnitude. ZigZag doubles it and then subtracts one.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>gRPC semantics without the framework</h2><span class="t">~18 min</span></div>
+
+<h3>What a gRPC call is on the wire</h3>
+<p>gRPC is protobuf messages plus a small set of rules, carried over HTTP/2. The <a href="https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md">gRPC over HTTP2</a> spec defines it in a grammar a page long:</p>
+<ul>
+  <li><b>A call is one HTTP/2 stream</b> (E13 Part 3): request headers (<code>:path</code> is <code>/Service/Method</code>), then any number of messages, then the end of the stream.</li>
+  <li><b>Each message is framed like L30's protocol</b>, plus one byte: "Length-Prefixed-Message → Compressed-Flag Message-Length Message", where the flag is "encoded as 1 byte unsigned integer" and the length is "encoded as 4 byte unsigned integer (big endian)".</li>
+  <li><b>The outcome comes last, in trailers</b>: <code>grpc-status</code> and <code>grpc-message</code>. "Status must be sent in Trailers even if the status code is OK." gRPC's spec is written for HTTP/2 because it relies on both: trailers at the end of every stream, and many concurrent streams on one connection. A failed call still gets HTTP <code>:status 200</code>; the spec warns that "a gRPC error response, which uses status 200 (OK)" would look successful to a non-gRPC client.</li>
+  <li><b>Metadata</b> is "information about a particular RPC call (such as authentication details) in the form of a list of key-value pairs" (<a href="https://grpc.io/docs/what-is-grpc/core-concepts/">core concepts</a>), sent as HTTP/2 headers. Binary values go in keys ending in <code>-bin</code>, base64-encoded.</li>
+</ul>
+<p>Streams also give gRPC its four kinds of method (core concepts): <b>unary</b> ("a single request … a single response back, just like a normal function call"), <b>server streaming</b>, <b>client streaming</b>, and <b>bidirectional streaming</b>, where "the two streams operate independently". In a <code>.proto</code> the difference is just the word <code>stream</code>: <code>rpc LotsOfReplies(HelloRequest) returns (stream HelloResponse);</code>.</p>
+
+<h3>Deadlines, and passing them on</h3>
+<p>"A deadline is used to specify a point in time past which a client is unwilling to wait for a response from a server", while "a timeout is the max duration of time that the call can take" (<a href="https://grpc.io/docs/guides/deadlines/">gRPC: Deadlines</a>). The guide is blunt about the default: "By default, gRPC does not set a deadline which means it is possible for a client to end up waiting for a response effectively forever" (L30's timeouts, again). The subtle part is a chain of services. If each hop picks its own timeout, the downstream services keep working long after the original caller has given up. With <dfn>deadline propagation</dfn>, each hop passes on what's left. Since clocks differ between machines (L57), "gRPC converts the deadline to a timeout from which the already elapsed time is already deducted", sent as the <code>grpc-timeout</code> header: a positive integer "of at most 8 digits" plus a unit, <code>H M S m u n</code>. In Java and Go the guide says propagation is "enabled by default". Here is the difference, simulated in virtual time:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Deadlines.kt</figcaption>
+<!--CODE:e14/Deadlines.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Deadlines.java</figcaption>
+<!--CODE:e14/Deadlines.java--></figure>
+</div>
+<pre class="out">Per-hop timeouts:
+  A: worked    0- 200, calls B with grpc-timeout: 1000m
+  B: worked  200- 500, calls C with grpc-timeout: 1000m
+  C: worked  500-1300 -> OK
+  B: got OK from C at 1300, replies
+  A: gave up on B at 1200 -> DEADLINE_EXCEEDED
+  client: DEADLINE_EXCEEDED at 1000 (gave up); servers busy until 1300, 300 ms after the client stopped waiting
+Propagated deadline:
+  A: worked    0- 200, calls B with grpc-timeout: 800m
+  B: worked  200- 500, calls C with grpc-timeout: 500m
+  C: started at  500, deadline hit at 1000 -> DEADLINE_EXCEEDED, stops work
+  B: got DEADLINE_EXCEEDED from C at 1000, replies
+  A: got DEADLINE_EXCEEDED from B at 1000, replies
+  client: DEADLINE_EXCEEDED at 1000; servers busy until 1000, 0 ms after the client stopped waiting</pre>
+<p>(Both languages print exactly this. Lines appear in call order, so in the first run B's reply at 1300 is printed before A's give-up at 1200.) The client fails at 1000 ms either way: no algorithm makes C faster. The difference is waste. With per-hop timeouts, C finishes work nobody will read, B delivers a reply to a caller that has left, and A answers a client that has gone. With propagation, everyone stops at 1000. The server half matters too: the guide says the server application "is responsible for stopping any activity it has spawned", so long-running handlers should check their deadline, as C does here.</p>
+
+<h3>Status codes, and which ones to retry</h3>
+<p>gRPC doesn't use HTTP status codes for outcomes. It has its own 17, from <code>OK 0</code> to <code>UNAUTHENTICATED 16</code> (<a href="https://grpc.io/docs/guides/status-codes/">gRPC: Status codes</a>). The ones you'll use most, with the docs' wording:</p>
+<table class="cmds">
+  <tr><th>Code</th><th>Meaning</th><th>Retry?</th></tr>
+  <tr><td><code>INVALID_ARGUMENT 3</code></td><td>"arguments that are problematic regardless of the state of the system"</td><td>no: the same request fails again</td></tr>
+  <tr><td><code>DEADLINE_EXCEEDED 4</code></td><td>"The deadline expired before the operation could complete"; for writes, it "may be returned even if the operation has completed successfully"</td><td>only if idempotent (L32)</td></tr>
+  <tr><td><code>NOT_FOUND 5</code></td><td>"Some requested entity … was not found"</td><td>no</td></tr>
+  <tr><td><code>UNIMPLEMENTED 12</code></td><td>"The operation is not implemented or is not supported/enabled in this service"</td><td>no</td></tr>
+  <tr><td><code>INTERNAL 13</code></td><td>"some invariants expected by the underlying system have been broken"</td><td>no</td></tr>
+  <tr><td><code>UNAVAILABLE 14</code></td><td>"most likely a transient condition, which can be corrected by retrying with a backoff. Note that it is not always safe to retry non-idempotent operations"</td><td>yes, with backoff, inside the deadline</td></tr>
+</table>
+<p>The docs also say when to pick between three close cousins: "Use UNAVAILABLE if the client can retry just the failing call", ABORTED "if the client should retry at a higher level", and FAILED_PRECONDITION "if the client should not retry until the system state has been explicitly fixed".</p>
+
+<h3>When not to use gRPC</h3>
+<p>L32's table still holds: browsers can't drive raw HTTP/2 frames, so a web client needs <b>gRPC-Web</b> and a translating proxy such as Envoy (<a href="https://grpc.io/docs/platforms/web/basics/">gRPC-Web basics</a>), or a library like <b>Connect</b>, whose servers "support three protocols: gRPC, gRPC-Web, and Connect's own protocol", the last a "straightforward HTTP-based protocol that works over HTTP/1.1, HTTP/2, and HTTP/3" (<a href="https://connectrpc.com/docs/introduction/">Connect</a>). Skip gRPC for public APIs whose callers want <code>curl</code> and JSON, for anything that should sit behind ordinary HTTP caches, and for small systems where generated code and a <code>.proto</code> toolchain cost more than they save.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> Honestly, very little in this part: the simulation is plain arithmetic, and both versions have the same shape. Kotlin's <code>data class Reply</code> and Java's <code>record Reply</code> are equivalent here; <code>maxOf</code> and <code>String.format</code>-style <code>"…".format()</code> mirror <code>Math.max</code> and <code>printf</code>. Where Kotlin helps a real gRPC service is coroutines: in the <a href="https://grpc.io/docs/languages/kotlin/basics/">gRPC Kotlin tutorial</a>, a unary method is an <code>override suspend fun</code> and streaming methods take and return <code>Flow</code>s (L29), so a cancelled call can cancel its coroutine.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: retries that respect the deadline</div>
+  <p>In virtual time, each attempt takes 50 ms. Retry only <code>UNAVAILABLE</code>, with a backoff that starts at 100 ms and doubles, and never start an attempt that couldn't finish before the deadline. Run a server that answers UNAVAILABLE, UNAVAILABLE, OK with a 1000 ms and a 300 ms deadline, and a server that answers NOT_FOUND.</p>
+  <details class="solution"><summary>Reference solutions and output</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · Ex2.kt</figcaption>
+<!--CODE:e14/Ex2.kt--></figure>
+      <figure class="java"><figcaption>JAVA · Ex2.java</figcaption>
+<!--CODE:e14/Ex2.java--></figure>
+    </div>
+<pre class="out">flaky server (deadline 1000 ms):
+  attempt 1 ends at  50 ms: UNAVAILABLE
+  attempt 2 ends at 200 ms: UNAVAILABLE
+  attempt 3 ends at 450 ms: OK
+  -> OK
+flaky server (deadline 300 ms):
+  attempt 1 ends at  50 ms: UNAVAILABLE
+  attempt 2 ends at 200 ms: UNAVAILABLE
+  -> UNAVAILABLE: no time for another attempt (next would end at 450 ms)
+missing book (deadline 1000 ms):
+  attempt 1 ends at  50 ms: NOT_FOUND
+  -> NOT_FOUND</pre>
+    <p>The deadline is the retry budget: with 300 ms, a third attempt can't fit, so the client stops early and honestly instead of overrunning. <code>NOT_FOUND</code> is never retried: asking again changes nothing. Real gRPC libraries can do this for you through a retry policy in the service config, and production retry code adds random jitter to the backoff so that many clients don't retry in lockstep (L43 comes back to this).</p>
+  </details>
+</div>
+
+<!--PRACTICE:e14/practice/p2-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2 · gRPC semantics" data-answer="2">
+  <p class="q">Service A got a call with 800 ms left and spends 300 ms before calling B. What should A send B?</p>
+  <div class="opts"><button>A fresh timeout of 1000 ms</button><button>The client's absolute deadline as timestamp</button><button>A timeout of about 500 ms</button><button>No timeout, so B can finish</button></div>
+  <p class="why">Propagation passes on what's left: 800 − 300 = 500 ms, as a relative <code>grpc-timeout</code> so that clock differences between machines don't matter.</p>
+  <ol class="whyopts"><li>A fresh timeout outlives the client: B and anything after it keep working for nobody.</li><li>gRPC sends a relative timeout because two servers' clocks may disagree.</li><li>500 ms is exactly the client's remaining budget, minus what A already used.</li><li>Without a timeout, B could wait forever. That's the default the guide warns about.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2 · gRPC semantics" data-answer="0">
+  <p class="q">Which status code tells a client that retrying the same call, after a backoff, may succeed?</p>
+  <div class="opts"><button><code>UNAVAILABLE</code></button><button><code>INVALID_ARGUMENT</code></button><button><code>NOT_FOUND</code></button><button><code>FAILED_PRECONDITION</code></button></div>
+  <p class="why">"Use UNAVAILABLE if the client can retry just the failing call" (gRPC status codes), still only for idempotent operations.</p>
+  <ol class="whyopts"><li>A transient condition that "can be corrected by retrying with a backoff".</li><li>The arguments are wrong "regardless of the state of the system", so a retry fails the same way.</li><li>The entity isn't there. Asking again won't create it.</li><li>The docs say: don't retry "until the system state has been explicitly fixed".</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2 · gRPC semantics" data-answer="3">
+  <div class="q"><p>Java. Each hop passes on the remaining time. What does this print?</p>
+<!--CODE:e14/cq/Remaining.java--></div>
+  <div class="opts"><button><code>A=1000 B=700 C=400</code></button><button><code>A=1000 B=1000 C=1000</code></button><button><code>A=700 B=700 C=700</code></button><button><code>A=700 B=400 C=100</code></button></div>
+  <p class="why"><code>now</code> grows by 300 before each send, so the hops see 1000 − 300, 1000 − 600 and 1000 − 900. The budget shrinks as the call travels.</p>
+  <ol class="whyopts"><li>That subtracts before adding: the code adds 300 to <code>now</code> before it computes the remainder.</li><li>That's per-hop timeouts: a fresh budget at every hop, which the code doesn't do.</li><li>That would need <code>now</code> to reset at each hop. It keeps accumulating.</li><li>300, 600 and 900 ms have passed at the three sends.</li></ol>
+</div>
+<div class="quiz" data-id="p2-4" data-group="Part 2 · gRPC semantics" data-answer="1">
+  <p class="q">Where does a gRPC server put the call's final status, even when it's OK?</p>
+  <div class="opts"><button>In the HTTP status line</button><button>In trailers after the messages</button><button>In the first response message</button><button>In a separate follow-up call</button></div>
+  <p class="why">"Status must be sent in Trailers even if the status code is OK" (gRPC over HTTP2). A streaming call only knows its outcome at the end, which is why trailers, and so HTTP/2, matter.</p>
+  <ol class="whyopts"><li>The HTTP status is <code>200</code> even for failed calls. The gRPC outcome lives elsewhere.</li><li><code>grpc-status</code> and <code>grpc-message</code> come in trailers, after the last message.</li><li>Messages carry application data only. A call may also fail before sending any.</li><li>The status belongs to the same stream. No second call is involved.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>GraphQL execution, N+1 and batching</h2><span class="t">~22 min</span></div>
+
+<h3>Resolvers, all the way down</h3>
+<p>A GraphQL server is surprisingly small at its core. "Each field on each type is backed by a resolver function that is written by the GraphQL server developer. When a field is executed, the corresponding resolver is called to produce the next value. If a field produces a scalar value like a string or number, then the execution completes. However, if a field produces an object value then the query will contain another selection of fields that apply to that object" (<a href="https://graphql.org/learn/execution/">GraphQL: Execution</a>). So executing <code>{ books { title author { name } } }</code> means: call <code>Query.books</code>, then for each book call <code>Book.title</code> and <code>Book.author</code>, then for each author call <code>Author.name</code>.</p>
+<p>That clean design has a cost graphql.org names directly: "a naive GraphQL service could be very 'chatty' or repeatedly load data from your databases". One query for the list, then one per item: <dfn>N+1</dfn>. The standard fix is "a batching technique, where multiple requests for data from a backend are collected over a short period and then dispatched in a single request … by using a tool like Facebook's DataLoader" (<a href="https://graphql.org/learn/performance/">GraphQL: Performance</a>). DataLoader's own README describes the trick: it "will coalesce all individual loads which occur within a single frame of execution (a single tick of the event loop) and then call your batch function with all requested keys" (<a href="https://github.com/graphql/dataloader">graphql/dataloader</a>).</p>
+<p>Here is all of it, with no library: a parser for names and braces, a breadth-first executor that resolves one level at a time, a fake database that records its SQL, and a <code>DataLoader</code> whose "tick" is one level of the query:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Gql.kt</figcaption>
+<!--CODE:e14/Gql.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Gql.java</figcaption>
+<!--CODE:e14/Gql.java--></figure>
+</div>
+<pre class="out">naive resolvers: 4 queries
+  SELECT * FROM books
+  SELECT * FROM authors WHERE id = 1
+  SELECT * FROM authors WHERE id = 2
+  SELECT * FROM authors WHERE id = 1
+with a DataLoader: 2 queries
+  SELECT * FROM books
+  SELECT * FROM authors WHERE id IN (1, 2)
+same result: true
+{"books":[{"title":"A Wizard of Earthsea","author":{"name":"Ursula K. Le Guin"}},{"title":"Dune","author":{"name":"Frank Herbert"}},{"title":"The Dispossessed","author":{"name":"Ursula K. Le Guin"}}]}
+depth 3: allowed
+depth 6: rejected before execution (limit 4)</pre>
+<p>(Both languages print exactly this.) What changed between the two runs is <em>one resolver</em>:</p>
+<ul>
+  <li><b>Naive</b>: <code>Book.author</code> queries the database directly. Three books, three author queries, and author 1 is fetched twice. With 100 books, that's 101 queries for one screen. L34 shows the same shape in SQL.</li>
+  <li><b>Batched</b>: <code>Book.author</code> only calls <code>loader.load(id)</code>, which records the key and returns a promise (<code>Later</code>). The executor resolves a whole level first, calls <code>dispatch()</code> once ("end of the tick"), and only then reads the values. The <code>LinkedHashSet</code> queue removes the duplicate, so it's one <code>IN (1, 2)</code> query, whatever the number of books.</li>
+  <li><b>Breadth-first is what makes batching possible.</b> A depth-first executor would need the first author before it even looked at the second book. Real servers get the same effect from asynchronous resolvers and an event loop; the shape is the same.</li>
+</ul>
+
+<h3>Query cost limits</h3>
+<p>Batching makes each level cheap, but a client chooses the levels. "It's a good idea to limit the maximum depth of fields that a single operation can have", and "since nesting list fields can result in exponential increases to the amount of data returned, it's recommended to apply a separate smaller limit to how deeply lists can be nested" (<a href="https://graphql.org/learn/security/">GraphQL: Security</a>). The last line above rejects a six-level <code>books → author → books → …</code> query before a single resolver runs. A depth limit is blunt, though: a shallow query over two big lists can still be enormous. <dfn>Query complexity analysis</dfn> gives each field a weight and multiplies by list sizes; "If the combination of fields included in a request exceeds a maximum allowable cost per request, you may choose to reject the request outright". That's this part's practice.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li>Resolvers are lambdas in a <code>Map&lt;String, (Any) -&gt; Any?&gt;</code>, and <code>common + ("Book.author" to { … })</code> builds a new map with one resolver swapped. Java needs a mutable <code>HashMap</code> copy and a <code>put</code>.</li>
+    <li><code>t.parent::class.simpleName</code> and a <code>when</code> with <code>is</code> checks shape results; Java uses <code>getClass().getSimpleName()</code> and pattern-matching <code>instanceof</code> (JEP 394), which reads almost the same.</li>
+    <li><code>joinToString(",", "{", "}")</code> builds the JSON in one call per level, where Java uses <code>Collectors.joining</code>. The executor's logic is identical in both.</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: a second list, a second loader</div>
+  <p>Add <code>Review(book, stars)</code> data and a <code>Book.reviews</code> list field. Write a naive resolver and a batched one with its own <code>DataLoader</code> keyed by title, then run <code>{ books { title author { name } reviews { stars } } }</code> both ways. How many queries does each make? Do the two loaders need separate ticks?</p>
+  <details class="solution"><summary>Reference solutions and output</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · Ex3.kt</figcaption>
+<!--CODE:e14/Ex3.kt--></figure>
+      <figure class="java"><figcaption>JAVA · Ex3.java</figcaption>
+<!--CODE:e14/Ex3.java--></figure>
+    </div>
+<pre class="out">naive resolvers: 7 queries
+with two DataLoaders: 3 queries
+  SELECT * FROM books
+  SELECT * FROM authors WHERE id IN (1, 2)
+  SELECT * FROM reviews WHERE book IN ('A Wizard of Earthsea', 'Dune', 'The Dispossessed')
+same result: true
+{"books":[{"title":"A Wizard of Earthsea","author":{"name":"Ursula K. Le Guin"},"reviews":[]},{"title":"Dune","author":{"name":"Frank Herbert"},"reviews":[{"stars":5},{"stars":4}]},{"title":"The Dispossessed","author":{"name":"Ursula K. Le Guin"},"reviews":[{"stars":5}]}]}</pre>
+    <p>Naive: 1 + 3 + 3 = 7, growing as 2N + 1. Batched: 3, one per level-and-loader, whatever N is. Both loaders fill up during the same level and dispatch at the same tick. Note that the batch function must return an empty list for a book with no reviews, or the resolver gets <code>null</code> instead of <code>[]</code>.</p>
+  </details>
+</div>
+
+<!--PRACTICE:e14/practice/p3-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3 · GraphQL execution" data-answer="1">
+  <p class="q">A query lists 50 posts, each with its author, and every resolver hits the database directly. How many queries run?</p>
+  <div class="opts"><button>Exactly one, as a SQL join</button><button>51: one, then one per post</button><button>Two: the posts, then all authors</button><button>50: one per post, nothing else</button></div>
+  <p class="why">One query for the list, then <code>Post.author</code> runs once per post: N+1 = 51. Batching brings it down to two.</p>
+  <ol class="whyopts"><li>Resolvers run independently, so nothing builds a join unless you write one.</li><li>The list costs one query and each of the 50 author resolvers costs another.</li><li>That's the batched result, with a DataLoader collecting the author keys.</li><li>The list itself needs a query too: that's the "+1".</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3 · GraphQL execution" data-answer="3">
+  <p class="q">What does a DataLoader's <code>load(key)</code> do the moment a resolver calls it?</p>
+  <div class="opts"><button>Runs a query for that key</button><button>Blocks until the whole batch completes</button><button>Clears the cache for that key</button><button>Records the key, returns a promise</button></div>
+  <p class="why">Loads are collected during the tick and fetched in one batch at the end; the promise is fulfilled after <code>dispatch</code> (in <code>Gql</code>, <code>Later.get()</code>).</p>
+  <ol class="whyopts"><li>Querying per key would be the N+1 problem all over again.</li><li>Blocking would stop the other resolvers from adding their keys to the batch.</li><li>The cache is what makes a repeated key free. <code>load</code> reads it, never clears it.</li><li>It queues the key and hands back a value to be filled in after the batch runs.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3 · GraphQL execution" data-answer="2">
+  <div class="q"><p>Kotlin. Books by authors 1, 2, 1 and 3. What does this print?</p>
+<!--CODE:e14/cq/NPlusOne.kt--></div>
+  <div class="opts"><button><code>4 4 3</code></button><button><code>3 4 3</code></button><button><code>7 4 3</code></button><button><code>7 4 4</code></button></div>
+  <p class="why"><code>map</code> calls <code>author</code> for every book: 4 queries. <code>distinct()</code> leaves 3 ids, and <code>associateWith</code> calls it 3 more times: 7 in total. <code>names</code> has 4 entries, <code>unique</code> has 3 keys. Deduplicating keys is half of what a DataLoader saves.</p>
+  <ol class="whyopts"><li>That counts only the first pass. The <code>associateWith</code> line queries again.</li><li>That counts only the deduplicated pass. <code>map</code> queried once per book first.</li><li>4 queries plus 3 queries, 4 names, 3 unique authors.</li><li>A map from <code>associateWith</code> has one key per distinct id: 3, not 4.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p4" data-title="Final exercise"><h2>A mini RPC with deadlines and versions</h2><span class="t">~20 min</span></div>
+
+<p>Put the three parts' ideas into one small system, from a blank file, with a server and a client in the same program:</p>
+<ol>
+  <li><b>Framing:</b> every message is L30's frame, a 4-byte big-endian length and then the bytes. (gRPC adds a compression flag byte; you may skip it.)</li>
+  <li><b>Messages, encoded by hand as in Part 1:</b>
+<pre><code class="language-kotlin">// Request  { string method = 1; uint32 timeout_ms = 2; bytes body = 3; }
+// Response { uint32 code = 1; string message = 2; bytes body = 3; }
+// GetBook  { uint32 id = 1; }
+// Book v1  { uint32 id = 1; string title = 2; }   the server is v2: { …; uint32 year = 3; }</code></pre></li>
+  <li><b>The server</b> handles <code>Books/Get</code> (OK for id 7, <code>NOT_FOUND</code> for other ids, <code>INVALID_ARGUMENT</code> for id ≤ 0), <code>Books/Slow</code> (300 ms of work that checks the deadline every 10 ms and stops with <code>DEADLINE_EXCEEDED</code>), and <code>UNIMPLEMENTED</code> for anything else. Its deadline is the time it received the request plus <code>timeout_ms</code>.</li>
+  <li><b>The client</b> knows only Book v1. It sets <code>soTimeout</code> to its timeout and turns <code>SocketTimeoutException</code> into <code>DEADLINE_EXCEEDED</code>.</li>
+  <li><b>Compatibility test:</b> the v1 client decodes the v2 server's Book, gets id 7 and title "Dune", and reports field 3 as skipped. Print PASS or FAIL.</li>
+</ol>
+<pre class="out">Books/Get id=7   -> OK (0) BookV1[id=7, title=Dune, unknownFields=[3]]
+Books/Get id=99  -> NOT_FOUND (5): no book 99
+Books/Get id=0   -> INVALID_ARGUMENT (3): id must be positive
+Books/Delete     -> UNIMPLEMENTED (12): unknown method Books/Delete
+Books/Slow       -> DEADLINE_EXCEEDED (4): no reply within 100 ms, after 101 ms
+server: Books/Slow passed its deadline after 80 of 300 ms of work and stopped
+compat: v1 client read a v2 Book with a new field 3 -> PASS</pre>
+<p class="note">That's the Java run. Kotlin prints <code>BookV1(id=7, …)</code> (a data class) instead of <code>BookV1[id=7, …]</code> (a record). The timing lines vary slightly from run to run: I've seen the server stop after 80 and after 90 of its 300 ms, because <code>Thread.sleep(10)</code> sleeps at least 10 ms, not exactly 10.</p>
+<div class="rating-group">
+  <div class="rating" data-id="final-kt" data-label="Final: mini RPC (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-jv" data-label="Final: mini RPC (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+</div>
+<details class="solution"><summary>Reference solutions</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · MiniRpc.kt</figcaption>
+<!--CODE:e14/final/MiniRpc.kt--></figure>
+    <figure class="java"><figcaption>JAVA · MiniRpc.java</figcaption>
+<!--CODE:e14/final/MiniRpc.java--></figure>
+  </div>
+  <p><b>Design notes:</b></p>
+  <ul>
+    <li><b>Both sides enforce the deadline.</b> The client stops waiting at 100 ms; the server, told <code>timeout_ms = 100</code>, stops working at about the same time instead of finishing 300 ms of work nobody will read. That's Part 2's propagation, one hop deep.</li>
+    <li><b>One connection per call</b> keeps the client simple: after a timeout, a late reply could still arrive on the connection and be mistaken for the next call's answer, so the client just closes it. Real gRPC avoids that by giving each call its own HTTP/2 stream and cancelling the stream.</li>
+    <li><b>The server ignores unknown request fields too</b> (<code>default -&gt; { }</code>), so a newer client can add fields to <code>Request</code> without breaking an older server: compatibility in both directions.</li>
+    <li><b>Stretch:</b> add a <code>Books/List</code> server-streaming method that writes several Book frames and then a final Response frame carrying only the status, like gRPC's trailers.</li>
+  </ul>
+</details>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p4"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="0">
+  <p class="q">Why can't an ordinary HTTP cache (L31) serve repeated gRPC calls, even for read-only methods?</p>
+  <div class="opts"><button>Every call is a POST to /Service/Method</button><button>Protobuf bytes can't be stored on disk</button><button>gRPC responses never carry any HTTP headers</button><button>Caching is forbidden for all HTTP/2 responses</button></div>
+  <p class="why">gRPC calls are POSTs (L32), whose responses shared HTTP caches don't reuse by URL. Caching gRPC means caching in your own code. L32's table: "Not via HTTP caches".</p>
+  <ol class="whyopts"><li>The request is a POST with a binary body, so URL-keyed HTTP caches don't apply.</li><li>Bytes are bytes: caches store binary images all the time.</li><li>gRPC responses have headers and trailers, including <code>grpc-status</code>.</li><li>HTTP/2 caches GET responses like HTTP/1.1 does. The method is the problem.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="2">
+  <p class="q">Your Android app from last year receives a response with a field added this year. With protobuf, what happens?</p>
+  <div class="opts"><button>The app crashes on the unknown field</button><button>The server must detect the old version</button><button>The app skips it and keeps working</button><button>The new field overwrites an old one</button></div>
+  <p class="why">"Old binaries simply ignore the new field when parsing" (proto3 guide), using the wire type to skip it: exactly the final's compatibility test.</p>
+  <ol class="whyopts"><li>The wire type tells the old parser how to skip the record, so nothing fails.</li><li>No version detection is needed. The format itself makes additions safe.</li><li>The new field is treated as unknown and preserved or ignored.</li><li>Fields are matched by number, and a new field gets a new, unused number.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="1">
+  <p class="q">A GraphQL endpoint must survive hostile clients. Which pair of protections do this elective and graphql.org recommend?</p>
+  <div class="opts"><button>HTTPS and a longer server timeout</button><button>Batching, plus depth or cost limits</button><button>Caching every query result in memory</button><button>Disabling nested fields in the schema</button></div>
+  <p class="why">Batching removes N+1 inside a query; depth and cost limits stop clients from asking for an unbounded amount of work in the first place.</p>
+  <ol class="whyopts"><li>HTTPS protects the transport, and longer timeouts let expensive queries run longer.</li><li>DataLoader keeps each level cheap; limits cap how many levels and elements a query may request.</li><li>Hostile queries can vary endlessly, so a cache never sees the same one twice.</li><li>Nesting is GraphQL's main feature. Limits bound it without removing it.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>Encode <code>Test2 { b: "hi" }</code> by hand, byte by byte, and explain each byte.</li>
+    <li>List three schema changes that are safe and one that isn't, and say why number reuse corrupts data silently.</li>
+    <li>Explain the difference between a deadline and a timeout, and why gRPC sends a timeout between servers.</li>
+    <li>Name three status codes you would never retry and the one you would, with its condition.</li>
+    <li>Sketch DataLoader in ten lines: <code>load</code>, <code>dispatch</code>, and where the "tick" ends in a breadth-first executor.</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary sources for this elective</b>
+  <a href="https://protobuf.dev/programming-guides/encoding/">Protocol Buffers: Encoding</a> (read it with a hex dump open) and the <a href="https://protobuf.dev/programming-guides/proto3/">proto3 Language Guide</a>'s sections on field numbers and updating a message type. For gRPC, the one-page <a href="https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md">gRPC over HTTP2</a> spec, plus the <a href="https://grpc.io/docs/guides/deadlines/">Deadlines</a> and <a href="https://grpc.io/docs/guides/status-codes/">Status codes</a> guides. For GraphQL, graphql.org's <a href="https://graphql.org/learn/execution/">Execution</a>, <a href="https://graphql.org/learn/performance/">Performance</a> and <a href="https://graphql.org/learn/security/">Security</a> pages, and the <a href="https://github.com/graphql/dataloader">DataLoader README</a>.
+</div>
+
+<p><b>Reference sheet:</b> <a href="../reference/networks-and-web.html">Networks &amp; the Web</a>.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "how would I version a gRPC service that's already public?" or "where does DataLoader live in a Spring for GraphQL app?" are exactly the right kind.</p>
+
+<div class="lesson-nav">
+  <a href="0032-json-and-rest.html">← L32 · JSON &amp; REST</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

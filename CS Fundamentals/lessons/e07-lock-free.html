@@ -1,0 +1,2053 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E07 · Lock-Free Data Structures</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  /* keep code in table headers as typed (th is uppercased by course.css) */
+  .cmds th code { text-transform: none; letter-spacing: 0; }
+</style>
+</head>
+<body data-lesson="e07">
+<main>
+
+<div class="kicker">Elective E07 · Algorithms &amp; data structures (concurrency) · take after L28 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>Lock-Free Data Structures</h1>
+<p class="subtitle">How <code>ConcurrentLinkedQueue</code> works without a single lock, what can go wrong when you try it yourself, and how to measure and test code whose bugs show up once in a million runs.</p>
+
+<div class="lesson-meta">
+  <span><b>~85–100 min</b> · warm-up + 3 parts + final</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<p class="note"><b>Optional elective.</b> No core lesson or project depends on it. It assumes <a href="0026-threads-and-race-conditions.html">L26</a> (races, atomics and the compare-and-set loop), <a href="0027-the-memory-model-and-deadlock.html">L27</a> (visibility, <code>volatile</code> and happens-before) and <a href="0028-executors-and-virtual-threads.html">L28</a> (executors and Fork/Join), plus <a href="0022-the-os-and-the-memory-hierarchy.html">L22</a>'s cache lines.</p>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  A lock-free bounded stack of your own, checked by a jcstress-style litmus test that counts every outcome of a race, a randomized stress test, and a contention benchmark against a plain <code>synchronized</code> stack. The benchmark result may surprise you.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · CAS loops, progress and ABA</a><span class="t">18 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · Treiber's stack and the Michael–Scott queue</a><span class="t">20 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · Memory order, false sharing, LongAdder</a><span class="t">18 min</span></li>
+  <li data-part="p4"><a href="#p4">Final exercise: a lock-free bounded stack</a><span class="t">20 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e07/</code>. Every output comes from a real run: JDK 26.0.1 and Kotlin 2.4.20 on an Apple M5 Max (18 cores: 6 "Super" + 12 "Performance", 128-byte cache lines, as L22 and L26 showed). Concurrency output is <b>nondeterministic</b>: counts and timings will differ on your machine and from run to run. Kotlin uses <code>java.util.concurrent</code> directly here. Kotlin also has <a href="https://github.com/Kotlin/kotlinx-atomicfu">atomicfu</a>, "a multiplatform library that provides the idiomatic and efficient way of using atomic operations in Kotlin", which you'd reach for in Kotlin Multiplatform code.</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L26–L28</h2><span class="t">~5 min</span></div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="1">
+  <p class="q"><code>a.compareAndSet(5, 6)</code> runs while <code>a</code> holds 7. What happens?</p>
+  <div class="opts"><button>It waits until a holds 5</button><button>It returns false and changes nothing</button><button>It sets a to 6 anyway</button><button>It throws an IllegalStateException right away</button></div>
+  <p class="why">CAS "atomically sets the value to newValue if the current value == expectedValue" and otherwise reports failure (<a href="0026-threads-and-race-conditions.html#p3">L26 Part 3</a>). The caller decides what to do next, usually: read again and retry.</p>
+  <ol class="whyopts"><li>CAS never blocks. It answers immediately, which is what makes lock-free code possible.</li><li>The value isn't 5, so nothing changes, and <code>false</code> tells you someone else got there first.</li><li>That would be a plain <code>set</code>. The whole point of CAS is the condition.</li><li>A failed CAS is normal under contention, so it's a return value, not an exception.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="3">
+  <p class="q">Thread A writes <code>data = 42</code>, then writes the <code>volatile</code> flag <code>ready = true</code>. Thread B sees <code>ready == true</code>. What does B see in <code>data</code>?</p>
+  <div class="opts"><button>Anything, since data isn't volatile</button><button>Zero until A's thread exits</button><button>42 only after calling Thread.yield</button><button>42, because of happens-before ordering</button></div>
+  <p class="why">A volatile write happens-before every later read of that variable, and everything A did before the write comes along with it (<a href="0027-the-memory-model-and-deadlock.html#p1">L27 Part 1</a>). Part 3 shows what goes wrong without it, on this very laptop.</p>
+  <ol class="whyopts"><li><code>data</code> doesn't need to be volatile: the volatile flag publishes everything written before it.</li><li>Visibility doesn't wait for a thread to end. The volatile read is enough.</li><li><code>yield</code> has no memory-model meaning; it only hints to the scheduler.</li><li>Write before the volatile write, read after the volatile read: B must see 42.</li></ol>
+</div>
+<div class="quiz" data-id="w-3" data-group="Warm-up" data-answer="0">
+  <p class="q">In L28's Fork/Join pool, an idle worker…</p>
+  <div class="opts"><button>Steals queued tasks from another worker's deque</button><button>Sleeps until the main thread wakes it</button><button>Splits the original task all over again</button><button>Creates a new thread for each task</button></div>
+  <p class="why">Work stealing: each worker has its own deque and idle workers take from others, which is "why uneven halves don't matter much" (<a href="0028-executors-and-virtual-threads.html#p3b">L28</a>). Those deques are themselves built with CAS, not locks.</p>
+  <ol class="whyopts"><li>It takes work from the other end of a busy worker's deque, so no core sits idle.</li><li>Workers look for work themselves. Nobody has to wake them for each task.</li><li>Only the task's own <code>compute</code> splits work. Idle workers take what's already been split.</li><li>A pool's whole point is reusing a fixed set of worker threads.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>CAS loops, progress and ABA</h2><span class="t">~18 min</span></div>
+
+<p>L26 built a counter from a compare-and-set loop: read, compute, try to swap, retry if someone beat you. The same loop works for <em>any</em> state, as long as the state is one reference to an <b>immutable</b> object. Build a new object, and CAS the reference. Here, a count and a maximum change together, so no reader can ever see one updated without the other:</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Stats.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.LongAdder
+import kotlin.concurrent.thread
+
+// Immutable snapshot: one CAS swaps the whole thing, so count and max can never disagree.
+data class Stats(val count: Long, val max: Long)
+
+val stats = AtomicReference(Stats(0, Long.MIN_VALUE))
+val attempts = LongAdder()      // how often the update function ran
+val retries = LongAdder()       // how often our own CAS lost
+
+// The CAS loop written out: read, compute a new immutable value, try to swap, retry if someone beat us.
+fun recordByHand(x: Long) {
+    while (true) {
+        val old = stats.get()
+        val new = Stats(old.count + 1, maxOf(old.max, x))
+        if (stats.compareAndSet(old, new)) return
+        retries.increment()
+    }
+}
+
+// The same loop, packaged: updateAndGet may run the lambda more than once.
+fun record(x: Long) {
+    stats.updateAndGet { old -&gt;
+        attempts.increment()
+        Stats(old.count + 1, maxOf(old.max, x))
+    }
+}
+
+fun main() {
+    val workers = List(4) { t -&gt;
+        thread {
+            for (i in 0 until 250_000) {
+                val x = (i * 31L + t * 7L) % 1_000_003
+                if (i % 2 == 0) recordByHand(x) else record(x)
+            }
+        }
+    }
+    workers.forEach { it.join() }
+    println(stats.get())
+    println("lambda ran ${attempts.sum()} times for 500000 updates; hand loop retried ${retries.sum()} times")
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Stats.java</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
+
+public class Stats {
+    // Immutable snapshot: one CAS swaps the whole thing, so count and max can never disagree.
+    record Snapshot(long count, long max) {}
+
+    static final AtomicReference&lt;Snapshot&gt; stats = new AtomicReference&lt;&gt;(new Snapshot(0, Long.MIN_VALUE));
+    static final LongAdder attempts = new LongAdder();   // how often the update function ran
+    static final LongAdder retries = new LongAdder();    // how often our own CAS lost
+
+    // The CAS loop written out: read, compute a new immutable value, try to swap, retry if someone beat us.
+    static void recordByHand(long x) {
+        while (true) {
+            Snapshot old = stats.get();
+            Snapshot next = new Snapshot(old.count() + 1, Math.max(old.max(), x));
+            if (stats.compareAndSet(old, next)) return;
+            retries.increment();
+        }
+    }
+
+    // The same loop, packaged: updateAndGet may run the lambda more than once.
+    static void record(long x) {
+        stats.updateAndGet(old -&gt; {
+            attempts.increment();
+            return new Snapshot(old.count() + 1, Math.max(old.max(), x));
+        });
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        List&lt;Thread&gt; workers = new ArrayList&lt;&gt;();
+        for (int t = 0; t &lt; 4; t++) {
+            final int id = t;
+            Thread w = new Thread(() -&gt; {
+                for (int i = 0; i &lt; 250_000; i++) {
+                    long x = (i * 31L + id * 7L) % 1_000_003;
+                    if (i % 2 == 0) recordByHand(x); else record(x);
+                }
+            });
+            workers.add(w);
+            w.start();
+        }
+        for (Thread w : workers) w.join();
+        System.out.println(stats.get());
+        System.out.println("lambda ran " + attempts.sum() + " times for 500000 updates; hand loop retried " + retries.sum() + " times");
+    }
+}</code></pre></figure>
+</div>
+<div class="pair">
+<pre class="out">Stats(count=1000000, max=1000002)
+lambda ran 2284261 times for 500000 updates; hand loop retried 583321 times</pre>
+<pre class="out">Snapshot[count=1000000, max=1000002]
+lambda ran 2191223 times for 500000 updates; hand loop retried 598067 times</pre>
+</div>
+<p>Every update counted, and the maximum is right. But look at the second line: the lambda given to <code>updateAndGet</code> ran about 4.5 times per successful update. That's in the contract: "The function should be side-effect-free, since it may be re-applied when attempted updates fail due to contention among threads" (<a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicReference.html#updateAndGet(java.util.function.UnaryOperator)"><code>AtomicReference.updateAndGet</code></a>). Put a <code>println</code>, a network call or a <code>list.add</code> in there and it happens several times. (Counting calls with a <code>LongAdder</code> is the one side effect that's harmless here, which is why the demo can do it.)</p>
+<p class="note"><b>Identity, not equals.</b> <code>compareAndSet</code> succeeds "if the current value <code>==</code> expectedValue": reference identity. A <code>data class</code> or record with equal fields is <em>not</em> the same object, so always CAS against the exact reference you read.</p>
+
+<h3>Lock-free, wait-free, obstruction-free</h3>
+<p>"Without locks" is not the precise claim. Herlihy and Shavit, <em>The Art of Multiprocessor Programming</em> (<a href="https://shop.elsevier.com/books/the-art-of-multiprocessor-programming/herlihy/978-0-12-415950-1">2nd ed., Morgan Kaufmann, 2020</a>), sort algorithms by the <dfn>progress guarantee</dfn> they give when threads are delayed:</p>
+<table class="cmds">
+  <tr><th>Guarantee</th><th>What it promises</th><th>Example</th></tr>
+  <tr><td><b>Blocking</b></td><td>nothing if the lock holder stalls: everyone waits for it</td><td><code>synchronized</code>, <code>ReentrantLock</code></td></tr>
+  <tr><td><b>Obstruction-free</b></td><td>a thread finishes if it eventually runs alone for long enough</td><td>mostly research designs; rare in libraries</td></tr>
+  <tr><td><b>Lock-free</b></td><td>at any time, <em>some</em> thread finishes its operation in a finite number of steps</td><td>a CAS loop: a failed CAS means another thread's succeeded</td></tr>
+  <tr><td><b>Wait-free</b></td><td><em>every</em> thread finishes in a bounded number of its own steps</td><td>rarer and harder; e.g. one-shot reads of a <code>volatile</code></td></tr>
+</table>
+<p>A CAS loop is lock-free but not wait-free: one unlucky thread can lose every race forever while others keep winning. In practice that starvation is rare, and the real prize is that a thread descheduled in the middle of an operation can't block anyone, unlike a thread descheduled while holding a lock. Notice what's missing from the list: <em>speed</em>. Lock-free is a progress guarantee, not a performance promise, and the final measures exactly that.</p>
+
+<h3>The ABA problem</h3>
+<p>Michael and Scott describe the classic CAS bug: "if a process reads a value A in a shared location, computes a new value, and then attempts a compare and swap operation, the compare and swap may succeed when it should not, if between the read and the compare and swap some other process(es) change the A to a B and then back to an A again" (<a href="https://www.cs.rochester.edu/u/scott/papers/1996_PODC_queues.pdf">Michael &amp; Scott, PODC 1996</a>). The program below plays that interleaving step by step in one thread, so it's deterministic: thread 1 starts a pop and reads top = A and next = B; thread 2 pops A, pops B, and pushes the <em>same node</em> A back:</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Aba.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicStampedReference
+
+// Nodes are reused (think: an object pool), which is what makes ABA possible on the JVM.
+class Node(val value: String) { var next: Node? = null }
+
+fun show(n: Node?): String = generateSequence(n) { it.next }.joinToString(", ", "[", "]") { it.value }
+
+fun main() {
+    val a = Node("A"); val b = Node("B"); val c = Node("C")
+
+    // --- Plain AtomicReference: A -&gt; B -&gt; C
+    a.next = b; b.next = c; c.next = null
+    val top = AtomicReference&lt;Node?&gt;(a)
+    fun pop(): Node? { while (true) { val t = top.get() ?: return null; if (top.compareAndSet(t, t.next)) return t } }
+    fun push(n: Node) { while (true) { val t = top.get(); n.next = t; if (top.compareAndSet(t, n)) return } }
+
+    val seen = top.get()!!; val seenNext = seen.next      // thread 1 starts pop(), reads A and B... and is paused
+    pop(); pop(); push(a)                                 // thread 2: pops A, pops B, pushes A back: A -&gt; C
+    val ok = top.compareAndSet(seen, seenNext)            // thread 1 resumes: top is A again, so the CAS succeeds
+    println("plain:   thread 1's CAS succeeded: $ok, stack is now ${show(top.get())}")
+
+    // --- AtomicStampedReference: the same script, but every change bumps a stamp
+    a.next = b; b.next = c; c.next = null
+    val stamped = AtomicStampedReference&lt;Node?&gt;(a, 0)
+    fun spop(): Node? {
+        val h = IntArray(1)
+        while (true) { val t = stamped.get(h) ?: return null; if (stamped.compareAndSet(t, t.next, h[0], h[0] + 1)) return t }
+    }
+    fun spush(n: Node) {
+        val h = IntArray(1)
+        while (true) { val t = stamped.get(h); n.next = t; if (stamped.compareAndSet(t, n, h[0], h[0] + 1)) return }
+    }
+    val holder = IntArray(1)
+    val sSeen = stamped.get(holder)!!; val sNext = sSeen.next; val sStamp = holder[0]   // thread 1 reads A, B, stamp 0
+    spop(); spop(); spush(a)                                                          // thread 2, as before
+    val sOk = stamped.compareAndSet(sSeen, sNext, sStamp, sStamp + 1)                 // same reference, old stamp
+    println("stamped: thread 1's CAS succeeded: $sOk (stamp is now ${stamped.stamp}), so it retries and pops ${spop()!!.value}, leaving ${show(stamped.reference)}")
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Aba.java</figcaption>
+<pre><code class="language-java">import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicStampedReference;
+
+public class Aba {
+    // Nodes are reused (think: an object pool), which is what makes ABA possible on the JVM.
+    static final class Node {
+        final String value;
+        Node next;
+        Node(String value) { this.value = value; }
+    }
+
+    static String show(Node n) {
+        StringBuilder sb = new StringBuilder("[");
+        for (Node p = n; p != null; p = p.next) sb.append(p.value).append(p.next != null ? ", " : "");
+        return sb.append("]").toString();
+    }
+
+    static final AtomicReference&lt;Node&gt; top = new AtomicReference&lt;&gt;();
+    static Node pop() { while (true) { Node t = top.get(); if (t == null) return null; if (top.compareAndSet(t, t.next)) return t; } }
+    static void push(Node n) { while (true) { Node t = top.get(); n.next = t; if (top.compareAndSet(t, n)) return; } }
+
+    static final AtomicStampedReference&lt;Node&gt; stamped = new AtomicStampedReference&lt;&gt;(null, 0);
+    static Node spop() {
+        int[] h = new int[1];
+        while (true) { Node t = stamped.get(h); if (t == null) return null; if (stamped.compareAndSet(t, t.next, h[0], h[0] + 1)) return t; }
+    }
+    static void spush(Node n) {
+        int[] h = new int[1];
+        while (true) { Node t = stamped.get(h); n.next = t; if (stamped.compareAndSet(t, n, h[0], h[0] + 1)) return; }
+    }
+
+    public static void main(String[] args) {
+        Node a = new Node("A"), b = new Node("B"), c = new Node("C");
+
+        // --- Plain AtomicReference: A -&gt; B -&gt; C
+        a.next = b; b.next = c; c.next = null;
+        top.set(a);
+        Node seen = top.get(), seenNext = seen.next;          // thread 1 starts pop(), reads A and B... and is paused
+        pop(); pop(); push(a);                                // thread 2: pops A, pops B, pushes A back: A -&gt; C
+        boolean ok = top.compareAndSet(seen, seenNext);       // thread 1 resumes: top is A again, so the CAS succeeds
+        System.out.println("plain:   thread 1's CAS succeeded: " + ok + ", stack is now " + show(top.get()));
+
+        // --- AtomicStampedReference: the same script, but every change bumps a stamp
+        a.next = b; b.next = c; c.next = null;
+        stamped.set(a, 0);
+        int[] holder = new int[1];
+        Node sSeen = stamped.get(holder), sNext = sSeen.next;
+        int sStamp = holder[0];                                       // thread 1 reads A, B, stamp 0
+        spop(); spop(); spush(a);                                     // thread 2, as before
+        boolean sOk = stamped.compareAndSet(sSeen, sNext, sStamp, sStamp + 1);   // same reference, old stamp
+        System.out.println("stamped: thread 1's CAS succeeded: " + sOk + " (stamp is now " + stamped.getStamp()
+            + "), so it retries and pops " + spop().value + ", leaving " + show(stamped.getReference()));
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">plain:   thread 1's CAS succeeded: true, stack is now [B, C]
+stamped: thread 1's CAS succeeded: false (stamp is now 3), so it retries and pops A, leaving [C]</pre>
+<p>With a plain reference, thread 1's CAS sees A on top, succeeds, and installs B, a node thread 2 already removed. A is lost and B is back from the dead. The fix Michael and Scott name is "to associate a modification counter with a pointer". Java packages that as <code>AtomicStampedReference</code>, which "maintains an object reference along with an integer 'stamp', that can be updated atomically", and its CAS succeeds only "if the current reference is <code>==</code> to the expected reference and the current stamp is equal to the expected stamp" (<a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicStampedReference.html"><code>AtomicStampedReference</code></a>). The stamp went 0 → 3, so the stale CAS fails and thread 1 retries with fresh data.</p>
+<p><b>When does ABA bite on the JVM?</b> Less often than in C. If every push allocates a fresh node, the garbage collector can't recycle node A while thread 1 still holds a reference to it, so A can't come back. ABA returns when <em>you</em> bring A back: object pools that reuse nodes, or a CAS on plain values such as an <code>int</code> index into an array, where "3, then 5, then 3" really is the same value twice.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> <code>data class Stats</code> gives a readable <code>toString</code> and a concise immutable snapshot; Java's <code>record</code> now does the same (note the different print format). <code>thread { }</code> creates <em>and starts</em> a thread in one call. Local functions (<code>fun pop()</code> inside <code>main</code>) keep the scripted interleaving in one place; Java needs static methods and fields. Neither language helps with the hard part: CAS compares references with <code>==</code> identity in both, so a Kotlin <code>data class</code>'s generated <code>equals</code> is never consulted.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: watch the retries</div>
+  <ol>
+    <li>Add <code>println("trying")</code> inside the <code>updateAndGet</code> lambda, run with 2 threads × 10 updates, and count the lines. Then move the side effect after the call.</li>
+    <li>Rerun <code>Stats</code> with 1, 2, 4 and 8 threads (same total work). How do the retries per update change?</li>
+    <li>In <code>Aba</code>, push a <em>new</em> <code>Node("A")</code> instead of reusing <code>a</code>. Does the plain CAS still succeed? Why not?</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>Step 1 prints more than 20 lines whenever the threads overlap. Step 2: with 1 thread there are no retries, and retries per update grow with the thread count, because more threads fight over one reference. Step 3: the CAS fails, because the new A is a different object, and identity is what CAS compares. That's why fresh allocation plus GC is the JVM's everyday ABA defence.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p1">
+  <div class="label">Practice · A balance that never goes negative</div>
+<p>Write <code>withdraw(balance, amount)</code> for a shared <code>AtomicLong</code> with no locks: take <code>amount</code> out only if the balance is at least <code>amount</code>, and return whether you did. Many threads call it at once, so a check followed by a separate subtract is not enough.</p>
+<p>Use a CAS loop, or <code>getAndUpdate</code> and look at the value it returns.</p>
+  <pre class="pg-src"><code class="language-kotlin">import java.util.concurrent.atomic.AtomicLong
+
+// Takes `amount` out only if there is enough. Returns true if it did. Must be safe for many threads at once.
+fun withdraw(balance: AtomicLong, amount: Long): Boolean {
+    TODO("read, decide, compareAndSet; retry if another thread changed the balance first")
+}</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WithdrawTest {
+    @Test fun `a withdrawal that fits succeeds`() {
+        val b = AtomicLong(100)
+        assertTrue(withdraw(b, 30))
+        assertEquals(70L, b.get())
+    }
+
+    @Test fun `taking exactly everything is allowed`() {
+        val b = AtomicLong(50)
+        assertTrue(withdraw(b, 50))
+        assertEquals(0L, b.get())
+    }
+
+    @Test fun `a withdrawal that does not fit returns false and changes nothing`() {
+        val b = AtomicLong(20)
+        assertFalse("there are only 20", withdraw(b, 21))
+        assertEquals(20L, b.get())
+    }
+
+    @Test fun `two threads racing never overdraw`() {
+        val b = AtomicLong(10_000)
+        val ok = AtomicInteger()
+        val threads = List(2) { Thread { repeat(1_000) { if (withdraw(b, 7)) ok.incrementAndGet() } } }
+        threads.forEach { it.start() }; threads.forEach { it.join() }
+        assertEquals("10000 / 7 = 1428 withdrawals fit", 1428, ok.get())
+        assertEquals(4L, b.get())
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+public class Practice {
+    // Takes `amount` out only if there is enough. Returns true if it did. Must be safe for many threads at once.
+    static boolean withdraw(AtomicLong balance, long amount) {
+        throw new UnsupportedOperationException("TODO: read, decide, compareAndSet; retry if the balance changed");
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("a withdrawal that fits succeeds", "true 70", () -&gt; { AtomicLong b = new AtomicLong(100); return withdraw(b, 30) + " " + b.get(); });
+        check("taking exactly everything is allowed", "true 0", () -&gt; { AtomicLong b = new AtomicLong(50); return withdraw(b, 50) + " " + b.get(); });
+        check("a withdrawal that does not fit returns false and changes nothing", "false 20",
+            () -&gt; { AtomicLong b = new AtomicLong(20); return withdraw(b, 21) + " " + b.get(); });
+        check("two threads racing never overdraw", "1428 4", () -&gt; {
+            AtomicLong b = new AtomicLong(10_000);
+            AtomicInteger ok = new AtomicInteger();
+            Runnable work = () -&gt; { for (int i = 0; i &lt; 1_000; i++) if (withdraw(b, 7)) ok.incrementAndGet(); };
+            Thread t1 = new Thread(work), t2 = new Thread(work);
+            t1.start(); t2.start(); t1.join(); t2.join();
+            return ok.get() + " " + b.get();
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>The trap is "check, then act": <code>if (balance.get() &gt;= amount) balance.addAndGet(-amount)</code>. Between the check and the subtract, another thread can withdraw too, and the balance goes negative. The decision and the change must be about the <em>same</em> value.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>Write L26's CAS loop: <code>val old = balance.get()</code>; if <code>old &lt; amount</code>, return false; otherwise <code>compareAndSet(old, old - amount)</code>. If the CAS fails, someone changed the balance after you read it, so loop and decide again.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>The one-line version also works: <code>val old = balance.getAndUpdate { if (it &gt;= amount) it - amount else it }</code>, then <code>return old &gt;= amount</code>. The old value tells you which branch the winning attempt took. Java: the same loop with <code>long old</code>, or <code>getAndUpdate(v -&gt; v &gt;= amount ? v - amount : v)</code>.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">import java.util.concurrent.atomic.AtomicLong
+
+// Takes `amount` out only if there is enough. Returns true if it did. Must be safe for many threads at once.
+fun withdraw(balance: AtomicLong, amount: Long): Boolean {
+    while (true) {
+        val old = balance.get()
+        if (old &lt; amount) return false                      // decided from the same value we CAS against
+        if (balance.compareAndSet(old, old - amount)) return true
+        // another thread changed the balance between our read and our CAS: try again
+    }
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+public class Practice {
+    // Takes `amount` out only if there is enough. Returns true if it did. Must be safe for many threads at once.
+    static boolean withdraw(AtomicLong balance, long amount) {
+        while (true) {
+            long old = balance.get();
+            if (old &lt; amount) return false;                     // decided from the same value we CAS against
+            if (balance.compareAndSet(old, old - amount)) return true;
+            // another thread changed the balance between our read and our CAS: try again
+        }
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("a withdrawal that fits succeeds", "true 70", () -&gt; { AtomicLong b = new AtomicLong(100); return withdraw(b, 30) + " " + b.get(); });
+        check("taking exactly everything is allowed", "true 0", () -&gt; { AtomicLong b = new AtomicLong(50); return withdraw(b, 50) + " " + b.get(); });
+        check("a withdrawal that does not fit returns false and changes nothing", "false 20",
+            () -&gt; { AtomicLong b = new AtomicLong(20); return withdraw(b, 21) + " " + b.get(); });
+        check("two threads racing never overdraw", "1428 4", () -&gt; {
+            AtomicLong b = new AtomicLong(10_000);
+            AtomicInteger ok = new AtomicInteger();
+            Runnable work = () -&gt; { for (int i = 0; i &lt; 1_000; i++) if (withdraw(b, 7)) ok.incrementAndGet(); };
+            Thread t1 = new Thread(work), t2 = new Thread(work);
+            t1.start(); t2.start(); t1.join(); t2.join();
+            return ok.get() + " " + b.get();
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> The CAS succeeds only if the balance is still the value you made your decision about. If any other thread got in first, the CAS fails and you decide again with fresh data. No thread ever waits for another, and some thread always succeeds, so the loop is lock-free. With 2 threads × 1,000 tries of 7 on 10,000, exactly 1,428 succeed whatever the interleaving.</p>
+<p><b>Common mistake.</b> Using <code>updateAndGet { if (it &gt;= amount) it - amount else it }</code> and returning <code>true</code>. The update is atomic, but the caller can't tell whether money moved: a refused withdrawal still reports success. <code>getAndUpdate</code> returns the <em>old</em> value, which is exactly what you need to know.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1 · CAS & progress" data-answer="2">
+  <p class="q">Why is a CAS retry loop lock-free but not wait-free?</p>
+  <div class="opts"><button>It uses a hidden lock inside</button><button>It always finishes in one step</button><button>Some thread wins; one can starve</button><button>It only works on one core</button></div>
+  <p class="why">A CAS fails only because another thread's CAS succeeded, so the system as a whole always progresses. Nothing bounds how many times one particular thread can lose.</p>
+  <ol class="whyopts"><li>CAS is a single hardware read-modify-write instruction, with no lock that a stalled thread could hold.</li><li>Under contention it can take many attempts: about 4.5 per update in <code>Stats</code>.</li><li>Every failed CAS means another thread's succeeded, but nothing guarantees <em>your</em> turn ever comes.</li><li>CAS exists precisely so that many cores can update shared memory safely.</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1 · CAS & progress" data-answer="0">
+  <p class="q">On the JVM, when can ABA corrupt a CAS-based linked stack?</p>
+  <div class="opts"><button>When the code reuses node objects</button><button>Whenever two threads push at once</button><button>Only when the stack is empty</button><button>Never, because the JVM prevents it</button></div>
+  <p class="why">With a fresh node per push, the GC keeps a node alive while anyone references it, so the "same A" can't reappear. Pools or value-based CAS (indices, counters) bring it back.</p>
+  <ol class="whyopts"><li>Reused nodes let the very same reference return to the top, so a stale CAS succeeds.</li><li>Concurrent pushes just cause CAS retries. That's normal contention, not ABA.</li><li>ABA needs a value that changes and changes back, which has nothing to do with emptiness.</li><li>The GC only prevents it for freshly allocated nodes. <code>Aba</code> shows it happening.</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1 · CAS & progress" data-answer="3">
+  <div class="q"><p>Two atomic updates that return different things. What does this print?</p>
+<pre><code class="language-kotlin">import java.util.concurrent.atomic.AtomicInteger
+
+fun main() {
+    val a = AtomicInteger(5)
+    val first = a.getAndUpdate { it * 2 }
+    val second = a.updateAndGet { it + 1 }
+    println("$first $second")
+}</code></pre></div>
+  <div class="opts"><button><code>10 11</code></button><button><code>5 6</code></button><button><code>10 6</code></button><button><code>5 11</code></button></div>
+  <p class="why"><code>getAndUpdate</code> returns the value <em>before</em> the update (5) and leaves 10. <code>updateAndGet</code> returns the value <em>after</em>: 10 + 1 = 11. Practice 1 relies on that difference.</p>
+  <ol class="whyopts"><li><code>getAndUpdate</code> returns the old value, so the first number is 5, not 10.</li><li>The second update starts from 10, not 5, because the first one already happened.</li><li>Both halves are swapped: the first returns the old value, the second sees 10.</li><li>Old value 5 from the first call, new value 11 from the second.</li></ol>
+</div>
+<div class="quiz" data-id="p1-4" data-group="Part 1 · CAS & progress" data-answer="1">
+  <div class="q"><p>Java. A stamped reference to a boxed <code>Integer</code>. What does this print?</p>
+<pre><code class="language-java">import java.util.concurrent.atomic.AtomicStampedReference;
+
+public class Stamp {
+    public static void main(String[] args) {
+        AtomicStampedReference&lt;Integer&gt; ref = new AtomicStampedReference&lt;&gt;(1000, 0);
+        boolean swapped = ref.compareAndSet(1000, 2000, 0, 1);
+        System.out.println(swapped + " " + ref.getReference() + " " + ref.getStamp());
+    }
+}</code></pre></div>
+  <div class="opts"><button><code>true 2000 1</code></button><button><code>false 1000 0</code></button><button><code>false 2000 1</code></button><button><code>true 1000 0</code></button></div>
+  <p class="why">The expected reference must be <code>==</code> the current one. Each <code>1000</code> is autoboxed separately, and 1000 is outside the <code>Integer</code> cache (L5), so they're different objects and the CAS fails. Never CAS on boxed numbers; use <code>AtomicInteger</code> or keep the exact reference you read.</p>
+  <ol class="whyopts"><li>That needs the two boxed 1000s to be the same object. Outside −128..127 they aren't.</li><li>Identity check fails, so nothing changes: the reference stays 1000 and the stamp 0.</li><li>A failed CAS changes nothing, so neither the reference nor the stamp moves.</li><li>The values didn't change, but <code>compareAndSet</code> reports failure: the result is <code>false</code>.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>Treiber's stack and the Michael–Scott queue</h2><span class="t">~20 min</span></div>
+
+<p>The simplest lock-free collection is R. K. Treiber's stack, from an IBM research report ("Systems Programming: Coping with Parallelism", RJ 5118, 1986, cited by Michael &amp; Scott as "Treiber's simple and efficient non-blocking stack algorithm"). Its whole state is one reference to an immutable top node. Push builds a node pointing at the current top and CASes it in. Pop CASes top to top's <code>next</code>. The stress test starts four threads together with a latch, and each pushes its own 200,000 values while popping every other step. Then it checks that every value came out exactly once:</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Treiber.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.LongAdder
+import kotlin.concurrent.thread
+
+// Treiber's stack (IBM, 1986): one AtomicReference to an immutable node; every change is one CAS on top.
+class TreiberStack&lt;T&gt; {
+    private class Node&lt;T&gt;(val value: T, val next: Node&lt;T&gt;?)
+    private val top = AtomicReference&lt;Node&lt;T&gt;?&gt;(null)
+    val retries = LongAdder()
+
+    fun push(value: T) {
+        while (true) {
+            val old = top.get()
+            if (top.compareAndSet(old, Node(value, old))) return   // a fresh node each time: no ABA (GC keeps old alive)
+            retries.increment()
+        }
+    }
+
+    fun pop(): T? {
+        while (true) {
+            val old = top.get() ?: return null
+            if (top.compareAndSet(old, old.next)) return old.value
+            retries.increment()
+        }
+    }
+}
+
+fun main() {
+    val stack = TreiberStack&lt;Int&gt;()
+    val threads = 4; val perThread = 200_000
+    val start = CountDownLatch(1)
+    val popped = List(threads) { ArrayList&lt;Int&gt;() }
+    val workers = List(threads) { t -&gt;
+        thread {
+            start.await()                                   // line everyone up, then go at once
+            for (i in 0 until perThread) {
+                stack.push(t * 1_000_000 + i)
+                if (i % 2 == 1) stack.pop()?.let { popped[t] += it }
+            }
+        }
+    }
+    start.countDown()
+    workers.forEach { it.join() }
+    val all = popped.flatten() + generateSequence { stack.pop() }.toList()
+    val expected = (0 until threads).flatMap { t -&gt; (0 until perThread).map { t * 1_000_000 + it } }.toSet()
+    println("pushed ${threads * perThread}, popped during run ${popped.sumOf { it.size }}, drained after ${all.size - popped.sumOf { it.size }}")
+    println("every value exactly once: ${all.size == expected.size &amp;&amp; all.toSet() == expected}")
+    println("CAS retries: ${stack.retries.sum()}")
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Treiber.java</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
+
+public class Treiber {
+    // Treiber's stack (IBM, 1986): one AtomicReference to an immutable node; every change is one CAS on top.
+    static final class TreiberStack&lt;T&gt; {
+        private record Node&lt;T&gt;(T value, Node&lt;T&gt; next) {}
+        private final AtomicReference&lt;Node&lt;T&gt;&gt; top = new AtomicReference&lt;&gt;();
+        final LongAdder retries = new LongAdder();
+
+        void push(T value) {
+            while (true) {
+                Node&lt;T&gt; old = top.get();
+                if (top.compareAndSet(old, new Node&lt;&gt;(value, old))) return;   // a fresh node each time: no ABA (GC keeps old alive)
+                retries.increment();
+            }
+        }
+
+        T pop() {
+            while (true) {
+                Node&lt;T&gt; old = top.get();
+                if (old == null) return null;
+                if (top.compareAndSet(old, old.next())) return old.value();
+                retries.increment();
+            }
+        }
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        TreiberStack&lt;Integer&gt; stack = new TreiberStack&lt;&gt;();
+        int threads = 4, perThread = 200_000;
+        CountDownLatch start = new CountDownLatch(1);
+        List&lt;List&lt;Integer&gt;&gt; popped = new ArrayList&lt;&gt;();
+        List&lt;Thread&gt; workers = new ArrayList&lt;&gt;();
+        for (int t = 0; t &lt; threads; t++) {
+            List&lt;Integer&gt; mine = new ArrayList&lt;&gt;();
+            popped.add(mine);
+            final int id = t;
+            Thread w = new Thread(() -&gt; {
+                try { start.await(); } catch (InterruptedException e) { return; }   // line everyone up, then go at once
+                for (int i = 0; i &lt; perThread; i++) {
+                    stack.push(id * 1_000_000 + i);
+                    if (i % 2 == 1) { Integer v = stack.pop(); if (v != null) mine.add(v); }
+                }
+            });
+            workers.add(w);
+            w.start();
+        }
+        start.countDown();
+        for (Thread w : workers) w.join();
+        List&lt;Integer&gt; all = new ArrayList&lt;&gt;();
+        popped.forEach(all::addAll);
+        int during = all.size();
+        for (Integer v; (v = stack.pop()) != null; ) all.add(v);
+        Set&lt;Integer&gt; expected = new HashSet&lt;&gt;();
+        for (int t = 0; t &lt; threads; t++) for (int i = 0; i &lt; perThread; i++) expected.add(t * 1_000_000 + i);
+        System.out.println("pushed " + threads * perThread + ", popped during run " + during + ", drained after " + (all.size() - during));
+        System.out.println("every value exactly once: " + (all.size() == expected.size() &amp;&amp; new HashSet&lt;&gt;(all).equals(expected)));
+        System.out.println("CAS retries: " + stack.retries.sum());
+    }
+}</code></pre></figure>
+</div>
+<div class="pair">
+<pre class="out">pushed 800000, popped during run 400000, drained after 400000
+every value exactly once: true
+CAS retries: 3073201</pre>
+<pre class="out">pushed 800000, popped during run 400000, drained after 400000
+every value exactly once: true
+CAS retries: 3170190</pre>
+</div>
+<p>Nothing lost, nothing duplicated, and about 3 million failed CASes along the way: four threads hammering one reference. Why is it correct? Each operation takes effect at one instant, its successful CAS. That's <dfn>linearizability</dfn>: an implementation is linearizable "if it can always give an external observer, observing only the abstract data structure operations, the illusion that each of these operations takes effect instantaneously at some point between its invocation and its response" (Michael &amp; Scott, footnote 3). For lock-free code, find that one instant for every operation, and the correctness argument follows.</p>
+
+<h3>The Michael–Scott queue</h3>
+<p>A queue is harder: enqueue works at the tail, dequeue at the head, and an enqueue needs <em>two</em> changes, linking the new node and moving <code>tail</code>. No single CAS does both. Maged Michael and Michael Scott's answer, in "Simple, Fast, and Practical Non-Blocking and Blocking Concurrent Queue Algorithms" (PODC 1996), has three ideas:</p>
+<ul>
+  <li><b>A dummy node</b>, so head and tail never point at nothing, and the empty queue isn't a special case.</li>
+  <li><b>The link is the real enqueue.</b> CAS the last node's <code>next</code> from null to the new node: that's the linearization point. Moving <code>tail</code> afterwards is a second CAS that's allowed to fail.</li>
+  <li><b>Helping.</b> If a thread finds <code>tail.next</code> isn't null, some other enqueue is half-done, so it swings <code>tail</code> forward itself, then retries. The paper's pseudocode comment: "Try to swing Tail to the next node". Nobody ever waits for the thread that started it, and that's what keeps the queue lock-free.</li>
+</ul>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · MsQueue.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.LongAdder
+import kotlin.concurrent.thread
+
+// Michael &amp; Scott (PODC 1996): a linked list with a dummy node; head and tail are both CAS'd.
+class MsQueue&lt;T&gt; {
+    private class Node&lt;T&gt;(val value: T?) { val next = AtomicReference&lt;Node&lt;T&gt;?&gt;(null) }
+    private val head: AtomicReference&lt;Node&lt;T&gt;&gt;
+    private val tail: AtomicReference&lt;Node&lt;T&gt;&gt;
+    val helps = LongAdder()                      // times a thread finished someone else's enqueue
+
+    init { val dummy = Node&lt;T&gt;(null); head = AtomicReference(dummy); tail = AtomicReference(dummy) }
+
+    fun offer(value: T) {
+        val node = Node(value)
+        while (true) {
+            val last = tail.get()
+            val next = last.next.get()
+            if (next == null) {
+                if (last.next.compareAndSet(null, node)) {   // step 1: link the node (this is the real enqueue)
+                    tail.compareAndSet(last, node)           // step 2: swing tail; fine if someone else already did
+                    return
+                }
+            } else {
+                tail.compareAndSet(last, next)               // tail is lagging: help, then retry
+                helps.increment()
+            }
+        }
+    }
+
+    fun poll(): T? {
+        while (true) {
+            val first = head.get()
+            val last = tail.get()
+            val next = first.next.get() ?: return null       // only the dummy: empty
+            if (first === last) { tail.compareAndSet(last, next); helps.increment(); continue }   // never let head pass tail
+            if (head.compareAndSet(first, next)) return next.value   // next becomes the new dummy
+        }
+    }
+}
+
+fun main() {
+    val q = MsQueue&lt;Int&gt;()
+    val perProducer = 300_000
+    val consumed = AtomicInteger()
+    val producers = List(2) { p -&gt; thread { for (i in 0 until perProducer) q.offer(p * 1_000_000 + i) } }
+    val seen = List(2) { ArrayList&lt;Int&gt;() }
+    val consumers = List(2) { c -&gt;
+        thread {
+            while (consumed.get() &lt; 2 * perProducer) {
+                val v = q.poll() ?: continue
+                seen[c] += v; consumed.incrementAndGet()
+            }
+        }
+    }
+    (producers + consumers).forEach { it.join() }
+    // FIFO per producer: each consumer must see each producer's values in increasing order.
+    val inOrder = seen.all { list -&gt; (0..1).all { p -&gt; list.filter { it / 1_000_000 == p }.zipWithNext().all { (a, b) -&gt; a &lt; b } } }
+    val all = seen.flatten()
+    println("consumed ${all.size} of ${2 * perProducer}, all distinct: ${all.toSet().size == all.size}, per-producer FIFO: $inOrder")
+    println("helping steps: ${q.helps.sum()}")
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · MsQueue.java</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
+
+public class MsQueue {
+    // Michael &amp; Scott (PODC 1996): a linked list with a dummy node; head and tail are both CAS'd.
+    static final class Queue&lt;T&gt; {
+        private static final class Node&lt;T&gt; {
+            final T value;
+            final AtomicReference&lt;Node&lt;T&gt;&gt; next = new AtomicReference&lt;&gt;();
+            Node(T value) { this.value = value; }
+        }
+        private final AtomicReference&lt;Node&lt;T&gt;&gt; head, tail;
+        final LongAdder helps = new LongAdder();     // times a thread finished someone else's enqueue
+
+        Queue() { Node&lt;T&gt; dummy = new Node&lt;&gt;(null); head = new AtomicReference&lt;&gt;(dummy); tail = new AtomicReference&lt;&gt;(dummy); }
+
+        void offer(T value) {
+            Node&lt;T&gt; node = new Node&lt;&gt;(value);
+            while (true) {
+                Node&lt;T&gt; last = tail.get();
+                Node&lt;T&gt; next = last.next.get();
+                if (next == null) {
+                    if (last.next.compareAndSet(null, node)) {   // step 1: link the node (this is the real enqueue)
+                        tail.compareAndSet(last, node);          // step 2: swing tail; fine if someone else already did
+                        return;
+                    }
+                } else {
+                    tail.compareAndSet(last, next);              // tail is lagging: help, then retry
+                    helps.increment();
+                }
+            }
+        }
+
+        T poll() {
+            while (true) {
+                Node&lt;T&gt; first = head.get(), last = tail.get(), next = first.next.get();
+                if (next == null) return null;                   // only the dummy: empty
+                if (first == last) { tail.compareAndSet(last, next); helps.increment(); continue; }   // never let head pass tail
+                if (head.compareAndSet(first, next)) return next.value;   // next becomes the new dummy
+            }
+        }
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        Queue&lt;Integer&gt; q = new Queue&lt;&gt;();
+        int perProducer = 300_000;
+        AtomicInteger consumed = new AtomicInteger();
+        List&lt;Thread&gt; threads = new ArrayList&lt;&gt;();
+        for (int p = 0; p &lt; 2; p++) {
+            final int id = p;
+            threads.add(new Thread(() -&gt; { for (int i = 0; i &lt; perProducer; i++) q.offer(id * 1_000_000 + i); }));
+        }
+        List&lt;List&lt;Integer&gt;&gt; seen = List.of(new ArrayList&lt;&gt;(), new ArrayList&lt;&gt;());
+        for (List&lt;Integer&gt; mine : seen) {
+            threads.add(new Thread(() -&gt; {
+                while (consumed.get() &lt; 2 * perProducer) {
+                    Integer v = q.poll();
+                    if (v == null) continue;
+                    mine.add(v); consumed.incrementAndGet();
+                }
+            }));
+        }
+        threads.forEach(Thread::start);
+        for (Thread t : threads) t.join();
+        // FIFO per producer: each consumer must see each producer's values in increasing order.
+        boolean inOrder = true;
+        List&lt;Integer&gt; all = new ArrayList&lt;&gt;();
+        for (List&lt;Integer&gt; list : seen) {
+            int[] last = {-1, -1};
+            for (int v : list) { int p = v / 1_000_000; if (v &lt;= last[p]) inOrder = false; last[p] = v; }
+            all.addAll(list);
+        }
+        System.out.println("consumed " + all.size() + " of " + 2 * perProducer + ", all distinct: "
+            + (new HashSet&lt;&gt;(all).size() == all.size()) + ", per-producer FIFO: " + inOrder);
+        System.out.println("helping steps: " + q.helps.sum());
+    }
+}</code></pre></figure>
+</div>
+<div class="pair">
+<pre class="out">consumed 600000 of 600000, all distinct: true, per-producer FIFO: true
+helping steps: 310806</pre>
+<pre class="out">consumed 600000 of 600000, all distinct: true, per-producer FIFO: true
+helping steps: 372475</pre>
+</div>
+<p>Two producers, two consumers, 600,000 values: all delivered once, and each producer's values arrived in order. Threads finished each other's enqueues about 300,000 times. The paper's version also re-checks that <code>head</code> hasn't moved before using what it read, and pairs every pointer with a counter against ABA, because in C a dequeued node can be freed and reused. With a GC and fresh nodes, this version can skip both.</p>
+<p>You don't have to write this at work. <code>ConcurrentLinkedQueue</code> "employs an efficient non-blocking algorithm based on one described in Simple, Fast, and Practical Non-Blocking and Blocking Concurrent Queue Algorithms by Maged M. Michael and Michael L. Scott" (<a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedQueue.html"><code>ConcurrentLinkedQueue</code></a>). Its docs carry two warnings that come straight from being lock-free: "the size method is NOT a constant-time operation", since it must walk the list, and iterators "are weakly consistent". In a lock-free structure there's no moment when the whole thing holds still.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> <code>top.get() ?: return null</code> handles the empty stack in one expression; Java needs an explicit <code>null</code> check before <code>old.next()</code>. Null safety also makes the queue's "only the dummy" case visible in the types: <code>first.next.get()</code> is a <code>Node?</code>, so you can't forget it. <code>generateSequence { stack.pop() }</code> drains until <code>null</code>; Java writes a <code>for</code> loop with an assignment in its condition. Java records make an immutable <code>Node</code> a one-liner, which a Kotlin <code>class</code> with <code>val</code>s matches.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: break the queue on purpose</div>
+  <ol>
+    <li>In <code>offer</code>, delete the helping branch (the <code>else</code> that swings <code>tail</code>). Run the stress test. Does it still pass? Is the queue still lock-free?</li>
+    <li>In <code>poll</code>, remove the <code>first === last</code> check, so <code>head</code> can move past a lagging <code>tail</code>. Run it a few times.</li>
+    <li>Replace your queue with <code>ConcurrentLinkedQueue</code> in the same test and compare the run time.</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>Step 1 usually still passes, because the thread that linked the node will swing <code>tail</code> soon. But it's no longer lock-free: every other enqueuer now spins until that one thread runs again, so a descheduled thread blocks everyone, which is exactly what helping prevents. Step 2 lets <code>tail</code> point at a node that's already been dequeued; the queue may still deliver everything in a short run, which is the trap: concurrency bugs often hide in tests. Step 3: the JDK's version is usually faster. Its source comments explain one reason: "Both head and tail are permitted to lag", and it updates them only once they fall two or more steps behind ("a slack threshold of two"), which saves CASes.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p2">
+  <div class="label">Practice · Treiber's stack</div>
+<p>Finish <code>push</code> and <code>pop</code> for a lock-free stack. The whole state is one <code>AtomicReference</code> to the top node, and nodes never change once built, so every update is a single <code>compareAndSet</code> on <code>top</code>.</p>
+<p><code>pop</code> on an empty stack returns <code>null</code>.</p>
+  <pre class="pg-src"><code class="language-kotlin">import java.util.concurrent.atomic.AtomicReference
+
+class LockFreeStack&lt;T&gt; {
+    private class Node&lt;T&gt;(val value: T, val next: Node&lt;T&gt;?)
+    private val top = AtomicReference&lt;Node&lt;T&gt;?&gt;(null)
+
+    fun push(value: T) {
+        TODO("read top, build a node pointing at it, CAS it in; retry on failure")
+    }
+
+    fun pop(): T? {
+        TODO("read top; if null, return null; CAS top to top.next; retry on failure")
+    }
+}</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class LockFreeStackTest {
+    @Test fun `last in, first out`() {
+        val s = LockFreeStack&lt;String&gt;()
+        s.push("a"); s.push("b"); s.push("c")
+        assertEquals(listOf("c", "b", "a"), listOf(s.pop(), s.pop(), s.pop()))
+    }
+
+    @Test fun `pop on an empty stack returns null`() {
+        val s = LockFreeStack&lt;Int&gt;()
+        assertNull(s.pop())
+        s.push(1); s.pop()
+        assertNull("empty again after one push and one pop", s.pop())
+    }
+
+    @Test fun `two threads pushing lose nothing`() {
+        val s = LockFreeStack&lt;Int&gt;()
+        val threads = List(2) { t -&gt; Thread { for (i in 0 until 20_000) s.push(t * 100_000 + i) } }
+        threads.forEach { it.start() }; threads.forEach { it.join() }
+        val all = generateSequence { s.pop() }.toList()
+        assertEquals("count", 40_000, all.size)
+        assertEquals("distinct", 40_000, all.toSet().size)
+    }
+
+    @Test fun `each thread's own values come out newest first`() {
+        val s = LockFreeStack&lt;Int&gt;()
+        val threads = List(2) { t -&gt; Thread { for (i in 0 until 10_000) s.push(t * 100_000 + i) } }
+        threads.forEach { it.start() }; threads.forEach { it.join() }
+        val all = generateSequence { s.pop() }.toList()
+        for (t in 0..1) {
+            val mine = all.filter { it / 100_000 == t }
+            assertEquals("thread $t", mine.sortedDescending(), mine)
+        }
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
+
+public class Practice {
+    static final class LockFreeStack&lt;T&gt; {
+        private record Node&lt;T&gt;(T value, Node&lt;T&gt; next) {}
+        private final AtomicReference&lt;Node&lt;T&gt;&gt; top = new AtomicReference&lt;&gt;();
+
+        void push(T value) {
+            throw new UnsupportedOperationException("TODO: read top, build a node pointing at it, CAS it in");
+        }
+
+        T pop() {
+            throw new UnsupportedOperationException("TODO: read top; null means empty; CAS top to top.next");
+        }
+    }
+
+    // CHECKS
+    static List&lt;Integer&gt; drain(LockFreeStack&lt;Integer&gt; s) {
+        List&lt;Integer&gt; out = new ArrayList&lt;&gt;();
+        for (Integer v; (v = s.pop()) != null; ) out.add(v);
+        return out;
+    }
+
+    static List&lt;Integer&gt; pushFromTwoThreads(LockFreeStack&lt;Integer&gt; s, int each) throws InterruptedException {
+        Thread a = new Thread(() -&gt; { for (int i = 0; i &lt; each; i++) s.push(i); });
+        Thread b = new Thread(() -&gt; { for (int i = 0; i &lt; each; i++) s.push(100_000 + i); });
+        a.start(); b.start(); a.join(); b.join();
+        return drain(s);
+    }
+
+    public static void main(String[] args) {
+        check("last in, first out", "c b a", () -&gt; {
+            LockFreeStack&lt;String&gt; s = new LockFreeStack&lt;&gt;();
+            s.push("a"); s.push("b"); s.push("c");
+            return s.pop() + " " + s.pop() + " " + s.pop();
+        });
+        check("pop on an empty stack returns null", "null null", () -&gt; {
+            LockFreeStack&lt;Integer&gt; s = new LockFreeStack&lt;&gt;();
+            Integer first = s.pop();
+            s.push(1); s.pop();
+            return first + " " + s.pop();
+        });
+        check("two threads pushing lose nothing", "40000 40000", () -&gt; {
+            List&lt;Integer&gt; all = pushFromTwoThreads(new LockFreeStack&lt;&gt;(), 20_000);
+            return all.size() + " " + new HashSet&lt;&gt;(all).size();
+        });
+        check("each thread's own values come out newest first", true, () -&gt; {
+            List&lt;Integer&gt; all = pushFromTwoThreads(new LockFreeStack&lt;&gt;(), 10_000);
+            int[] last = {Integer.MAX_VALUE, Integer.MAX_VALUE};
+            for (int v : all) { int t = v / 100_000; if (v &gt;= last[t]) return false; last[t] = v; }
+            return true;
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p><code>push</code>: read <code>val old = top.get()</code>, build <code>Node(value, old)</code>, and <code>compareAndSet(old, thatNode)</code>. If the CAS fails, another thread changed <code>top</code> after you read it: loop and build a new node on the new top.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p><code>pop</code>: read <code>top</code>. If it's <code>null</code>, the stack is empty, so return <code>null</code>. Otherwise <code>compareAndSet(old, old.next)</code>, and return <code>old.value</code> only if that CAS won.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>Kotlin's <code>top.get() ?: return null</code> handles the empty case in one line. In Java, test <code>old == null</code> before touching <code>old.next()</code>. Never write <code>top.set(...)</code>: a plain set after a read is exactly the lost-update race from L26.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">import java.util.concurrent.atomic.AtomicReference
+
+class LockFreeStack&lt;T&gt; {
+    private class Node&lt;T&gt;(val value: T, val next: Node&lt;T&gt;?)
+    private val top = AtomicReference&lt;Node&lt;T&gt;?&gt;(null)
+
+    fun push(value: T) {
+        while (true) {
+            val old = top.get()
+            if (top.compareAndSet(old, Node(value, old))) return
+        }
+    }
+
+    fun pop(): T? {
+        while (true) {
+            val old = top.get() ?: return null          // empty: nothing to pop
+            if (top.compareAndSet(old, old.next)) return old.value
+        }
+    }
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
+
+public class Practice {
+    static final class LockFreeStack&lt;T&gt; {
+        private record Node&lt;T&gt;(T value, Node&lt;T&gt; next) {}
+        private final AtomicReference&lt;Node&lt;T&gt;&gt; top = new AtomicReference&lt;&gt;();
+
+        void push(T value) {
+            while (true) {
+                Node&lt;T&gt; old = top.get();
+                if (top.compareAndSet(old, new Node&lt;&gt;(value, old))) return;
+            }
+        }
+
+        T pop() {
+            while (true) {
+                Node&lt;T&gt; old = top.get();
+                if (old == null) return null;                     // empty: nothing to pop
+                if (top.compareAndSet(old, old.next())) return old.value();
+            }
+        }
+    }
+
+    // CHECKS
+    static List&lt;Integer&gt; drain(LockFreeStack&lt;Integer&gt; s) {
+        List&lt;Integer&gt; out = new ArrayList&lt;&gt;();
+        for (Integer v; (v = s.pop()) != null; ) out.add(v);
+        return out;
+    }
+
+    static List&lt;Integer&gt; pushFromTwoThreads(LockFreeStack&lt;Integer&gt; s, int each) throws InterruptedException {
+        Thread a = new Thread(() -&gt; { for (int i = 0; i &lt; each; i++) s.push(i); });
+        Thread b = new Thread(() -&gt; { for (int i = 0; i &lt; each; i++) s.push(100_000 + i); });
+        a.start(); b.start(); a.join(); b.join();
+        return drain(s);
+    }
+
+    public static void main(String[] args) {
+        check("last in, first out", "c b a", () -&gt; {
+            LockFreeStack&lt;String&gt; s = new LockFreeStack&lt;&gt;();
+            s.push("a"); s.push("b"); s.push("c");
+            return s.pop() + " " + s.pop() + " " + s.pop();
+        });
+        check("pop on an empty stack returns null", "null null", () -&gt; {
+            LockFreeStack&lt;Integer&gt; s = new LockFreeStack&lt;&gt;();
+            Integer first = s.pop();
+            s.push(1); s.pop();
+            return first + " " + s.pop();
+        });
+        check("two threads pushing lose nothing", "40000 40000", () -&gt; {
+            List&lt;Integer&gt; all = pushFromTwoThreads(new LockFreeStack&lt;&gt;(), 20_000);
+            return all.size() + " " + new HashSet&lt;&gt;(all).size();
+        });
+        check("each thread's own values come out newest first", true, () -&gt; {
+            List&lt;Integer&gt; all = pushFromTwoThreads(new LockFreeStack&lt;&gt;(), 10_000);
+            int[] last = {Integer.MAX_VALUE, Integer.MAX_VALUE};
+            for (int v : all) { int t = v / 100_000; if (v &gt;= last[t]) return false; last[t] = v; }
+            return true;
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> Nodes are immutable, so a node's <code>next</code> is fixed when it's built, and the only thing that ever changes is <code>top</code>. A CAS on <code>top</code> succeeds only if nobody moved it since you read it, so every push and pop is one indivisible step. That's R. K. Treiber's 1986 design, and it's ABA-safe here because each push allocates a fresh node, and the garbage collector won't recycle a node while any thread still holds it.</p>
+<p><b>Common mistake.</b> Writing <code>val old = top.get()!!</code> in <code>pop</code>, because "the stack has items". It does in a single-threaded test, but with other threads popping, the stack can be emptied between your last check and your read, and <code>!!</code> throws <code>NullPointerException</code>. Handle empty inside the loop, on the value you just read.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2 · Treiber & M–S" data-answer="3">
+  <p class="q">In the Michael–Scott queue, why does a thread that finds <code>tail.next != null</code> swing <code>tail</code> itself?</p>
+  <div class="opts"><button>To steal the other thread's node</button><button>To lock the queue for itself</button><button>To undo the other thread's enqueue</button><button>So nobody waits for stalled threads</button></div>
+  <p class="why">Helping finishes another thread's half-done enqueue, so progress never depends on that thread being scheduled. That's what keeps the queue lock-free.</p>
+  <ol class="whyopts"><li>The node stays where it is. Only the <code>tail</code> pointer moves forward.</li><li>Nothing is locked: helping is one CAS that anyone may do.</li><li>The other enqueue already happened when its node was linked. Helping completes the bookkeeping.</li><li>A stalled enqueuer can't block others, because anyone can finish its second step.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2 · Treiber & M–S" data-answer="1">
+  <p class="q">What is the linearization point of a successful Treiber push?</p>
+  <div class="opts"><button>Allocating the new node object</button><button>Its successful CAS on top</button><button>Reading the current top value</button><button>Returning from the push method</button></div>
+  <p class="why">Before the successful CAS nobody can see the value; after it, every thread can. That single instant is when the push "takes effect".</p>
+  <ol class="whyopts"><li>A new node is private until it's linked in, so no other thread can observe it yet.</li><li>The successful CAS publishes the node atomically: before it the push is invisible, after it complete.</li><li>Reading top changes nothing, and the read may be stale by the time you CAS.</li><li>By the time the method returns, other threads may already have popped the value.</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2 · Treiber & M–S" data-answer="2">
+  <div class="q"><p>An equal string, built at runtime. What does this print?</p>
+<pre><code class="language-kotlin">import java.util.concurrent.atomic.AtomicReference
+
+fun main() {
+    val name = StringBuilder("ad").append("a").toString()   // "ada", built at runtime
+    val ref = AtomicReference(name)
+    println("${ref.get() == "ada"} ${ref.compareAndSet("ada", "grace")}")
+}</code></pre></div>
+  <div class="opts"><button><code>true true</code></button><button><code>false false</code></button><button><code>true false</code></button><button><code>false true</code></button></div>
+  <p class="why">Kotlin's <code>==</code> calls <code>equals</code>, so the contents match: <code>true</code>. But <code>compareAndSet</code> uses reference identity, and the string built by <code>StringBuilder</code> isn't the same object as the literal <code>"ada"</code>, so the CAS fails. That's why lock-free code CASes against the exact reference it read.</p>
+  <ol class="whyopts"><li>The CAS compares identity, not contents, so it fails.</li><li>Kotlin's <code>==</code> is <code>equals</code> (L5), and the contents really are "ada".</li><li>Equal contents, different objects: <code>==</code> says true, CAS says false.</li><li>Both halves are swapped: contents match, identity doesn't.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>Memory order, false sharing, LongAdder</h2><span class="t">~18 min</span></div>
+
+<p>L27 had two settings: plain fields, and <code>volatile</code>. Since JDK 9 there are four, reached through a <dfn>VarHandle</dfn>. Doug Lea's guide puts them in a line: "The new memory order modes are defined with cumulative effect, from weakest to strongest: Plain, Opaque, Release/Acquire, and Volatile" (<a href="https://gee.cs.oswego.edu/dl/html/j9mm.html">Lea, <em>Using JDK 9 Memory Order Modes</em></a>). The JDK spells out what each adds (<a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html"><code>VarHandle</code></a>):</p>
+<table class="cmds">
+  <tr><th>Mode</th><th>Methods</th><th>What it adds (VarHandle docs)</th></tr>
+  <tr><td>Plain</td><td><code>get</code>, <code>set</code>, ordinary fields</td><td>"no observable ordering constraints with respect to threads other than the executing thread"</td></tr>
+  <tr><td>Opaque</td><td><code>getOpaque</code>, <code>setOpaque</code></td><td>"bitwise atomic and coherently ordered with respect to accesses to the same variable"</td></tr>
+  <tr><td>Release/Acquire</td><td><code>setRelease</code>, <code>getAcquire</code></td><td>"Acquire mode reads and their subsequent accesses are ordered after matching Release mode writes and their previous accesses"</td></tr>
+  <tr><td>Volatile</td><td><code>getVolatile</code>, <code>setVolatile</code>, <code>volatile</code> fields</td><td>"all Volatile operations are totally ordered with respect to each other"</td></tr>
+</table>
+<p>Opaque is the tricky one: it promises things about <em>one</em> variable, and "does not directly impose any ordering constraints with respect to other variables beyond Plain mode" (Lea). Release/acquire is the one for publishing: "The causality guarantee of RA mode is needed in producer consumer designs, message-passing designs, and many others." Here is the message-passing test, run on 40 million fresh objects per mode. The writer sets <code>x</code>, then <code>y</code>. The reader reads <code>y</code>, then <code>x</code>. If it ever sees <code>y = 1</code> but <code>x = 0</code>, the two writes, or the two reads, happened out of order:</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · MessagePassing.kt</figcaption>
+<pre><code class="language-kotlin">import java.lang.invoke.MethodHandles
+import java.lang.invoke.VarHandle
+import java.util.concurrent.CyclicBarrier
+import kotlin.concurrent.thread
+
+class Cell { @JvmField var x = 0; @JvmField var y = 0 }   // @JvmField: real public fields a VarHandle can find
+
+val X: VarHandle = MethodHandles.lookup().findVarHandle(Cell::class.java, "x", Int::class.javaPrimitiveType)
+val Y: VarHandle = MethodHandles.lookup().findVarHandle(Cell::class.java, "y", Int::class.javaPrimitiveType)
+
+// The writer sets x, then y. The reader reads y, then x. Seeing y == 1 but x == 0 means the order broke.
+fun broken(mode: String, cells: Array&lt;Cell&gt;): Long {
+    val go = CyclicBarrier(2)
+    var count = 0L
+    val writer = thread {
+        go.await()
+        for (c in cells) when (mode) {
+            "plain" -&gt; { c.x = 1; c.y = 1 }
+            "opaque" -&gt; { X.setOpaque(c, 1); Y.setOpaque(c, 1) }
+            else -&gt; { c.x = 1; Y.setRelease(c, 1) }               // release: earlier writes stay before it
+        }
+    }
+    val reader = thread {
+        go.await()
+        var n = 0L
+        for (c in cells) {
+            val y: Int; val x: Int
+            when (mode) {
+                "plain" -&gt; { y = c.y; x = c.x }
+                "opaque" -&gt; { y = Y.getOpaque(c) as Int; x = X.getOpaque(c) as Int }
+                else -&gt; { y = Y.getAcquire(c) as Int; x = c.x }   // acquire: later reads stay after it
+            }
+            if (y == 1 &amp;&amp; x == 0) n++
+        }
+        count = n
+    }
+    writer.join(); reader.join()
+    return count
+}
+
+fun main() {
+    for (mode in listOf("plain", "opaque", "release/acquire")) {
+        var total = 0L
+        repeat(40) { total += broken(mode, Array(1_000_000) { Cell() }) }
+        println("%-16s y=1 but x=0 seen %d times in 40,000,000 tries".format("$mode:", total))
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · MessagePassing.java</figcaption>
+<pre><code class="language-java">import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.util.concurrent.CyclicBarrier;
+
+public class MessagePassing {
+    static final class Cell { int x, y; }
+    static final VarHandle X, Y;
+    static {
+        try {
+            X = MethodHandles.lookup().findVarHandle(Cell.class, "x", int.class);
+            Y = MethodHandles.lookup().findVarHandle(Cell.class, "y", int.class);
+        } catch (ReflectiveOperationException e) { throw new ExceptionInInitializerError(e); }
+    }
+
+    // The writer sets x, then y. The reader reads y, then x. Seeing y == 1 but x == 0 means the order broke.
+    static long broken(String mode, Cell[] cells) throws Exception {
+        CyclicBarrier go = new CyclicBarrier(2);
+        long[] count = {0};
+        Thread writer = new Thread(() -&gt; {
+            await(go);
+            for (Cell c : cells) switch (mode) {
+                case "plain" -&gt; { c.x = 1; c.y = 1; }
+                case "opaque" -&gt; { X.setOpaque(c, 1); Y.setOpaque(c, 1); }
+                default -&gt; { c.x = 1; Y.setRelease(c, 1); }            // release: earlier writes stay before it
+            }
+        });
+        Thread reader = new Thread(() -&gt; {
+            await(go);
+            long n = 0;
+            for (Cell c : cells) {
+                int y, x;
+                switch (mode) {
+                    case "plain" -&gt; { y = c.y; x = c.x; }
+                    case "opaque" -&gt; { y = (int) Y.getOpaque(c); x = (int) X.getOpaque(c); }
+                    default -&gt; { y = (int) Y.getAcquire(c); x = c.x; }   // acquire: later reads stay after it
+                }
+                if (y == 1 &amp;&amp; x == 0) n++;
+            }
+            count[0] = n;
+        });
+        writer.start(); reader.start(); writer.join(); reader.join();
+        return count[0];
+    }
+
+    static void await(CyclicBarrier b) {
+        try { b.await(); } catch (Exception e) { throw new RuntimeException(e); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        for (String mode : new String[] {"plain", "opaque", "release/acquire"}) {
+            long total = 0;
+            for (int round = 0; round &lt; 40; round++) {
+                Cell[] cells = new Cell[1_000_000];
+                for (int i = 0; i &lt; cells.length; i++) cells[i] = new Cell();
+                total += broken(mode, cells);
+            }
+            System.out.printf("%-16s y=1 but x=0 seen %d times in 40,000,000 tries%n", mode + ":", total);
+        }
+    }
+}</code></pre></figure>
+</div>
+<div class="pair">
+<pre class="out">plain:           y=1 but x=0 seen 0 times in 40,000,000 tries
+opaque:          y=1 but x=0 seen 74 times in 40,000,000 tries
+release/acquire: y=1 but x=0 seen 0 times in 40,000,000 tries</pre>
+<pre class="out">plain:           y=1 but x=0 seen 1 times in 40,000,000 tries
+opaque:          y=1 but x=0 seen 33 times in 40,000,000 tries
+release/acquire: y=1 but x=0 seen 0 times in 40,000,000 tries</pre>
+</div>
+<p>This is real reordering, on the laptop in front of me. Apple silicon is an ARM machine, and ARM lets independent memory accesses complete out of order. The numbers jump around: earlier runs of the same program counted 153 and 134 for plain and 1,008 and 171 for opaque, while this run saw plain reorder only once. What never changed in any run was release/acquire: zero. Two warnings come with it:</p>
+<ul>
+  <li><b>Zero in a test is not a proof.</b> On x86, the hardware keeps stores in order ("On TSO processors including x86, usages of Volatile-read and Acquire-read may have the same implementation", says Lea), so the plain version might show zero there forever, and still be wrong, because the JIT compiler is allowed to reorder plain accesses on any CPU. That's why the OpenJDK team built jcstress, a harness whose README warns that "Most of the tests are probabilistic, and require substantial time to catch all the cases" (<a href="https://github.com/openjdk/jcstress">openjdk/jcstress</a>). The final borrows its idea.</li>
+  <li><b>Default to volatile and the atomics.</b> Weaker modes are for library authors who can argue every case. Even Lea cautions that "RA mode is rarely strong enough to guarantee sensible outcomes when it is possible for two or more threads to write the same variable at the same time."</li>
+</ul>
+
+<h3>False sharing</h3>
+<p>L22 showed that memory moves in 128-byte cache lines on this machine, and previewed the cost: when two cores write <em>different</em> variables on the same line, the line ping-pongs between them. Two threads, each incrementing only its own slot of an <code>AtomicLongArray</code>, 50 million times, nine runs each after a warm-up:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · FalseSharing.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.concurrent.atomic.AtomicLongArray
+import kotlin.concurrent.thread
+
+// Two threads, each incrementing ONLY its own slot. No data is shared; only (maybe) a cache line.
+fun millis(gap: Int): Long {
+    val slots = AtomicLongArray(64)
+    val start = System.nanoTime()
+    val a = thread { repeat(50_000_000) { slots.incrementAndGet(0) } }
+    val b = thread { repeat(50_000_000) { slots.incrementAndGet(gap) } }
+    a.join(); b.join()
+    return (System.nanoTime() - start) / 1_000_000
+}
+
+fun main() {
+    millis(1); millis(32)                                    // warm-up: let the JIT compile the loops
+    for (gap in listOf(1, 32)) {
+        val runs = List(9) { millis(gap) }.sorted()
+        println("slots 0 and %-2d (%3d bytes apart): best %4d ms, median %4d ms, worst %4d ms"
+            .format(gap, gap * 8, runs[0], runs[4], runs[8]))
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · FalseSharing.java</figcaption>
+<pre><code class="language-java">import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLongArray;
+
+public class FalseSharing {
+    // Two threads, each incrementing ONLY its own slot. No data is shared; only (maybe) a cache line.
+    static long millis(int gap) throws InterruptedException {
+        AtomicLongArray slots = new AtomicLongArray(64);
+        Thread a = new Thread(() -&gt; { for (int i = 0; i &lt; 50_000_000; i++) slots.incrementAndGet(0); });
+        Thread b = new Thread(() -&gt; { for (int i = 0; i &lt; 50_000_000; i++) slots.incrementAndGet(gap); });
+        long start = System.nanoTime();
+        a.start(); b.start(); a.join(); b.join();
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        millis(1); millis(32);                                   // warm-up: let the JIT compile the loops
+        for (int gap : new int[] {1, 32}) {
+            long[] runs = new long[9];
+            for (int r = 0; r &lt; runs.length; r++) runs[r] = millis(gap);
+            Arrays.sort(runs);
+            System.out.printf("slots 0 and %-2d (%3d bytes apart): best %4d ms, median %4d ms, worst %4d ms%n",
+                gap, gap * 8, runs[0], runs[4], runs[8]);
+        }
+    }
+}</code></pre></figure>
+</div>
+<div class="pair">
+<pre class="out">slots 0 and 1  (  8 bytes apart): best  197 ms, median 1580 ms, worst 1649 ms
+slots 0 and 32 (256 bytes apart): best  152 ms, median  197 ms, worst  205 ms</pre>
+<pre class="out">slots 0 and 1  (  8 bytes apart): best  190 ms, median 1564 ms, worst 1655 ms
+slots 0 and 32 (256 bytes apart): best   78 ms, median  190 ms, worst  204 ms</pre>
+</div>
+<p>The median shows it: about <b>8 times slower</b> when the two counters share a line, with no shared data at all. The best runs are close together, which is the honest part. This machine has two kinds of cores, and when macOS happens to place both threads so the line stays cheap to share, the effect mostly vanishes. Report medians, run several times, and say which machine you used.</p>
+<p>The fix is <dfn>padding</dfn>: keep hot, independently written fields at least a cache line apart. Here that's just spacing in an array. For fields, the JDK has an annotation, <code>@jdk.internal.vm.annotation.Contended</code> (<a href="https://openjdk.org/jeps/142">JEP 142</a>, JDK 8: "so that the VM can arrange for them not to share cache lines with other fields"). It's JDK-internal: its javadoc warns it "will nearly always add significant space overhead to objects", and outside the JDK it does nothing unless you turn off the VM flag <code>RestrictContended</code>, "Restrict @Contended to trusted classes", which is on by default (<a href="https://github.com/openjdk/jdk/blob/master/src/hotspot/share/runtime/globals.hpp">HotSpot globals.hpp</a>). I tried it, with <code>--add-exports java.base/jdk.internal.vm.annotation=ALL-UNNAMED -XX:-RestrictContended</code>:</p>
+<pre class="out">plain fields:      median 577 ms
+@Contended field:  median 85 ms</pre>
+<details class="solution"><summary>The program (Java only: the annotation is JDK-internal)</summary>
+  <figure class="java"><figcaption>JAVA · Padded.java</figcaption>
+<pre><code class="language-java">import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import jdk.internal.vm.annotation.Contended;
+
+public class Padded {
+    static class Plain { volatile long a; volatile long b; }
+    static class Isolated { volatile long a; @Contended volatile long b; }   // ask the JVM to pad b onto its own line
+
+    static final AtomicLongFieldUpdater&lt;Plain&gt; PA = AtomicLongFieldUpdater.newUpdater(Plain.class, "a");
+    static final AtomicLongFieldUpdater&lt;Plain&gt; PB = AtomicLongFieldUpdater.newUpdater(Plain.class, "b");
+    static final AtomicLongFieldUpdater&lt;Isolated&gt; IA = AtomicLongFieldUpdater.newUpdater(Isolated.class, "a");
+    static final AtomicLongFieldUpdater&lt;Isolated&gt; IB = AtomicLongFieldUpdater.newUpdater(Isolated.class, "b");
+
+    static long millis(Runnable x, Runnable y) throws InterruptedException {
+        Thread a = new Thread(() -&gt; { for (int i = 0; i &lt; 50_000_000; i++) x.run(); });
+        Thread b = new Thread(() -&gt; { for (int i = 0; i &lt; 50_000_000; i++) y.run(); });
+        long start = System.nanoTime();
+        a.start(); b.start(); a.join(); b.join();
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+
+    static long median(Runnable x, Runnable y) throws InterruptedException {
+        long[] runs = new long[9];
+        for (int r = 0; r &lt; runs.length; r++) runs[r] = millis(x, y);
+        Arrays.sort(runs);
+        return runs[4];
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        Plain p = new Plain();
+        Isolated s = new Isolated();
+        millis(() -&gt; PA.incrementAndGet(p), () -&gt; PB.incrementAndGet(p));      // warm-up
+        millis(() -&gt; IA.incrementAndGet(s), () -&gt; IB.incrementAndGet(s));
+        System.out.println("plain fields:      median " + median(() -&gt; PA.incrementAndGet(p), () -&gt; PB.incrementAndGet(p)) + " ms");
+        System.out.println("@Contended field:  median " + median(() -&gt; IA.incrementAndGet(s), () -&gt; IB.incrementAndGet(s)) + " ms");
+    }
+}</code></pre></figure>
+</details>
+<p>Printing the field offsets confirmed the padding: with the flag, the second field sat at byte 152, 136 bytes after the first (<code>ContendedPaddingWidth</code> defaults to 128); without it, at byte 24, right next door. Without the flag, a second run printed 84 and 564 ms, the other way round, even though both classes then have the same layout. That's the thread-placement noise again, and the reason to look at layouts, not only timings.</p>
+
+<h3>LongAdder vs AtomicLong</h3>
+<p>L26 named <code>LongAdder</code>. Now you can see why it works. It keeps "One or more variables that together maintain an initially zero long sum", and "When updates … are contended across threads, the set of variables may grow dynamically to reduce contention" (<a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html"><code>LongAdder</code></a>). Each of those variables is a <code>Cell</code> marked <code>@Contended</code> inside the JDK's <code>Striped64</code>: striping <em>and</em> padding, the two ideas of this part. Every thread does 5 million increments:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Adder.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.LongAdder
+import kotlin.concurrent.thread
+
+const val PER_THREAD = 5_000_000
+
+// Runs `threads` threads that each call inc PER_THREAD times; returns elapsed ms.
+fun millis(threads: Int, inc: () -&gt; Unit): Long {
+    val start = System.nanoTime()
+    List(threads) { thread { repeat(PER_THREAD) { inc() } } }.forEach { it.join() }
+    return (System.nanoTime() - start) / 1_000_000
+}
+
+fun median(threads: Int, inc: () -&gt; Unit) = List(5) { millis(threads, inc) }.sorted()[2]
+
+fun main() {
+    val atomic = AtomicLong()
+    val adder = LongAdder()
+    millis(4) { atomic.incrementAndGet() }; millis(4) { adder.increment() }    // warm-up
+    println("threads  AtomicLong  LongAdder   (median ms for threads x 5M increments)")
+    for (threads in listOf(1, 2, 4, 8, 16)) {
+        println("%7d  %10d  %9d".format(threads, median(threads) { atomic.incrementAndGet() }, median(threads) { adder.increment() }))
+    }
+    println("sums agree with the work done: ${atomic.get() == adder.sum()}")
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Adder.java</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
+
+public class Adder {
+    static final int PER_THREAD = 5_000_000;
+
+    // Runs `threads` threads that each call inc PER_THREAD times; returns elapsed ms.
+    static long millis(int threads, Runnable inc) throws InterruptedException {
+        List&lt;Thread&gt; ts = new ArrayList&lt;&gt;();
+        for (int t = 0; t &lt; threads; t++) ts.add(new Thread(() -&gt; { for (int i = 0; i &lt; PER_THREAD; i++) inc.run(); }));
+        long start = System.nanoTime();
+        for (Thread t : ts) t.start();
+        for (Thread t : ts) t.join();
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+
+    static long median(int threads, Runnable inc) throws InterruptedException {
+        long[] runs = new long[5];
+        for (int r = 0; r &lt; runs.length; r++) runs[r] = millis(threads, inc);
+        Arrays.sort(runs);
+        return runs[2];
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        AtomicLong atomic = new AtomicLong();
+        LongAdder adder = new LongAdder();
+        millis(4, atomic::incrementAndGet); millis(4, adder::increment);     // warm-up
+        System.out.println("threads  AtomicLong  LongAdder   (median ms for threads x 5M increments)");
+        for (int threads : new int[] {1, 2, 4, 8, 16}) {
+            System.out.printf("%7d  %10d  %9d%n", threads, median(threads, atomic::incrementAndGet), median(threads, adder::increment));
+        }
+        System.out.println("sums agree with the work done: " + (atomic.get() == adder.sum()));
+    }
+}</code></pre></figure>
+</div>
+<div class="pair">
+<pre class="out">threads  AtomicLong  LongAdder   (median ms for threads x 5M increments)
+      1           8         19
+      2          54         22
+      4         116         22
+      8         257         22
+     16         444         22
+sums agree with the work done: true</pre>
+<pre class="out">threads  AtomicLong  LongAdder   (median ms for threads x 5M increments)
+      1           8         20
+      2          55         21
+      4         119         21
+      8         261         21
+     16         446         21
+sums agree with the work done: true</pre>
+</div>
+<p>With one thread, <code>AtomicLong</code> wins: "Under low update contention, the two classes have similar characteristics", and the adder's extra machinery costs a little. From 2 threads on, every <code>AtomicLong</code> increment fights for one cache line, and the time grows with the thread count, while <code>LongAdder</code> stays flat at 16 threads doing 16 times the work: "under high contention, expected throughput of this class is significantly higher, at the expense of higher space consumption". The catch is the read: <code>sum()</code> "is <em>NOT</em> an atomic snapshot". Use it for statistics and metrics, and <code>AtomicLong</code> when you need the exact value to decide something, like Practice 1's balance.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you</strong>, and one place where it gets in the way. A VarHandle needs a real field. A Kotlin <code>var</code> property compiles to a <em>private</em> field plus a getter and setter, so <code>findVarHandle</code> from outside the class can't see it; <code>@JvmField</code> exposes the plain field. VarHandle methods have a "signature-polymorphic" shape that Java compiles exactly, while Kotlin passes and returns <code>Any?</code>, so <code>Y.getOpaque(c) as Int</code> boxes. That's fine for a demo and a reason real Kotlin code reaches for atomicfu or the <code>java.util.concurrent.atomic</code> classes instead. <code>List(9) { millis(gap) }.sorted()[4]</code> takes a median in one line.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: measure it yourself</div>
+  <ol>
+    <li>Run <code>FalseSharing</code> with gaps 1, 2, 4, 8 and 16 slots. Where does the slowdown stop on your machine? Compare with your cache-line size from L22.</li>
+    <li>Change <code>MessagePassing</code>'s release/acquire branch to use <code>setOpaque</code> for <code>y</code> but keep <code>getAcquire</code>. What happens to the count, and why does the writer's side matter too?</li>
+    <li>Add a <code>ReentrantLock</code>-protected counter to <code>Adder</code> as a third column.</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>Step 1 is noisy on hybrid CPUs; look at medians, and expect the slowdown to stop once the slots are a full line apart (16 slots here, 8 on a 64-byte-line x86). Step 2 may show reorderings again: release/acquire is a <em>pair</em>, and an acquire read promises ordering only with a matching release write. Step 3: the lock is slower than <code>AtomicLong</code> with one thread and degrades with more threads, but don't assume it always loses to a hot CAS loop: the final measures a case where it wins.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p3">
+  <div class="label">Practice · A striped counter, LongAdder-style</div>
+<p>Build a counter that spreads its writes over several cells, the way <code>LongAdder</code> does. Each caller passes a <code>hint</code> (think: a thread's hash code, which may be negative) that picks its cell.</p>
+<ul><li><code>cellIndex(hint)</code>: which slot of the <code>AtomicLongArray</code> to use. Cells must sit <code>PAD = 16</code> slots (128 bytes) apart, so no two share a cache line.</li>
+<li><code>increment(hint)</code> and <code>sum()</code>.</li></ul>
+  <pre class="pg-src"><code class="language-kotlin">import java.util.concurrent.atomic.AtomicLongArray
+
+const val PAD = 16   // 16 longs = 128 bytes: one cache line on Apple silicon, two on most x86 chips
+
+class StripedCounter(private val stripes: Int) {
+    private val cells = AtomicLongArray(stripes * PAD)
+
+    // Pick a stripe from the hint (any Int, even negative), then spread stripes PAD slots apart.
+    fun cellIndex(hint: Int): Int {
+        TODO("stripe number in 0 until stripes, times PAD")
+    }
+
+    fun increment(hint: Int) {
+        TODO("one atomic add on the chosen cell")
+    }
+
+    fun sum(): Long {
+        TODO("add up every stripe's cell")
+    }
+}</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class StripedCounterTest {
+    @Test fun `a new counter sums to zero`() {
+        assertEquals(0L, StripedCounter(4).sum())
+    }
+
+    @Test fun `stripes sit PAD slots apart`() {
+        val c = StripedCounter(4)
+        assertEquals(listOf(0, 16, 32, 48, 0), (0..4).map { c.cellIndex(it) })
+    }
+
+    @Test fun `a negative hint still picks a valid cell`() {
+        val c = StripedCounter(4)
+        val i = c.cellIndex(-7)
+        assertTrue("index $i must be one of 0, 16, 32, 48", i in listOf(0, 16, 32, 48))
+        c.increment(-7)
+        assertEquals(1L, c.sum())
+    }
+
+    @Test fun `two threads with different hints add up exactly`() {
+        val c = StripedCounter(8)
+        val threads = List(2) { t -&gt; Thread { repeat(50_000) { c.increment(t * 31 - 5) } } }
+        threads.forEach { it.start() }; threads.forEach { it.join() }
+        assertEquals(100_000L, c.sum())
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLongArray;
+
+public class Practice {
+    static final int PAD = 16;   // 16 longs = 128 bytes: one cache line on Apple silicon, two on most x86 chips
+
+    static final class StripedCounter {
+        private final int stripes;
+        private final AtomicLongArray cells;
+        StripedCounter(int stripes) { this.stripes = stripes; this.cells = new AtomicLongArray(stripes * PAD); }
+
+        // Pick a stripe from the hint (any int, even negative), then spread stripes PAD slots apart.
+        int cellIndex(int hint) { throw new UnsupportedOperationException("TODO: stripe number times PAD"); }
+        void increment(int hint) { throw new UnsupportedOperationException("TODO: one atomic add"); }
+        long sum() { throw new UnsupportedOperationException("TODO: add up every stripe's cell"); }
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("a new counter sums to zero", 0L, () -&gt; new StripedCounter(4).sum());
+        check("stripes sit PAD slots apart", "0 16 32 48 0", () -&gt; {
+            StripedCounter c = new StripedCounter(4);
+            return c.cellIndex(0) + " " + c.cellIndex(1) + " " + c.cellIndex(2) + " " + c.cellIndex(3) + " " + c.cellIndex(4);
+        });
+        check("a negative hint still picks a valid cell", "16 1", () -&gt; {
+            StripedCounter c = new StripedCounter(4);
+            int i = c.cellIndex(-7);
+            c.increment(-7);
+            return i + " " + c.sum();
+        });
+        check("two threads with different hints add up exactly", 100_000L, () -&gt; {
+            StripedCounter c = new StripedCounter(8);
+            Thread a = new Thread(() -&gt; { for (int i = 0; i &lt; 50_000; i++) c.increment(-5); });
+            Thread b = new Thread(() -&gt; { for (int i = 0; i &lt; 50_000; i++) c.increment(26); });
+            a.start(); b.start(); a.join(); b.join();
+            return c.sum();
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p><code>sum</code> is a loop over the stripes, reading slot <code>s * PAD</code> for each one. <code>increment</code> is one <code>incrementAndGet</code> on <code>cellIndex(hint)</code>. So the real work is <code>cellIndex</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>A stripe number must be in <code>0 until stripes</code> for <em>any</em> hint, including negative ones. L48 showed that <code>-7 % 4</code> is <code>-3</code> on the JVM, because <code>%</code> keeps the sign of the left side.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p><code>Math.floorMod(hint, stripes) * PAD</code>: <code>floorMod(-7, 4)</code> is 1, so the index is 16. The same call works in Java.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">import java.util.concurrent.atomic.AtomicLongArray
+
+const val PAD = 16   // 16 longs = 128 bytes: one cache line on Apple silicon, two on most x86 chips
+
+class StripedCounter(private val stripes: Int) {
+    private val cells = AtomicLongArray(stripes * PAD)
+
+    // Pick a stripe from the hint (any Int, even negative), then spread stripes PAD slots apart.
+    fun cellIndex(hint: Int): Int = Math.floorMod(hint, stripes) * PAD   // floorMod: never negative (L48)
+
+    fun increment(hint: Int) {
+        cells.incrementAndGet(cellIndex(hint))
+    }
+
+    fun sum(): Long = (0 until stripes).sumOf { cells.get(it * PAD) }
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLongArray;
+
+public class Practice {
+    static final int PAD = 16;   // 16 longs = 128 bytes: one cache line on Apple silicon, two on most x86 chips
+
+    static final class StripedCounter {
+        private final int stripes;
+        private final AtomicLongArray cells;
+        StripedCounter(int stripes) { this.stripes = stripes; this.cells = new AtomicLongArray(stripes * PAD); }
+
+        // Pick a stripe from the hint (any int, even negative), then spread stripes PAD slots apart.
+        int cellIndex(int hint) { return Math.floorMod(hint, stripes) * PAD; }   // floorMod: never negative (L48)
+        void increment(int hint) { cells.incrementAndGet(cellIndex(hint)); }
+        long sum() {
+            long total = 0;
+            for (int s = 0; s &lt; stripes; s++) total += cells.get(s * PAD);
+            return total;
+        }
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("a new counter sums to zero", 0L, () -&gt; new StripedCounter(4).sum());
+        check("stripes sit PAD slots apart", "0 16 32 48 0", () -&gt; {
+            StripedCounter c = new StripedCounter(4);
+            return c.cellIndex(0) + " " + c.cellIndex(1) + " " + c.cellIndex(2) + " " + c.cellIndex(3) + " " + c.cellIndex(4);
+        });
+        check("a negative hint still picks a valid cell", "16 1", () -&gt; {
+            StripedCounter c = new StripedCounter(4);
+            int i = c.cellIndex(-7);
+            c.increment(-7);
+            return i + " " + c.sum();
+        });
+        check("two threads with different hints add up exactly", 100_000L, () -&gt; {
+            StripedCounter c = new StripedCounter(8);
+            Thread a = new Thread(() -&gt; { for (int i = 0; i &lt; 50_000; i++) c.increment(-5); });
+            Thread b = new Thread(() -&gt; { for (int i = 0; i &lt; 50_000; i++) c.increment(26); });
+            a.start(); b.start(); a.join(); b.join();
+            return c.sum();
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> Threads with different hints update different cells, 128 bytes apart, so they neither fight over one CAS target nor share a cache line. That's both of Part 3's lessons in one class, and it's the idea inside <code>LongAdder</code>, whose cells are padded with <code>@Contended</code>. The price is <code>sum()</code>: it reads the cells one by one, so under concurrent updates it isn't an atomic snapshot, just as <code>LongAdder.sum()</code>'s docs warn.</p>
+<p><b>Common mistake.</b> <code>(hint % stripes) * PAD</code>. Hash codes are negative about half the time, <code>-7 % 4</code> is <code>-3</code>, and index <code>-48</code> throws <code>IndexOutOfBoundsException</code>. Use <code>Math.floorMod</code>, or mask with <code>hint and (stripes - 1)</code> when <code>stripes</code> is a power of two (L19's trick).</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3 · Order & sharing" data-answer="0">
+  <p class="q">A producer fills an object, then sets a flag. Which is the weakest flag write that's still safe?</p>
+  <div class="opts"><button>setRelease, read with getAcquire</button><button>setOpaque, read with getOpaque</button><button>Plain write, plain read</button><button>setOpaque, read with getAcquire</button></div>
+  <p class="why">Release keeps the earlier writes before the flag, and acquire keeps the later reads after it: the pair publishes the object. Opaque orders only the flag itself, and the test saw it fail.</p>
+  <ol class="whyopts"><li>The release/acquire pair is exactly the message-passing guarantee, and it scored zero in every run.</li><li>Opaque orders only the flag itself; the test saw stale <code>x</code> dozens of times.</li><li>Plain gives no cross-thread ordering at all, and the JIT may even hoist the read.</li><li>Acquire needs a matching release write. With an opaque write, the data can still arrive late.</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3 · Order & sharing" data-answer="2">
+  <p class="q">Two threads update two different fields and get slower than one thread. The likely cause is…</p>
+  <div class="opts"><button>A hidden lock inside every AtomicLong</button><button>The JIT compiler refusing to compile</button><button>Both fields sharing one cache line</button><button>Too little heap for two threads</button></div>
+  <p class="why">Cores own whole cache lines, so two writers on one line keep stealing it from each other: false sharing. Pad or space the fields a line apart.</p>
+  <ol class="whyopts"><li>Atomics compile to hardware instructions, with no lock involved.</li><li>The loops were warmed up and compiled; the slowdown is in the memory system.</li><li>Different variables, one line: each write invalidates the other core's copy.</li><li>Two longs need no heap to speak of. Memory size isn't the problem here.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3 · Order & sharing" data-answer="1">
+  <p class="q">When is <code>AtomicLong</code> the better choice over <code>LongAdder</code>?</p>
+  <div class="opts"><button>When many threads update one statistic often</button><button>When you must act on exact values</button><button>When memory use doesn't matter at all</button><button>When the counter is never read back</button></div>
+  <p class="why"><code>LongAdder.sum()</code> isn't an atomic snapshot, and it has no compare-and-set. To decide something from the current value, you need one variable you can read and CAS.</p>
+  <ol class="whyopts"><li>That's exactly where <code>LongAdder</code> wins: high contention, read occasionally.</li><li>Checks like "is the balance enough?" need an exact value and a CAS, which only <code>AtomicLong</code> has.</li><li>If memory doesn't matter, <code>LongAdder</code>'s extra cells cost nothing, so that favours it.</li><li>A counter nobody reads is the ideal <code>LongAdder</code> workload.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p4" data-title="Final exercise"><h2>A lock-free bounded stack</h2><span class="t">~20 min</span></div>
+
+<p>Build <code>BoundedStack&lt;T&gt;(capacity)</code> from a blank file in both languages, then test it three ways.</p>
+<ol>
+  <li><b>The structure.</b> Treiber's stack, but <code>push</code> returns <code>false</code> when the stack is full. The trick: store the size <em>in each node</em> (<code>Node(value, next, size)</code>), so the "is it full?" decision and the update use the same snapshot, and one CAS changes both. A separate size counter would need two CASes, and other threads could slip in between them.</li>
+  <li><b>Litmus tests, jcstress-style.</b> Two actor threads race over an array of 10,000 fresh stacks per batch, a million in all, and you count every outcome. (a) Capacity 1, both push: exactly one may win. (b) Capacity 2 holding <code>[0]</code>: one pops while the other pushes 5. Label each outcome ACCEPTABLE or FORBIDDEN.</li>
+  <li><b>Randomized stress.</b> 2,000 rounds from a seeded <code>Random</code>: a random capacity, 2–4 threads, random programs of pushes (unique values) and pops, started together on a <code>CyclicBarrier</code>. Afterwards, check: never over capacity, the size field matches what's really there, nothing popped twice, nothing lost, nothing invented.</li>
+  <li><b>Contention benchmark</b> against a <code>synchronized</code> <code>ArrayDeque</code> stack: 1, 2, 4 and 8 threads each doing 1 million push+pop pairs, median of 3.</li>
+</ol>
+<pre class="out">two pushes race for the last slot (capacity 1): r1, r2, top
+  false, true, 2            570129  ACCEPTABLE
+  true, false, 1            429871  ACCEPTABLE
+pop races push on [0] (capacity 2): popped, pushed, what's left
+  0, true, size 1 [5]       163884  ACCEPTABLE
+  5, true, size 1 [0]       836116  ACCEPTABLE
+randomized stress: 2000 rounds, 0 failed
+threads  lock-free  synchronized   (median ms, threads x 1M push+pop)
+      1          9            10
+      2        147           131
+      4        745           774
+      8       2789           739</pre>
+<p class="note"><b>Do the tests have teeth?</b> I seeded a classic bug: reading the size with a separate <code>size()</code> call <em>before</em> reading <code>top</code>, a check-then-act gap. The litmus test caught it at once: 5,652 runs of <code>true, true, 1</code> and 9,058 of <code>true, true, 2</code>, both FORBIDDEN, out of a million. Two pushes both "won" the last slot. The randomized stress test reported <b>0 failed</b> in 2,000 rounds: its threads rarely collided inside that tiny window. Random stress finds bugs only when the timing lines up, which is why jcstress-style tests hammer one small race millions of times.</p>
+<p><b>Reading the benchmark.</b> With one thread both are about 9–10 ms. With 8 threads all fighting over one <code>top</code>, the lock-free stack was the <em>slowest</em> in both languages. Each failed CAS is wasted work that also drags the cache line between cores, while a contended lock lets one thread run and parks the rest. (The Java run's synchronized column was noisier: 275 ms at 4 threads, 1,446 at 8.) That's Part 1's point measured: lock-free buys a progress guarantee, not speed. Remedies include backing off after a failed CAS, or not having one hot spot at all, like <code>LongAdder</code>.</p>
+<div class="rating-group">
+  <div class="rating" data-id="final-kt" data-label="Final: bounded stack (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-jv" data-label="Final: bounded stack (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+</div>
+<details class="solution"><summary>Reference solutions</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · BoundedStack.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.ArrayDeque
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+import kotlin.random.Random
+
+// ---------- the structure ----------
+interface Stack&lt;T&gt; { fun push(v: T): Boolean; fun pop(): T? }
+
+// Lock-free and bounded: each node remembers the stack's size, so one CAS updates value AND size together.
+class BoundedStack&lt;T&gt;(private val capacity: Int) : Stack&lt;T&gt; {
+    private class Node&lt;T&gt;(val value: T, val next: Node&lt;T&gt;?, val size: Int)
+    private val top = AtomicReference&lt;Node&lt;T&gt;?&gt;(null)
+
+    override fun push(v: T): Boolean {
+        while (true) {
+            val old = top.get()
+            val size = old?.size ?: 0
+            if (size == capacity) return false                       // full: decided from the same snapshot we CAS against
+            if (top.compareAndSet(old, Node(v, old, size + 1))) return true
+        }
+    }
+
+    override fun pop(): T? {
+        while (true) {
+            val old = top.get() ?: return null
+            if (top.compareAndSet(old, old.next)) return old.value
+        }
+    }
+
+    fun size() = top.get()?.size ?: 0
+}
+
+class LockedStack&lt;T&gt;(private val capacity: Int) : Stack&lt;T&gt; {     // the baseline for the benchmark
+    private val items = ArrayDeque&lt;T&gt;()
+    @Synchronized override fun push(v: T) = if (items.size == capacity) false else { items.push(v); true }
+    @Synchronized override fun pop(): T? = items.pollFirst()
+}
+
+// ---------- 1. jcstress-style litmus tests: two actors race, we count every outcome ----------
+// Both actors sweep the same array of fresh states at full speed, so they meet on the same state often.
+fun &lt;S&gt; litmus(name: String, rounds: Int, setup: () -&gt; S, actor1: (S) -&gt; Any?, actor2: (S) -&gt; Any?,
+               observe: (S) -&gt; Any?, acceptable: Set&lt;String&gt;) {
+    val outcomes = sortedMapOf&lt;String, Int&gt;()
+    repeat(rounds / 10_000) {
+        val states = List(10_000) { setup() }
+        val r1 = arrayOfNulls&lt;Any&gt;(states.size); val r2 = arrayOfNulls&lt;Any&gt;(states.size)
+        val barrier = CyclicBarrier(2)
+        val t1 = thread { barrier.await(); for (i in states.indices) r1[i] = actor1(states[i]) }
+        val t2 = thread { barrier.await(); for (i in states.indices) r2[i] = actor2(states[i]) }
+        t1.join(); t2.join()
+        for (i in states.indices) outcomes.merge("${r1[i]}, ${r2[i]}, ${observe(states[i])}", 1, Int::plus)
+    }
+    println(name)
+    for ((o, n) in outcomes) println("  %-24s %7d  %s".format(o, n, if (o in acceptable) "ACCEPTABLE" else "FORBIDDEN"))
+}
+
+// ---------- 2. randomized stress: random programs, then check invariants ----------
+fun stress(rounds: Int, seed: Long): Int {
+    val rnd = Random(seed)
+    var failures = 0
+    var nextValue = 0
+    repeat(rounds) {
+        val capacity = rnd.nextInt(1, 9)
+        val stack = BoundedStack&lt;Int&gt;(capacity)
+        val threads = rnd.nextInt(2, 5)
+        val programs = List(threads) { List(rnd.nextInt(1, 50)) { if (rnd.nextBoolean()) nextValue++ else -1 } }  // -1 = pop
+        val pushed = List(threads) { ArrayList&lt;Int&gt;() }
+        val popped = List(threads) { ArrayList&lt;Int&gt;() }
+        val barrier = CyclicBarrier(threads)
+        List(threads) { t -&gt;
+            thread {
+                barrier.await()
+                for (op in programs[t]) {
+                    if (op &gt;= 0) { if (stack.push(op)) pushed[t] += op } else stack.pop()?.let { popped[t] += it }
+                }
+            }
+        }.forEach { it.join() }
+        val sizeField = stack.size()
+        val left = generateSequence { stack.pop() }.toList()
+        val out = popped.flatten() + left
+        val ok = left.size &lt;= capacity &amp;&amp; sizeField == left.size &amp;&amp;        // never over capacity; size field honest
+            out.size == out.toSet().size &amp;&amp;                                // nothing popped twice
+            out.toSet() == pushed.flatten().toSet()                        // nothing lost, nothing invented
+        if (!ok) failures++
+    }
+    return failures
+}
+
+// ---------- 3. contention benchmark ----------
+fun bench(stack: Stack&lt;Int&gt;, threads: Int): Long {
+    val start = System.nanoTime()
+    List(threads) { thread { repeat(1_000_000) { stack.push(it); stack.pop() } } }.forEach { it.join() }
+    return (System.nanoTime() - start) / 1_000_000
+}
+
+fun main() {
+    litmus("two pushes race for the last slot (capacity 1): r1, r2, top", 1_000_000,
+        { BoundedStack&lt;Int&gt;(1) }, { it.push(1) }, { it.push(2) }, { it.pop() },
+        setOf("true, false, 1", "false, true, 2"))
+    litmus("pop races push on [0] (capacity 2): popped, pushed, what's left", 1_000_000,
+        { BoundedStack&lt;Int&gt;(2).apply { push(0) } }, { it.pop() }, { it.push(5) },
+        { s -&gt; "size ${s.size()} " + generateSequence { s.pop() }.toList() }, setOf("0, true, size 1 [5]", "5, true, size 1 [0]"))
+    println("randomized stress: 2000 rounds, ${stress(2000, 42)} failed")
+
+    bench(BoundedStack(1024), 4); bench(LockedStack(1024), 4)              // warm-up
+    println("threads  lock-free  synchronized   (median ms, threads x 1M push+pop)")
+    for (threads in listOf(1, 2, 4, 8)) {
+        val lf = List(3) { bench(BoundedStack(1024), threads) }.sorted()[1]
+        val lk = List(3) { bench(LockedStack(1024), threads) }.sorted()[1]
+        println("%7d  %9d  %12d".format(threads, lf, lk))
+    }
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · BoundedStack.java</figcaption>
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+public class BoundedStack {
+    // ---------- the structure ----------
+    interface Stack&lt;T&gt; { boolean push(T v); T pop(); }
+
+    // Lock-free and bounded: each node remembers the stack's size, so one CAS updates value AND size together.
+    static final class LockFree&lt;T&gt; implements Stack&lt;T&gt; {
+        private record Node&lt;T&gt;(T value, Node&lt;T&gt; next, int size) {}
+        private final AtomicReference&lt;Node&lt;T&gt;&gt; top = new AtomicReference&lt;&gt;();
+        private final int capacity;
+        LockFree(int capacity) { this.capacity = capacity; }
+
+        public boolean push(T v) {
+            while (true) {
+                Node&lt;T&gt; old = top.get();
+                int size = old == null ? 0 : old.size();
+                if (size == capacity) return false;                    // full: decided from the same snapshot we CAS against
+                if (top.compareAndSet(old, new Node&lt;&gt;(v, old, size + 1))) return true;
+            }
+        }
+
+        public T pop() {
+            while (true) {
+                Node&lt;T&gt; old = top.get();
+                if (old == null) return null;
+                if (top.compareAndSet(old, old.next())) return old.value();
+            }
+        }
+
+        int size() { Node&lt;T&gt; t = top.get(); return t == null ? 0 : t.size(); }
+    }
+
+    static final class Locked&lt;T&gt; implements Stack&lt;T&gt; {          // the baseline for the benchmark
+        private final ArrayDeque&lt;T&gt; items = new ArrayDeque&lt;&gt;();
+        private final int capacity;
+        Locked(int capacity) { this.capacity = capacity; }
+        public synchronized boolean push(T v) { if (items.size() == capacity) return false; items.push(v); return true; }
+        public synchronized T pop() { return items.pollFirst(); }
+    }
+
+    static List&lt;Integer&gt; drain(LockFree&lt;Integer&gt; s) {
+        List&lt;Integer&gt; out = new ArrayList&lt;&gt;();
+        for (Integer v; (v = s.pop()) != null; ) out.add(v);
+        return out;
+    }
+
+    static void await(CyclicBarrier b) {
+        try { b.await(); } catch (Exception e) { throw new RuntimeException(e); }
+    }
+
+    // ---------- 1. jcstress-style litmus tests: two actors race, we count every outcome ----------
+    // Both actors sweep the same array of fresh states at full speed, so they meet on the same state often.
+    static &lt;S&gt; void litmus(String name, int rounds, Supplier&lt;S&gt; setup, Function&lt;S, Object&gt; actor1, Function&lt;S, Object&gt; actor2,
+                           Function&lt;S, Object&gt; observe, Set&lt;String&gt; acceptable) throws InterruptedException {
+        Map&lt;String, Integer&gt; outcomes = new TreeMap&lt;&gt;();
+        for (int batch = 0; batch &lt; rounds / 10_000; batch++) {
+            List&lt;S&gt; states = new ArrayList&lt;&gt;();
+            for (int i = 0; i &lt; 10_000; i++) states.add(setup.get());
+            Object[] r1 = new Object[states.size()], r2 = new Object[states.size()];
+            CyclicBarrier barrier = new CyclicBarrier(2);
+            Thread t1 = new Thread(() -&gt; { await(barrier); for (int i = 0; i &lt; states.size(); i++) r1[i] = actor1.apply(states.get(i)); });
+            Thread t2 = new Thread(() -&gt; { await(barrier); for (int i = 0; i &lt; states.size(); i++) r2[i] = actor2.apply(states.get(i)); });
+            t1.start(); t2.start(); t1.join(); t2.join();
+            for (int i = 0; i &lt; states.size(); i++) outcomes.merge(r1[i] + ", " + r2[i] + ", " + observe.apply(states.get(i)), 1, Integer::sum);
+        }
+        System.out.println(name);
+        outcomes.forEach((o, n) -&gt; System.out.printf("  %-24s %7d  %s%n", o, n, acceptable.contains(o) ? "ACCEPTABLE" : "FORBIDDEN"));
+    }
+
+    // ---------- 2. randomized stress: random programs, then check invariants ----------
+    static int stress(int rounds, long seed) throws InterruptedException {
+        Random rnd = new Random(seed);
+        int failures = 0, nextValue = 0;
+        for (int round = 0; round &lt; rounds; round++) {
+            int capacity = 1 + rnd.nextInt(8);
+            LockFree&lt;Integer&gt; stack = new LockFree&lt;&gt;(capacity);
+            int threads = 2 + rnd.nextInt(3);
+            List&lt;int[]&gt; programs = new ArrayList&lt;&gt;();
+            for (int t = 0; t &lt; threads; t++) {
+                int[] ops = new int[1 + rnd.nextInt(49)];
+                for (int k = 0; k &lt; ops.length; k++) ops[k] = rnd.nextBoolean() ? nextValue++ : -1;   // -1 = pop
+                programs.add(ops);
+            }
+            List&lt;List&lt;Integer&gt;&gt; pushed = new ArrayList&lt;&gt;(), popped = new ArrayList&lt;&gt;();
+            List&lt;Thread&gt; workers = new ArrayList&lt;&gt;();
+            CyclicBarrier barrier = new CyclicBarrier(threads);
+            for (int t = 0; t &lt; threads; t++) {
+                List&lt;Integer&gt; myPushed = new ArrayList&lt;&gt;(), myPopped = new ArrayList&lt;&gt;();
+                pushed.add(myPushed); popped.add(myPopped);
+                int[] ops = programs.get(t);
+                Thread w = new Thread(() -&gt; {
+                    await(barrier);
+                    for (int op : ops) {
+                        if (op &gt;= 0) { if (stack.push(op)) myPushed.add(op); }
+                        else { Integer v = stack.pop(); if (v != null) myPopped.add(v); }
+                    }
+                });
+                workers.add(w); w.start();
+            }
+            for (Thread w : workers) w.join();
+            int sizeField = stack.size();
+            List&lt;Integer&gt; left = drain(stack);
+            List&lt;Integer&gt; out = new ArrayList&lt;&gt;(left);
+            popped.forEach(out::addAll);
+            Set&lt;Integer&gt; pushedAll = new HashSet&lt;&gt;();
+            pushed.forEach(pushedAll::addAll);
+            boolean ok = left.size() &lt;= capacity &amp;&amp; sizeField == left.size()     // never over capacity; size field honest
+                &amp;&amp; out.size() == new HashSet&lt;&gt;(out).size()                         // nothing popped twice
+                &amp;&amp; new HashSet&lt;&gt;(out).equals(pushedAll);                           // nothing lost, nothing invented
+            if (!ok) failures++;
+        }
+        return failures;
+    }
+
+    // ---------- 3. contention benchmark ----------
+    static long bench(Stack&lt;Integer&gt; stack, int threads) throws InterruptedException {
+        List&lt;Thread&gt; ts = new ArrayList&lt;&gt;();
+        for (int t = 0; t &lt; threads; t++) ts.add(new Thread(() -&gt; { for (int i = 0; i &lt; 1_000_000; i++) { stack.push(i); stack.pop(); } }));
+        long start = System.nanoTime();
+        for (Thread t : ts) t.start();
+        for (Thread t : ts) t.join();
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+
+    static long median3(Supplier&lt;Stack&lt;Integer&gt;&gt; make, int threads) throws InterruptedException {
+        long[] r = {bench(make.get(), threads), bench(make.get(), threads), bench(make.get(), threads)};
+        java.util.Arrays.sort(r);
+        return r[1];
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        litmus("two pushes race for the last slot (capacity 1): r1, r2, top", 1_000_000,
+            () -&gt; new LockFree&lt;Integer&gt;(1), s -&gt; s.push(1), s -&gt; s.push(2), s -&gt; s.pop(),
+            Set.of("true, false, 1", "false, true, 2"));
+        litmus("pop races push on [0] (capacity 2): popped, pushed, what's left", 1_000_000,
+            () -&gt; { LockFree&lt;Integer&gt; s = new LockFree&lt;&gt;(2); s.push(0); return s; }, s -&gt; s.pop(), s -&gt; s.push(5),
+            s -&gt; "size " + s.size() + " " + drain(s), Set.of("0, true, size 1 [5]", "5, true, size 1 [0]"));
+        System.out.println("randomized stress: 2000 rounds, " + stress(2000, 42) + " failed");
+
+        bench(new LockFree&lt;&gt;(1024), 4); bench(new Locked&lt;&gt;(1024), 4);          // warm-up
+        System.out.println("threads  lock-free  synchronized   (median ms, threads x 1M push+pop)");
+        for (int threads : new int[] {1, 2, 4, 8}) {
+            System.out.printf("%7d  %9d  %12d%n", threads, median3(() -&gt; new LockFree&lt;&gt;(1024), threads), median3(() -&gt; new Locked&lt;&gt;(1024), threads));
+        }
+    }
+}</code></pre></figure>
+  </div>
+  <p><b>Design notes:</b></p>
+  <ul>
+    <li>Both litmus outcomes of test (b) appear, in very different proportions. The ratio only tells you about scheduling. What matters is that no FORBIDDEN row ever appears.</li>
+    <li>The size lives in immutable nodes, so <code>size()</code> is one volatile read and always matches some real state of the stack. Compare <code>ConcurrentLinkedQueue.size()</code>, which has to walk the list.</li>
+    <li>The full run takes tens of seconds on my machine, mostly the 8-thread benchmark. Shrink the rounds while you develop.</li>
+  </ul>
+</details>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p4"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="1">
+  <p class="q">A teammate proposes replacing a <code>synchronized</code> queue with a hand-written lock-free one "for speed". Your first response?</p>
+  <div class="opts"><button>Agree, since lock-free is always faster</button><button>Measure it, and try ConcurrentLinkedQueue first</button><button>Refuse, since lock-free code never works</button><button>Agree, but add volatile everywhere instead</button></div>
+  <p class="why">Lock-free gives a progress guarantee, not guaranteed speed: the final measured it losing at 8 threads. The JDK already ships a tested Michael–Scott queue.</p>
+  <ol class="whyopts"><li>The final's benchmark shows a lock-free stack losing to a lock under heavy contention.</li><li>Measure the real workload, and use the JDK's proven implementation before writing your own.</li><li>It works when done carefully, as the stress tests in this lesson showed.</li><li><code>volatile</code> gives visibility, not atomic read-modify-write, so it can't replace the queue's CASes.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="3">
+  <p class="q">A concurrency test passed 10 million times on your laptop. What does that show?</p>
+  <div class="opts"><button>The code is now proven correct</button><button>The code is correct on x86</button><button>The bug simply needs more threads</button><button>Only that this race wasn't seen</button></div>
+  <p class="why">Concurrency tests are probabilistic: the seeded bug slipped past 2,000 stress rounds, and plain-mode reordering showed up only some runs. Passing tests raise confidence; the argument (linearization points, happens-before) is what proves it.</p>
+  <ol class="whyopts"><li>Tests can only find bugs. The seeded bug passed 2,000 stress rounds.</li><li>A different CPU model can expose reorderings your machine never shows, and the JIT may reorder anywhere.</li><li>More threads may help, but the claim is still unproven either way.</li><li>Passing shows only that this run didn't hit the interleaving. Correctness needs an argument.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="0">
+  <p class="q">L27's deadlock needed two locks taken in opposite orders. Can a lock-free stack deadlock?</p>
+  <div class="opts"><button>No, nobody ever waits on another</button><button>Yes, if two threads push together</button><button>Yes, whenever the CAS fails twice</button><button>Only when it's full and empty</button></div>
+  <p class="why">Deadlock needs threads holding resources while waiting for each other. A CAS loop holds nothing: a failed CAS just retries, and some thread always succeeds.</p>
+  <ol class="whyopts"><li>No thread holds anything while it retries, so there's no cycle of waiting.</li><li>Simultaneous pushes cause retries, and one of them always succeeds.</li><li>A failed CAS means another thread succeeded. That's progress, not a stall.</li><li>A stack can't be full and empty at once, and neither state makes anyone wait.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>Define lock-free and wait-free in one sentence each, and say which a CAS loop is.</li>
+    <li>Draw the ABA interleaving on a three-node stack, and give two ways to prevent it.</li>
+    <li>Write Treiber's <code>push</code> and <code>pop</code> from memory, in both languages.</li>
+    <li>Explain why the Michael–Scott enqueue needs helping, in two sentences.</li>
+    <li>Plain, opaque, release/acquire, volatile: which one publishes an object safely, and what did the test count for the other two?</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary source for this lesson</b>
+  Herlihy, Shavit, Luchangco and Spear, <a href="https://shop.elsevier.com/books/the-art-of-multiprocessor-programming/herlihy/978-0-12-415950-1"><em>The Art of Multiprocessor Programming</em></a> (2nd ed., 2020): the standard text on progress guarantees, linearizability and lock-free structures. Then the 9-page paper behind <code>ConcurrentLinkedQueue</code>, Michael and Scott's <a href="https://www.cs.rochester.edu/u/scott/papers/1996_PODC_queues.pdf">"Simple, Fast, and Practical Non-Blocking and Blocking Concurrent Queue Algorithms"</a> (PODC 1996), and Doug Lea's <a href="https://gee.cs.oswego.edu/dl/html/j9mm.html"><em>Using JDK 9 Memory Order Modes</em></a> for the four access modes. To test real concurrent Java code, use <a href="https://github.com/openjdk/jcstress">jcstress</a>.
+</div>
+
+<p><b>Reference sheet:</b> <a href="../reference/concurrency.html">Concurrency</a>.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "how does <code>ConcurrentHashMap</code> avoid locking on reads?" or "what's an elimination backoff stack?" are exactly the right kind.</p>
+
+<div class="lesson-nav">
+  <a href="0028-executors-and-virtual-threads.html">← L28 · Executors &amp; Virtual Threads</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

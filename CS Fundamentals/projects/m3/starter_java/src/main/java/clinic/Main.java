@@ -21,8 +21,13 @@ public class Main {
             System.exit(2);
         }
 
+        System.out.print(runReport(file));
+    }
+
+    /** The whole program minus argument checking: the seam the golden tests call. */
+    public static String runReport(File file) throws IOException {
         List<String> lines = new LogReader(file).readLines();
         Stats stats = new Analyzer().analyze(lines);
-        System.out.print(new ReportWriter().render(stats));
+        return new ReportWriter().render(stats);
     }
 }

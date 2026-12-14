@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E23 · Columnar Storage &amp; Analytics</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  /* keep code in table headers as typed (th is uppercased by course.css) */
+  .vs th code { text-transform: none; letter-spacing: 0; }
+</style>
+</head>
+<body data-lesson="e23">
+<main>
+
+<div class="kicker">Elective E23 · Databases &amp; data · take after L56 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>Columnar Storage &amp; Analytics</h1>
+<p class="subtitle">Why analytics databases store a table column by column: measured scans, the five encodings that make columns small, min/max statistics that skip whole blocks, and the Parquet-and-warehouse world built on top.</p>
+
+<div class="lesson-meta">
+  <span><b>~90–105 min</b> · warm-up + 3 parts + final</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<p class="note">This is an optional elective: no core lesson depends on it. It assumes L56 (storage engines, LSM-trees), L22's cache lines and L48's bit operations. If you took <a href="e20-query-engine.html">E20 Inside a Query Engine</a>, Part 3's batch operators are its Volcano iterators done a block at a time.</p>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  You'll build a tiny column store: it loads two million events from a CSV into one encoded file a fifth of the CSV's size, answers <code>GROUP BY</code> with <code>SUM</code> while skipping the row groups its statistics rule out, and gives exactly the same answers as SQLite, which you'll time side by side.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · Rows or columns, measured</a><span class="t">20 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · Encodings and zone maps</a><span class="t">22 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · Parquet, vectors and warehouses</a><span class="t">18 min</span></li>
+  <li data-part="p4"><a href="#p4">Final exercise: a tiny column store</a><span class="t">20 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e23/</code>. Every output on this page comes from a real run: JDK 26.0.2, Kotlin 2.4.20 and SQLite 3.51.0 on an Apple M5 Max with 128 GB of memory and 128-byte cache lines. Timings are best-of-15 (best-of-5 in the final) after warm-up, as in L16; yours will differ, and so will mine from run to run by 10–40% for the smallest numbers. The programs share <code>Events</code> (ten million seeded events as columns) and <code>Codecs</code>: compile them together, for example <code>kotlinc Events.kt Codecs.kt Encodings.kt -include-runtime -d enc.jar</code>, or put the Java files in one folder and run <code>java Encodings.java</code>. Give the JVM room: the Part 1 program holds about 1.5 GB.</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L22, L48 and L56</h2><span class="t">~5 min</span></div>
+<div class="warmup">
+  <div class="label">From memory: no peeking</div>
+  <ol>
+    <li>How many bytes does a cache line hold on the M5 Max L22 measured, and how many <code>long</code>s is that?</li>
+    <li>Write the expression that keeps the lowest 7 bits of an <code>int</code>, in Kotlin and in Java.</li>
+  </ol>
+</div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="1">
+  <p class="q">L22: a loop reads one <code>long</code> field from each of ten million objects. Why does the order of the objects in memory matter?</p>
+  <div class="opts"><button>The JIT refuses to compile scattered loops</button><button>Each fetched line holds little useful data</button><button>Scattered objects are slower to garbage collect</button><button>Java checks bounds once per memory page</button></div>
+  <p class="why">Memory arrives a cache line at a time. Objects laid out one after another let each line, and the hardware prefetcher, serve several reads; scattered objects make almost every read a new line. Part 1 measures exactly this.</p>
+  <ol class="whyopts"><li>The JIT compiles the loop the same way. The difference is in the memory system, not the code.</li><li>A line brings 128 bytes, and a scattered read uses only 8 of them.</li><li>GC cost isn't part of the loop's time. The loop only reads.</li><li>Bounds checks are per array access, and the JIT often removes them. Pages aren't involved.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="3">
+  <p class="q">L48: what does <code>x and 0x7F</code> (Java: <code>x &amp; 0x7F</code>) keep?</p>
+  <div class="opts"><button>The highest seven bits of x</button><button>Everything except the lowest seven bits</button><button>The sign bit and nothing else</button><button>The lowest seven bits of x</button></div>
+  <p class="why"><code>0x7F</code> is <code>0111 1111</code>: seven ones at the bottom. AND keeps a bit only where the mask has a 1. Bit-packing in Part 2 is built from this and shifts.</p>
+  <ol class="whyopts"><li>The mask's ones are at the bottom, so the high bits are cleared.</li><li>That would be <code>x and 0x7F.inv()</code>, the inverted mask.</li><li>The sign bit is bit 31 (or 63); the mask's bit there is 0.</li><li>Seven 1 bits at the bottom of the mask keep exactly those seven bits.</li></ol>
+</div>
+<div class="quiz" data-id="w-3" data-group="Warm-up" data-answer="0">
+  <p class="q">L56: SSTables are written once and never changed. What does that make easy for an analytics file format too?</p>
+  <div class="opts"><button>Computing statistics once while writing</button><button>Updating single values in place</button><button>Locking rows for concurrent writers</button><button>Storing rows in arrival order</button></div>
+  <p class="why">A file written in one pass, and never modified, can carry summaries (min, max, counts) that stay true forever. Parquet writes its statistics into the footer after the data, for exactly that reason.</p>
+  <ol class="whyopts"><li>Nothing will change later, so the min and max computed at write time stay correct.</li><li>Immutability rules that out: a change means writing a new file.</li><li>Nobody writes to an immutable file, so there's nothing to lock.</li><li>Immutable files can be sorted any way you like before writing; Part 2 shows why you'd want to.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>Rows or columns, measured</h2><span class="t">~20 min</span></div>
+
+<p>Every database so far stored a table row by row. That's right for the work an application does: <dfn>OLTP</dfn>, online transaction processing. A request reads or writes a handful of whole rows, found through an index: "load order 42 with its lines", "insert this payment". Analytics asks the opposite kind of question. <dfn>OLAP</dfn>, online analytical processing, reads millions of rows but only a few of their columns: "revenue per country last quarter", "how many users clicked but didn't buy". The two workloads want different storage.</p>
+<table class="vs">
+  <tr><th></th><th>OLTP (the app's database)</th><th>OLAP (analytics)</th></tr>
+  <tr><td>A typical query</td><td>one customer's orders</td><td>revenue per country per month</td></tr>
+  <tr><td>Rows touched</td><td>a few, by key</td><td>millions, by scan</td></tr>
+  <tr><td>Columns needed</td><td>most of each row</td><td>a few of many</td></tr>
+  <tr><td>Writes</td><td>many small, concurrent</td><td>big batches, appended</td></tr>
+  <tr><td>Best layout</td><td>rows, plus B-tree indexes (L35)</td><td>columns, compressed, with statistics</td></tr>
+</table>
+
+<h3>One column, four layouts</h3>
+<p>Here is the question in miniature. Ten million web-shop events, five fields each, and the query <code>SELECT SUM(amount)</code>. <code>Events</code> generates them with a fixed seed, already as columns: one <code>LongArray</code> or <code>IntArray</code> per field.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Events.kt</figcaption>
+<!--CODE:e23/Events.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Events.java</figcaption>
+<!--CODE:e23/Events.java--></figure>
+</div>
+<p><code>Layout</code> then sums <code>amount</code> four ways: from a list of <code>Event</code> objects (what an ORM gives you), from the same objects shuffled, from one row-major <code>long</code> array with the five fields side by side, and from the <code>amount</code> column alone. The second half of the file is the subject of the next section.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Layout.kt</figcaption>
+<!--CODE:e23/Layout.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Layout.java</figcaption>
+<!--CODE:e23/Layout.java--></figure>
+</div>
+<pre class="out"><!--OUT:Layout.kt--></pre>
+<ul>
+  <li><b>The column wins, but by less than you might expect</b>: 2.2 ms against 3.7 ms for row-major. The row-major scan reads every fifth <code>long</code>, so each 128-byte cache line (L22) carries about three useful values instead of sixteen. This machine's memory bandwidth is enormous, so even 400 MB takes only a few milliseconds.</li>
+  <li><b>Objects are only as good as their placement.</b> Allocated in order, the objects sit nearly side by side, and the scan stays fast (this number varied between 5 and 9 ms across my runs). Shuffle the list, and every read jumps somewhere new: ten times slower, with the same objects and the same code. That's L22's locality, at full size.</li>
+  <li><b>The bigger win is bytes.</b> Summing a column reads 80 MB; a row store reads all 400 MB to get the same answer. In memory that's a factor of two in time here. On disk, or over a network from object storage, where bandwidth is far lower, reading a fifth of the bytes is most of the story.</li>
+</ul>
+
+<h3>Late materialisation</h3>
+<p>Add a filter: <code>WHERE country = 'NZ' AND type = 'purchase'</code>. The obvious way builds each row, then tests it ("early materialisation"). A column store tests the columns first, as integer codes, and builds nothing until it knows which rows survive. <code>select</code> returns a <dfn>selection vector</dfn>, the positions that match; <code>refine</code> narrows it with the second column, visiting only those positions; <code>amount</code> is read for the 4,029 survivors alone.</p>
+<p>The output shows the difference: 15.2 ms against 2.5 ms, six times faster, on the same data in memory. Daniel Abadi, Samuel Madden and Nabil Hachem's SIGMOD 2008 paper <a href="https://www.cs.umd.edu/~abadi/papers/abadi-sigmod08.pdf">"Column-Stores vs. Row-Stores: How Different Are They Really?"</a> took a column store apart, optimisation by optimisation. It found that the column layout alone wasn't the point: compression and late materialisation were among the biggest contributors to the speedup.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><code>LongArray</code> and <code>IntArray</code> compile to Java's primitive <code>long[]</code> and <code>int[]</code>: no boxing, same layout. A Kotlin <code>List&lt;Long&gt;</code>, like Java's <code>List&lt;Long&gt;</code>, would box every value into an object and undo the whole point of this part.</li>
+    <li><code>class Event(val ts: Long, …)</code> and Java's <code>record Event(long ts, …)</code> produce the same object layout. Standard Java 25 and 26 can't store an array of objects inline, as structs; the row-major <code>long</code> array is how you fake it. Project Valhalla's value classes (<a href="https://openjdk.org/jeps/401">JEP 401</a>, integrated for JDK 28 as a preview) start to change that.</li>
+    <li><code>bestMs { … }</code> takes a trailing lambda returning <code>Long</code>; Java passes a <code>LongSupplier</code>, which avoids boxing the result.</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: order the filters</div>
+  <ol>
+    <li>Swap the two filters in <code>sumLate</code>: select on <code>type</code> first (purchases are 4% of rows), then refine on <code>country</code> (NZ is about 1%). Predict whether it gets faster or slower, then time both orders.</li>
+    <li>Print the size of the selection vector after the first filter in each order.</li>
+    <li>Write one sentence: what should a query planner know to pick the order?</li>
+  </ol>
+  <details class="solution"><summary>What to check</summary>
+    <p>NZ first keeps 100,034 positions after the first scan; purchase first keeps about 400,000, four times more, so the second filter does four times more random-access work. Both orders scan one full column first, which is most of the time, so the gap is modest. Expect "NZ first" to win by a little, and check your own numbers. A planner picks the most selective filter first, and to know which that is, it needs statistics: how often each value occurs. That's what the cost-based optimisers of <a href="e20-query-engine.html">E20</a> keep, and what Part 2's zone maps summarise per block.</p>
+  </details>
+</div>
+
+<!--PRACTICE:e23/practice/p1-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1 · Rows and columns" data-answer="2">
+  <p class="q">Which query gains most from a column layout?</p>
+  <div class="opts"><button>Load order 42 with every field</button><button>Insert one new payment row now</button><button>Average price per category, all orders</button><button>Update one customer's email address today</button></div>
+  <p class="why">An aggregate over every row that needs only two columns reads a fraction of the table from a column store. The other three are OLTP: a few whole rows by key, where a row store with an index is the right tool.</p>
+  <ol class="whyopts"><li>One row, all fields: a row store reads it in one place, a column store in many.</li><li>An insert touches every column; in a column store that's one write per column file.</li><li>It scans every order but reads only <code>price</code> and <code>category</code>.</li><li>A single-row update is classic OLTP, and expensive in compressed columns.</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1 · Rows and columns" data-answer="0">
+  <p class="q">Shuffling the list of <code>Event</code> objects made the same sum ten times slower. Why?</p>
+  <div class="opts"><button>Most reads now miss the cache</button><button>The shuffled list contains more objects</button><button>The JIT recompiled the summing loop</button><button>Garbage collection ran during the loop</button></div>
+  <p class="why">The objects didn't move; the order of visiting them did. Visiting them in allocation order walks memory forwards, which the caches and prefetcher love. Shuffled, nearly every read is a fresh line from main memory.</p>
+  <ol class="whyopts"><li>Each access lands on a different, unpredictable cache line.</li><li><code>shuffled</code> returns the same ten million references in a new order.</li><li>The loop is the same code for both lists. Only the memory pattern differs.</li><li>The loop allocates nothing, so the GC has no reason to run.</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1 · Rows and columns" data-answer="3">
+  <p class="q">What does "late materialisation" put off until the end?</p>
+  <div class="opts"><button>Reading the file footer metadata</button><button>Compressing the columns on disk</button><button>Sorting the result for display</button><button>Assembling whole rows from columns</button></div>
+  <p class="why">Filters run on columns and pass positions along. Rows (or the columns the result needs) are fetched only for the positions that survive every filter.</p>
+  <ol class="whyopts"><li>The footer is read first, because it says where the columns are.</li><li>Compression happens when the data is written, long before a query.</li><li>Sorting the output is unrelated: it's the last step in either strategy.</li><li>Tuples are built only for surviving positions, so most rows are never built.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>Encodings and zone maps</h2><span class="t">~22 min</span></div>
+
+<p>A column holds one type, often with few distinct values or values close to their neighbours. That makes columns far easier to compress than rows, and a column store picks an encoding per column (often per block of a column). Five encodings cover most of it:</p>
+<ul>
+  <li><b>Dictionary.</b> Store each distinct value once, and the column as small integer codes. <code>country</code> has 12 values: 4 bits each.</li>
+  <li><b>Bit-packing.</b> Store each value in exactly as many bits as the largest needs, back to back. <code>user</code> goes up to 100,000: 17 bits, not 32.</li>
+  <li><b>Run-length encoding (RLE).</b> Store <code>(value, count)</code> for each run of equal neighbours. Brilliant on sorted data, useless on shuffled data.</li>
+  <li><b>Delta.</b> Store the difference from the previous value. Timestamps that arrive in order have small gaps: 0 to 518 ms here, so 10 bits.</li>
+  <li><b>Frame of reference (FOR).</b> Per block, store the minimum once and each value as an offset from it, bit-packed at the block's own width.</li>
+</ul>
+<p>Parquet uses the same toolbox. Its dictionary encoding "builds a dictionary of values encountered in a given column" and stores the codes with its "Run Length Encoding / Bit-Packing Hybrid", and its <code>DELTA_BINARY_PACKED</code> encoding stores, per block, a "min delta" followed by miniblocks, "each of them binary packed with its own bit width" (<a href="https://parquet.apache.org/docs/file-format/data-pages/encodings/">Parquet encodings</a>). That's delta plus frame of reference, the combination this part builds by hand.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Codecs.kt</figcaption>
+<!--CODE:e23/Codecs.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Codecs.java</figcaption>
+<!--CODE:e23/Codecs.java--></figure>
+</div>
+<p><code>BitPack</code> is L48 in practice: the value goes in at bit offset <code>i × bits</code>, shifted with <code>shl</code>, and spills into the next <code>long</code> when it straddles a word boundary. One edge case bit me while writing it: a block of identical values needs 0 bits, and an empty array, which <code>pack</code> has to return before touching <code>words[0]</code>. <code>Encodings</code> applies each encoding to its natural column:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Encodings.kt</figcaption>
+<!--CODE:e23/Encodings.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Encodings.java</figcaption>
+<!--CODE:e23/Encodings.java--></figure>
+</div>
+<pre class="out"><!--OUT:Encodings.kt--></pre>
+<ul>
+  <li><b>Low-cardinality strings shrink most</b>: 12× and 33× for <code>country</code> and <code>type</code>. Dictionary encoding also makes filtering faster, as Part 1 showed: comparing small ints, not strings.</li>
+  <li><b>FOR on <code>amount</code> disappoints</b>: 4.2×. One purchase in a block of 1,024 forces 15 bits on the whole block, and with 4% purchases, every block has one.</li>
+  <li><b>Sorting changes everything.</b> Sorted, <code>country</code> collapses from 8.5 million runs to 12. And sorting the rows by <code>type</code> puts every purchase together, so 96% of the <code>amount</code> blocks become all zeros: 18.8 MB becomes 0.8 MB. The sort key of a table is a compression decision for <em>every</em> column, not just the one you sort by.</li>
+  <li><b>Decoding costs CPU.</b> Summing from FOR blocks took 6.2 ms against 2.2 ms for the plain array, because my <code>BitPack.get</code> decodes one value at a time. In memory, on this machine, plain wins. Real engines decode whole blocks with SIMD instructions (Parquet's delta encoding cites Lemire and Boytsov's "Decoding billions of integers per second through vectorization"), and when the data comes from disk or the network, reading a fifth of the bytes beats a little extra CPU.</li>
+</ul>
+
+<h3>Zone maps: skipping without reading</h3>
+<p>The cheapest data is the data you never read. A <dfn>zone map</dfn> stores the min and max of a column for every block of rows; a query checks it first and skips every block whose range can't hold a match. The Parquet docs explain why its page index exists: earlier, "Statistics are stored for ColumnChunks in ColumnMetaData and for individual pages inside DataPageHeader structs", so a reader had to touch every page header to decide; the page index lets range scans on a sorted column "only need to read the exact data pages that contain relevant data" (<a href="https://parquet.apache.org/docs/file-format/pageindex/">Parquet page index</a>).</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · ZoneMaps.kt</figcaption>
+<!--CODE:e23/ZoneMaps.kt--></figure>
+  <figure class="java"><figcaption>JAVA · ZoneMaps.java</figcaption>
+<!--CODE:e23/ZoneMaps.java--></figure>
+</div>
+<pre class="out"><!--OUT:ZoneMaps.kt--></pre>
+<p>A one-hour window reads 2 of 153 blocks, because <code>ts</code> grows with arrival order: almost 100 times faster than the scan. <code>user = 42</code> reads all 153, because every block holds users from 1 to 100,000. Sort the rows by user and the same query reads one block. Zone maps work on whatever the data is clustered by, which is usually time, and do nothing for the rest. A zone map is also tiny: 306 numbers for ten million rows.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><code>object BitPack</code> is a singleton namespace for functions. Java uses static methods; here they nest in <code>Codecs</code>, because the Java source launcher finds a class by its file name.</li>
+    <li><code>LongArray(n) { b -> … }</code> builds the zone map's arrays with an initialiser lambda per element; Java allocates then loops.</li>
+    <li><code>col[i] in lo..hi</code> reads as the predicate. Java writes <code>col[i] &gt;= lo &amp;&amp; col[i] &lt;= hi</code>, and the JIT compiles both to the same two comparisons.</li>
+    <li>Bit operators are named in Kotlin (<code>shl</code>, <code>ushr</code>, <code>or</code>, <code>and</code>) and symbols in Java (<code>&lt;&lt;</code>, <code>&gt;&gt;&gt;</code>, <code>|</code>, <code>&amp;</code>); the bytecode is identical (L48).</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: pick the block size</div>
+  <ol>
+    <li>Run <code>ForBlocks(e.amount, block)</code> for block sizes 64, 256, 1,024 and 8,192, in arrival order and with the rows sorted by <code>type</code>. Print the encoded size each time.</li>
+    <li>Rebuild the <code>ts</code> zone map with blocks of 4,096 and 1,048,576 rows. How many blocks does the one-hour query read each time, and how many rows is that?</li>
+    <li>Write two sentences on the trade-off in each case.</li>
+  </ol>
+  <details class="solution"><summary>What to check</summary>
+    <p>For FOR, smaller blocks mean more blocks without a purchase in arrival order (0.96<sup>64</sup> is about 7%, so a few), but each block pays 9 bytes of header: the gain is small. Sorted by type, nearly every block is zero whatever the size, and small blocks only add headers. For zone maps, smaller blocks skip more precisely (the hour is about 14,000 rows, so 4,096-row blocks read 4 or 5 blocks, about 20,000 rows, against two blocks of 65,536 rows, or one of a million) but cost more metadata and more per-block overhead. That's the same trade-off Parquet's docs describe for page size: "Small pages are better for point lookups", while "Large pages need less metadata" and "typically compress and encode better" (<a href="https://parquet.apache.org/docs/file-format/configurations/">Parquet configurations</a>).</p>
+  </details>
+</div>
+
+<!--PRACTICE:e23/practice/p2-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2 · Encodings" data-answer="1">
+  <p class="q">Which column compresses best with run-length encoding?</p>
+  <div class="opts"><button>Random user ids, arrival order</button><button>Country codes, sorted by country</button><button>Timestamps, in their arrival order</button><button>Purchase amounts, in arrival order</button></div>
+  <p class="why">RLE stores one pair per run. Sorted by country, ten million rows became 12 runs. The other columns rarely repeat a value twice in a row.</p>
+  <ol class="whyopts"><li>Random ids almost never repeat back to back, so nearly every value is its own run.</li><li>Sorting groups equal values, so each country is one long run.</li><li>Timestamps grow, so neighbours differ: that's what delta encoding is for.</li><li>Zeros repeat, but purchases interrupt the runs every 25 rows on average.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2 · Encodings" data-answer="3">
+  <p class="q">A zone map on <code>user_id</code> skipped nothing for <code>user_id = 42</code>. What would make it skip?</p>
+  <div class="opts"><button>Bigger blocks of rows</button><button>A dictionary on user_id</button><button>Bit-packing the user column</button><button>Sorting rows by user_id</button></div>
+  <p class="why">Every block covered users 1 to 100,000, so every block "may contain" 42. Clustered by user, each block covers a narrow range, and 152 of 153 are skipped.</p>
+  <ol class="whyopts"><li>Bigger blocks have wider ranges, so they skip even less.</li><li>Dictionary codes change how values are stored, not which block holds them.</li><li>Bit-packing shrinks the column but leaves each block's min and max unchanged.</li><li>Clustering by the filtered column gives each block a narrow, distinct range.</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2 · Encodings" data-answer="0">
+  <div class="q"><p>Bit widths for bit-packing. What does this print?</p>
+<!--CODE:e23/cq/Widths.kt--></div>
+  <div class="opts"><button><code>[0, 1, 8, 9]</code></button><button><code>[1, 1, 8, 9]</code></button><button><code>[0, 1, 7, 8]</code></button><button><code>[0, 0, 8, 8]</code></button></div>
+  <p class="why">The width is the position of the highest 1 bit. 0 has none (0 bits, and a block of zeros stores no offsets at all); 1 needs one bit; 255 is eight ones; 256 is a 1 followed by eight zeros, so 9.</p>
+  <ol class="whyopts"><li>64 minus the leading zeros: 0, 1, 8 and 9.</li><li><code>numberOfLeadingZeros(0)</code> is 64, so the width of 0 is 0, not 1.</li><li>That's <code>floor(log2(max))</code>, one short for every value. 255 needs 8 bits.</li><li>1 needs a bit, and 256 doesn't fit in 8 bits.</li></ol>
+</div>
+<div class="quiz" data-id="p2-4" data-group="Part 2 · Encodings" data-answer="2">
+  <div class="q"><p>Java. Counting runs before and after sorting. What does this print?</p>
+<!--CODE:e23/cq/Runs.java--></div>
+  <div class="opts"><button><code>8 3</code></button><button><code>6 6</code></button><button><code>6 3</code></button><button><code>5 3</code></button></div>
+  <p class="why">Before: 2 | 1 | 2 | 1 1 | 2 | 3 3, six runs. Sorted, 1 1 1 2 2 2 3 3 has three. Sorting can only merge runs, never split them.</p>
+  <ol class="whyopts"><li>Two pairs of neighbours are already equal (<code>1 1</code>, <code>3 3</code>), so it's not 8.</li><li><code>Arrays.sort</code> sorts in place, and the second call sees the sorted array.</li><li>Six runs in arrival order, one per distinct value once sorted.</li><li>Count again: 2, 1, 2, then 1 1, then 2, then 3 3 is six runs.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>Parquet, vectors and warehouses</h2><span class="t">~18 min</span></div>
+
+<h3>Parquet: the same ideas, standardised</h3>
+<p>Apache Parquet is the column file format most analytics tools read and write. Its vocabulary maps onto this lesson one to one (<a href="https://parquet.apache.org/docs/concepts/">Parquet concepts</a>):</p>
+<ul>
+  <li><b>Row group:</b> "A logical horizontal partitioning of the data into rows". A file holds one or more.</li>
+  <li><b>Column chunk:</b> "A chunk of the data for a particular column", guaranteed contiguous in the file. "A row group contains exactly one column chunk per column."</li>
+  <li><b>Page:</b> column chunks are divided into pages, "conceptually an indivisible unit (in terms of compression and encoding)".</li>
+  <li><b>Footer:</b> the file is <code>PAR1</code>, the column chunks, then the file metadata, its length, and <code>PAR1</code> again. "File metadata is written after the data to allow for single pass writing", and "Readers are expected to first read the file metadata to find all the column chunks they are interested in" (<a href="https://parquet.apache.org/docs/file-format/">Parquet file format</a>). The metadata includes the statistics for each column chunk.</li>
+</ul>
+<p>The final exercise builds exactly this shape: magic number, chunks by row group, a footer with min/max per chunk, its length, the magic again. The Parquet docs recommend "large row groups (512MB - 1GB)" for big sequential reads (<a href="https://parquet.apache.org/docs/file-format/configurations/">configurations</a>); the final uses 65,536 rows because its whole file is 12 MB. There's no Parquet library in this course's toolbox, so the format stays a description here; most analytics engines, and the lakes and lakehouses below, read and write it.</p>
+
+<h3>Vectorised execution: a batch at a time</h3>
+<p>E20's Volcano model pulls one row through every operator per <code>next()</code> call. That costs a virtual call per operator per row. Peter Boncz, Marcin Zukowski and Niels Nes's MonetDB/X100 engine kept the iterator shape but changed the unit: "On the surface, it resembles a classical Volcano-style engine, but the crucial difference to base all execution on the concept of vector processing makes it highly CPU efficient" (<a href="https://www.cidrdb.org/cidr2005/papers/P19.pdf">"MonetDB/X100: Hyper-Pipelining Query Execution", CIDR 2005</a>). Each <code>next()</code> hands up a batch of values, and each operator runs a tight loop over plain arrays.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Vectorized.kt</figcaption>
+<!--CODE:e23/Vectorized.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Vectorized.java</figcaption>
+<!--CODE:e23/Vectorized.java--></figure>
+</div>
+<pre class="out"><!--OUT:Vectorized.kt--></pre>
+<p>The first half is an honest surprise: with only one plan ever run, row-at-a-time is just 1.5× slower than batches. The JVM's JIT (L23) saw one class at every call site, inlined the whole operator chain and removed the <code>Row</code> allocations. A real engine runs thousands of plan shapes through the same operator classes. After three other plans have run, the call sites see several classes, can't be inlined, and the row-at-a-time plan costs 32 ms, four times the batch plan. The batch plan doesn't care: its per-row work is a loop over <code>int</code> arrays inside one operator, and it pays the virtual call once per 1,024 rows. Neither beats the hand-written loop, which is what code-generating engines try to produce for each query.</p>
+
+<h3>Warehouses, lakes and lakehouses</h3>
+<p>These words get used loosely, often by people selling one of them. Pinned down:</p>
+<ul>
+  <li><b>Data warehouse:</b> one database that pulls together, cleans and models data from many sources for analysis, with a schema decided up front. Most run on columnar storage like this lesson's.</li>
+  <li><b>Data lake:</b> Martin Fowler: "The data lake stores raw data, in whatever form the data source provides. There is no assumptions about the schema of the data, each data source can use whatever schema it likes. It's up to the consumers of that data to make sense of that data for their own purposes" (<a href="https://martinfowler.com/bliki/DataLake.html">Fowler, DataLake</a>). Usually files (often Parquet) in cheap object storage. It's schema-on-read, like L56's documents.</li>
+  <li><b>Lakehouse:</b> the lake's open files plus a table layer that adds database features. Its defining paper, written by Databricks researchers (so not vendor-neutral), defines it as "a data management system based on low-cost and directly-accessible storage that also provides traditional analytical DBMS management and performance features such as ACID transactions, data versioning, auditing, indexing, caching, and query optimization" (<a href="https://www.cidrdb.org/cidr2021/papers/cidr2021_paper17.pdf">Armbrust et al., CIDR 2021</a>). Open table formats such as Apache Iceberg, "a high-performance format for huge analytic tables" (<a href="https://iceberg.apache.org/">iceberg.apache.org</a>), provide that layer over Parquet files.</li>
+</ul>
+<p><b>When does a team actually need one?</b> Later than vendors suggest. Analytics queries can run on a read replica of the app's database while the data is small, and an embedded engine such as DuckDB, "an analytical database system that you can deploy anywhere" (<a href="https://duckdb.org/">duckdb.org</a>), will scan Parquet files on a laptop. The signals for a separate analytical store are concrete: analytical scans slowing down the production database, questions that join data from several systems, history kept longer than the app needs it, or many analysts working against the same numbers. Then the trade-off is the one from L42 and L58: a new system to run, fed by a pipeline that can fail, with data that is minutes or hours stale.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><code>interface RowOp { fun next(): Row? }</code> uses a nullable return for "no more rows", and <code>input.next() ?: return null</code> handles it in one expression. Java returns <code>null</code> too, but nothing in the type says so.</li>
+    <li><code>listOf&lt;Pair&lt;String, () -&gt; Long&gt;&gt;</code> holds named lambdas directly; Java uses a <code>LinkedHashMap&lt;String, LongSupplier&gt;</code> to keep the order.</li>
+    <li>Kotlin lambdas passed to <code>RowFilter</code> each compile to their own class (or an <code>invokedynamic</code> call site), exactly as Java lambdas do, which is why three different predicates were enough to make the call site megamorphic in both languages.</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: find the batch size</div>
+  <ol>
+    <li>Make <code>BatchScan</code>'s size a parameter and time the batch plan, after the other plans have run, for sizes 1, 16, 128, 1,024, 8,192 and 65,536.</li>
+    <li>Plot or tabulate the times. Where is the minimum, and why does each end lose?</li>
+  </ol>
+  <details class="solution"><summary>What to check</summary>
+    <p>At size 1, the batch plan is a row-at-a-time plan with extra arrays, so it's the slowest. Time falls quickly as the per-call cost is spread over more rows, and flattens somewhere in the hundreds to low thousands. Very large batches stop fitting in the L1 and L2 caches (this machine has 64 KB of L1 data cache; 65,536 rows of an <code>int</code> and a <code>long</code> column plus the selection vector is about 1 MB), so each operator's output is evicted before the next operator reads it. Expect a shallow rise at the top end rather than a cliff; real engines settle on batches of about a thousand values for this reason. Report your own numbers, with the machine.</p>
+  </details>
+</div>
+
+<!--PRACTICE:e23/practice/p3-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3 · The analytics stack" data-answer="2">
+  <p class="q">Why does Parquet write its metadata in a footer, after the data?</p>
+  <div class="opts"><button>Footers compress better than headers</button><button>Readers never need the metadata</button><button>Offsets are known only afterwards</button><button>It keeps the schema hidden</button></div>
+  <p class="why">Chunk offsets, sizes and statistics are only known once the chunks are written. A footer lets the writer stream the data in one pass, then append everything it learned.</p>
+  <ol class="whyopts"><li>Where the metadata sits doesn't change how well it compresses.</li><li>Readers read it first: it says where every column chunk is.</li><li>Offsets and min/max are known only after writing, so they go at the end.</li><li>The schema is in the footer precisely so that every reader finds it.</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3 · The analytics stack" data-answer="1">
+  <p class="q">Which statement fits a data lake, as Fowler defines it?</p>
+  <div class="opts"><button>Data is cleaned to one schema</button><button>Raw data stays in source format</button><button>Only aggregated numbers are stored there</button><button>It replaces the application's own database</button></div>
+  <p class="why">A lake stores raw data and leaves the interpretation to its consumers: schema-on-read. A warehouse models the data up front.</p>
+  <ol class="whyopts"><li>That's the warehouse's approach: schema-on-write.</li><li>Each source keeps its own form; consumers make sense of it later.</li><li>A lake keeps the raw data, which is exactly what aggregates throw away.</li><li>It sits beside the OLTP database and is fed from it, never replacing it.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3 · The analytics stack" data-answer="3">
+  <div class="q"><p>Zone maps for four blocks. Which blocks does the query read?</p>
+<!--CODE:e23/cq/Skip.kt--></div>
+  <div class="opts"><button><code>[1, 2]</code></button><button><code>[2]</code></button><button><code>[0, 1, 2, 3]</code></button><button><code>[1, 2, 3]</code></button></div>
+  <p class="why">A block may match when its range overlaps [27, 41]: max ≥ 27 and min ≤ 41. Block 0 ends at 19; block 1 (20–29), block 2 (25–40) and block 3 (41–50) all overlap, block 3 only at its edge.</p>
+  <ol class="whyopts"><li>Block 3 starts at 41, and <code>BETWEEN</code> includes 41.</li><li>Block 1's range reaches 29, which is above 27.</li><li>Block 0's maximum is 19, below 27, so it's skipped.</li><li>Three ranges overlap the query; only block 0 is ruled out.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p4" data-title="Final exercise"><h2>A tiny column store</h2><span class="t">~20 min</span></div>
+
+<div class="exercise">
+  <div class="label">Final: load, query, and check against SQLite</div>
+  <p class="note">Honest timing: 20 minutes covers one language if you reuse <code>Events</code> and <code>Codecs</code> from Parts 1 and 2. From blank files, in both languages, plan on an hour or two.</p>
+  <p>Build one program, <code>colstore</code>, with three commands:</p>
+  <ol>
+    <li><b><code>gen &lt;csv&gt; &lt;rows&gt;</code></b> writes <code>ts,user_id,country,event_type,amount</code> rows from <code>Events</code>.</li>
+    <li><b><code>load &lt;csv&gt; &lt;file&gt;</code></b> parses the CSV into columns, dictionary-encodes the two string columns, and writes one file: a 4-byte magic number, then for each row group of 65,536 rows one chunk per column (base value, bit width, bit-packed offsets; <code>ts</code> stores deltas), then a footer with the row count, the dictionaries, and for every chunk its offset, length, min and max. End with the footer's length and the magic number again, as Parquet does.</li>
+    <li><b><code>query &lt;file&gt; &lt;country|event_type&gt; [from to]</code></b> answers <code>SELECT g, COUNT(*), SUM(amount) … WHERE ts BETWEEN from AND to GROUP BY g ORDER BY g</code>. Read the footer from the end of the file, skip every row group whose <code>ts</code> range misses the window, read only the three chunks it needs from the others, and print rows as <code>g|count|sum</code>, which is <code>sqlite3</code>'s output format.</li>
+    <li><b>Check it.</b> Import the same CSV into SQLite, run the same two queries with <code>.timer on</code>, and compare the rows. Then add an index on <code>ts</code> and time the window query again.</li>
+  </ol>
+  <p>My run (<code>final.sh</code> in the sources runs exactly these steps; the Java version writes a byte-identical file):</p>
+<pre class="term"><!--OUT:Final--></pre>
+  <ul>
+    <li><b>Correctness first:</b> every row matches SQLite's, for both queries.</li>
+    <li><b>Size:</b> 12.0 MB against 60.8 MB of CSV and 55 MB for the SQLite table (85 MB once the index exists).</li>
+    <li><b>Full GROUP BY:</b> about 9 ms at best and 32 ms on the first run, against SQLite's 0.32 s. SQLite decodes every row's whole record to get at two of its fields; the column store reads three encoded columns of the five.</li>
+    <li><b>The six-hour window:</b> the zone maps leave 2 row groups of 31, and 442 KB of the file's 12 MB, to read. SQLite without an index scans every row in 40 ms, and with a B-tree index on <code>ts</code> it answers in 10 ms. An index is the row store's answer to "skip what you don't need", and it is very good at it.</li>
+    <li><b>Honest machine note:</b> both ran on a warm page cache on one M5 Max. My times are in-process, after the JIT has warmed up (the first run includes compiling the code); SQLite's include parsing each statement. JVM start-up, about 50 ms per command here, isn't in either. SQLite is a general-purpose OLTP engine doing an OLAP job, so this compares layouts, not products: a real column engine on the same data would do better than mine.</li>
+  </ul>
+  <details class="solution"><summary>Reference solutions</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · ColStore.kt</figcaption>
+<!--CODE:e23/ColStore.kt--></figure>
+      <figure class="java"><figcaption>JAVA · ColStore.java</figcaption>
+<!--CODE:e23/ColStore.java--></figure>
+    </div>
+    <p>Three choices worth copying. The footer is read first and is the only thing read in full: everything else is a positioned read of one chunk, so a skipped row group costs nothing. The zone map is computed while the chunk is written, for free. And the output format matches <code>sqlite3</code>'s, so checking the answers is a <code>diff</code>, not a careful read.</p>
+  </details>
+
+  <div class="rating-group">
+    <div class="rating" data-id="final-kt" data-label="Final: tiny column store (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+    <div class="rating" data-id="final-jv" data-label="Final: tiny column store (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  </div>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p4"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="0">
+  <p class="q">L35: why can't the column store's zone maps help <code>WHERE user_id = 42</code> the way a B-tree index on <code>user_id</code> would?</p>
+  <div class="opts"><button>Rows aren't ordered by user_id</button><button>Zone maps only store strings</button><button>B-trees cannot handle equality queries</button><button>The user column is bit-packed</button></div>
+  <p class="why">A zone map summarises blocks in the order the rows are stored. A B-tree is a separate sorted structure pointing at the rows, so it works whatever the storage order. Sort the table by user and the zone maps work again, but then not for time.</p>
+  <ol class="whyopts"><li>Every block spans all users, so no block can be ruled out.</li><li>Zone maps store min and max for any ordered type, including numbers.</li><li>Equality is the easiest B-tree lookup: one descent to the key.</li><li>Encoding is decoded after the skip decision, which uses only min and max.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="2">
+  <p class="q">L56: analytics files are immutable. How does a lakehouse table handle a deleted row?</p>
+  <div class="opts"><button>It edits the Parquet file in place</button><button>It simply forbids deletes on every table</button><button>It records the delete, rewrites files later</button><button>It deletes the whole partition at once</button></div>
+  <p class="why">The same move as L56's tombstones and E22's Lucene deletes. In Apache Iceberg, "Row-level deletes are stored in delete files", currently "deletion vectors" that "encode deleted positions of a single file in a bitmap" (<a href="https://iceberg.apache.org/spec/">Iceberg spec</a>); readers filter those rows out, and rewriting the files drops them for real.</p>
+  <ol class="whyopts"><li>Encoded, compressed column chunks can't be edited in place, which is the whole reason for this design.</li><li>Deletes are supported; ACID transactions are part of the lakehouse definition.</li><li>A delete is new metadata; a later rewrite drops the row for real.</li><li>That would delete many other rows too. Real tables delete single rows.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="1">
+  <p class="q">L16: summing ten million <code>long</code>s takes 2.2 ms. Roughly how fast is that loop reading memory?</p>
+  <div class="opts"><button>About 3.6 MB per second</button><button>About 36 GB per second</button><button>About 360 GB per second</button><button>About 36 MB per second</button></div>
+  <p class="why">80 MB in 2.2 ms is 80 / 0.0022 ≈ 36,000 MB/s, or about 36 GB/s. Back-of-the-envelope checks like this (L16) catch a benchmark that measured nothing.</p>
+  <ol class="whyopts"><li>That's ten thousand times too slow: check what a millisecond is.</li><li>80 MB divided by 0.0022 s is about 36 GB/s.</li><li>That's ten times too fast: 360 GB/s would sum the column in 0.2 ms.</li><li>That would mean over two seconds for 80 MB, not 2.2 ms.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>Give two OLTP and two OLAP queries from an app you know, and the layout each wants.</li>
+    <li>Explain late materialisation with a selection vector, in three sentences and one small example.</li>
+    <li>Name the five encodings and the column each suits. Which one does sorting help most, and why does the sort key matter for the other columns too?</li>
+    <li>Write <code>BitPack.get</code> from memory, including the word-straddling case.</li>
+    <li>Draw a Parquet file: row groups, column chunks, pages, footer. Where are the statistics, and why there?</li>
+    <li>Define warehouse, lake and lakehouse in one line each, and list three signals that a team needs a separate analytical store.</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary source for this lesson</b>
+  The <a href="https://parquet.apache.org/docs/file-format/">Apache Parquet format documentation</a>: start with Concepts, File Format and Encodings, then the Page Index page. Daniel Abadi, Samuel Madden and Nabil Hachem, <a href="https://www.cs.umd.edu/~abadi/papers/abadi-sigmod08.pdf">"Column-Stores vs. Row-Stores: How Different Are They Really?"</a> (SIGMOD 2008), for what actually makes a column store fast. Peter Boncz, Marcin Zukowski and Niels Nes, <a href="https://www.cidrdb.org/cidr2005/papers/P19.pdf">"MonetDB/X100: Hyper-Pipelining Query Execution"</a> (CIDR 2005), for vectorised execution. For the architecture words, Martin Fowler's <a href="https://martinfowler.com/bliki/DataLake.html">DataLake</a> and the <a href="https://www.cidrdb.org/cidr2021/papers/cidr2021_paper17.pdf">Lakehouse paper</a> (CIDR 2021), read knowing who wrote it.
+</div>
+
+<p><b>Reference sheet:</b> <a href="../reference/databases.html">Databases</a>, which also covers L34–L36 and L56.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "should our app's reporting page query Postgres or a warehouse?" or "how does Parquet store nested JSON?" are exactly the right kind.</p>
+
+<div class="lesson-nav">
+  <a href="0056-storage-engines-and-other-data-models.html">← L56 · Storage Engines &amp; Other Data Models</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

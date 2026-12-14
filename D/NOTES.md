@@ -1,16 +1,13 @@
 # Learning Notes & Preferences
 
 ## User Preferences
-- **Goal**: End-to-end dating mastery to find a girlfriend, date, and connect with partners of choice with a high probability of success in 2027.
-- **Format**:
-  1. `master-plan.html` created first as the comprehensive end-to-end legend for all lessons.
-  2. Lesson `0001` built as the structural, visual, and pedagogical benchmark for all subsequent lessons.
-  3. Multiple-choice quizzes in every lesson with **full explanations for both why the correct answer is right AND why every incorrect option is wrong**.
-  4. Equal word count / no formatting clues across MCQ options (per `teach` skill).
-  5. Comprehensive end-to-end Capstone Project at the end of the curriculum.
-- **Topics Requested (Must All Be Covered)**:
-  - Sourcing/venues: bookstores, schools/colleges (campuses, classes, student clubs), church events, volunteering, professional networking events &amp; conferences, everyday venues, nightlife, online/hybrid.
-  - Core pipeline: approach, talking/pickup, phone number close, texting, 1st/2nd/3rd+ dates, sex/intimacy, transitioning to a relationship.
-  - Cross-cultural / foreign & background dating:
-    - Countries/regions: China, Taiwan, South Korea, Japan, Vietnam, Thailand, Poland, Belarus, wider Europe, and America.
-    - Optional Cultural & Background Section (`OPT-01` to `OPT-03`): dating across **Asian**, **White** (North American & European), and **Latina** backgrounds (both domestic/diaspora and international contexts), focusing on real communication, family, chivalry, and pacing norms without reducing individuals to stereotypes.
+- **Goal**: End-to-end dating mastery to find a compatible girlfriend, date, and connect with partners of choice with high confidence and consistency in 2027.
+- **Format & UX**:
+  1. `master-plan.html` serves as the central legend and synced progress tracker across all 28 modules + 4 printable reference sheets (`REF-01`–`REF-04`).
+  2. Lesson `0001` sets the visual and pedagogical benchmark; every lesson includes cited frameworks, concrete `"In Practice"` dialogue/scenario boxes (or SVGs), randomized equal-word-count scenario quizzes with full explanations for every right and wrong choice, in-lesson completion toggles, and a real-world micro-rep.
+  3. Full pre-study vocabulary lives in printable HTML (`REF-04#glossary`), while `GLOSSARY.md` grows organically in `/teach` format as lessons are mastered.
+  4. Lesson `0005` covers both university/college campuses AND post-grad adult classes, language institutes, workshops, and alumni networks.
+- **Topics Covered End-to-End**:
+  - Sourcing/venues: bookstores, cafes, campuses/adult classes/language schools, church events, volunteering, run/pickleball/bouldering clubs, warm social circles, networking mixers, supper/reading clubs, lounges, and 2027 anti-AI hybrid apps.
+  - Core pipeline: 3-second entry, hooking, banter/pushback recovery, instant dates, phone + IG/voice-note bridges, Dates 1–3, 5-rung escalation, responsive desire & STI/consent ethics, attachment vetting, kind exits, and Gottman retention.
+  - Cross-cultural & background playbooks: USA, UK/Western Europe, Poland & Belarus (plus Warsaw/Vilnius diaspora & 2027 consular realities), China (incl. WeChat & Xiaohongshu), Taiwan, South Korea (incl. *sogeting* & KakaoTalk), Japan (incl. *kokuhaku* & resident vs. visitor apps), Vietnam & Thailand, plus Optional Track (`OPT-01` Asian & Diaspora, `OPT-02` Mediterranean Europe, US Subcultures & Bicultural Families, `OPT-03` Latina & Latin America).

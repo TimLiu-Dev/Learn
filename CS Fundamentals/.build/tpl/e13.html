@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E13 · TCP &amp; the Network in Depth</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cmds th code, .vs th code { text-transform: none; letter-spacing: 0; }
+</style>
+</head>
+<body data-lesson="e13">
+<main>
+
+<div class="kicker">Elective E13 · Networking &amp; security · take after L31 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>TCP &amp; the Network in Depth</h1>
+<p class="subtitle">L30 said TCP is "a reliable, in-order byte stream" and moved on. This elective opens the box: how acknowledgements and windows make the stream reliable without drowning the receiver, how a sender decides how fast the network can go, why two small writes can cost a round trip, and why HTTP/2 and then QUIC were invented to stop one lost packet from stalling everything.</p>
+
+<p class="note"><b>Optional.</b> No core lesson depends on this elective. It assumes L30 (IP, TCP vs UDP, ports, sockets, framing, timeouts) and L31 (HTTP/1.1, TLS, HTTP/2 and HTTP/3 in one paragraph, SSE and WebSockets). Every output on this page comes from a real run on JDK 26.0.1 and Kotlin 2.4.20 on an Apple M5 Max running macOS. Timings are from my machine; yours will differ.</p>
+
+<div class="lesson-meta">
+  <span><b>~90–105 min</b> · warm-up + 3 parts + final</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  A reliable transfer protocol of your own, running over a channel that drops packets on purpose: first stop-and-wait, then a sliding window, with throughput measured at 0% to 20% loss. On the way you'll make a fast writer stall against a reader that never reads, catch Nagle's algorithm costing a round trip, and serve six HTTP/2 streams over one TCP connection from a server you wrote by hand.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · Reliable delivery and flow control</a><span class="t">18 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · Congestion control, Nagle and delayed ACKs</a><span class="t">20 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · HTTP/2 multiplexing and QUIC</a><span class="t">20 min</span></li>
+  <li data-part="p4"><a href="#p4">Final exercise: reliable transfer over a lossy channel</a><span class="t">20 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e13/</code>. The Java examples are single files you run with <code>java File.java</code>. Every server binds to <code>127.0.0.1</code> on a free port and stops when the program ends.</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L30 and L31</h2><span class="t">~5 min</span></div>
+<div class="warmup">
+  <div class="label">From memory: no peeking</div>
+  <ol>
+    <li>Name the three steps of TCP's handshake, and which side ends up in TIME_WAIT after a close. (L30)</li>
+    <li>How does a length-prefixed protocol know where one message ends? (L30)</li>
+  </ol>
+</div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="2">
+  <p class="q">What does a TCP connection promise the application? (L30)</p>
+  <div class="opts"><button>Each write arrives as one read</button><button>Delivery within a fixed time limit</button><button>All bytes, in order, without boundaries</button><button>Separate messages, possibly out of order</button></div>
+  <p class="why">RFC 9293 §2.2: "a reliable, in-order, byte-stream service". L30's <code>Stream</code> demo merged three writes into one read. Part 1 shows the machinery that makes the "reliable, in-order" part true.</p>
+  <ol class="whyopts"><li>Write boundaries vanish: three writes can come back as one read, or one write as several reads.</li><li>TCP retransmits until it succeeds or gives up, so there's no time promise. That's why L30 set timeouts.</li><li>Every byte arrives once and in order, but message boundaries are your protocol's job.</li><li>That describes UDP datagrams, which keep boundaries but promise neither delivery nor order.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="0">
+  <p class="q">L31's <code>HttpClient</code> asked the local server for HTTP/2 over plain <code>http://</code>. Why did it get HTTP/1.1? (L31)</p>
+  <div class="opts"><button>The server ignored the h2c upgrade</button><button>HTTP/2 needs a UDP socket underneath</button><button>The client only speaks HTTP/1.1 today</button><button>Loopback connections cannot carry HTTP/2 frames</button></div>
+  <p class="why">The client sent <code>Upgrade: h2c</code>, the server didn't answer <code>101</code>, so the client fell back to HTTP/1.1. Part 3 writes a server that does answer the upgrade.</p>
+  <ol class="whyopts"><li>No <code>101 Switching Protocols</code> came back, so the exchange stayed HTTP/1.1, exactly as the client docs promise.</li><li>HTTP/2 runs over TCP. It's HTTP/3 that runs over QUIC, which uses UDP.</li><li>The JDK client supports HTTP/1.1, HTTP/2 and, since JDK 26, HTTP/3.</li><li>Loopback is an ordinary TCP path. Any protocol that works over TCP works there.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>Reliable delivery and flow control</h2><span class="t">~18 min</span></div>
+
+<h3>Every byte has a number</h3>
+<p>IP delivers packets on a best-effort basis: they can be lost, duplicated or reordered (L30). TCP builds its byte stream on top with one idea: "every octet of data sent over a TCP connection has a sequence number. Since every octet is sequenced, each of them can be acknowledged. The acknowledgment mechanism employed is cumulative so that an acknowledgment of sequence number X indicates that all octets up to but not including X have been received" (<a href="https://www.rfc-editor.org/rfc/rfc9293#section-3.4">RFC 9293 §3.4</a>).</p>
+<ul>
+  <li><b>Cumulative</b> means an ACK can't skip a hole. If bytes 0–999 and 2000–2999 have arrived but 1000–1999 haven't, the receiver keeps answering "ACK 1000", however much later data it holds. Those repeated answers are <dfn>duplicate ACKs</dfn>, and Part 2 uses them as a loss signal.</li>
+  <li>The sender keeps every unacknowledged byte. If no ACK covers it before the <dfn>retransmission timeout</dfn> (RTO) expires, it sends it again. <a href="https://www.rfc-editor.org/rfc/rfc6298">RFC 6298</a> ("Computing TCP's Retransmission Timer") sets the RTO from measured round-trip times.</li>
+  <li>A duplicate arriving at the receiver is harmless: its sequence numbers are below what's already been acknowledged, so it's dropped.</li>
+  <li>The numbers are 32 bits and wrap: "all arithmetic dealing with sequence numbers must be performed modulo 2^32" (§3.4). Comparing them is the <code>b - a &gt; 0</code> trick in this part's Check, not a plain <code>&lt;</code>.</li>
+</ul>
+
+<h3>The receive window: flow control</h3>
+<p>Acknowledging bytes isn't enough: a fast sender could still bury a slow receiver. So every segment also carries a <dfn>window</dfn>: "The window sent in each segment indicates the range of sequence numbers the sender of the window (the data receiver) is currently prepared to accept. There is an assumption that this is related to the data buffer space currently available for this connection" (<a href="https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6">RFC 9293 §3.8.6</a>). From the sender's side, the byte stream splits into four zones:</p>
+<pre class="out">  sent and ACKed | sent, not yet ACKed | may send now | must wait
+ ----------------+---------------------+--------------+-----------
+                 ^ oldest unACKed      ^ next to send ^ ACK + window</pre>
+<p>Each ACK slides the left edge forward, and each window update moves the right edge. When the receiving application stops reading, its buffer fills and the advertised window shrinks to zero. The sender must stop, but it doesn't hang up: it sends occasional <dfn>zero-window probes</dfn>, and "A TCP implementation MAY keep its offered receive window closed indefinitely" for as long as the probes are answered (§3.8.6.1). The RFC's example is a printer that ran out of paper.</p>
+<p>The window field in the header is only 16 bits, so "the largest window that can be used is 2^16 = 64 KiB". On a path where bandwidth × delay is bigger than that, the window caps throughput, so <a href="https://www.rfc-editor.org/rfc/rfc7323#section-1.1">RFC 7323</a> adds a window-scale option, negotiated in the handshake, that multiplies it.</p>
+<p>In Java, you size the receive buffer with <code>SO_RCVBUF</code>, and the <a href="https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/net/Socket.html#setReceiveBufferSize(int)"><code>Socket</code> docs</a> spell out the link: "The value of SO_RCVBUF is also used to set the TCP receive window that is advertised to the remote peer". It's only "a hint", and "if a receive window larger than 64K is required then this must be requested before the socket is connected", which for accepted sockets means on the <code>ServerSocket</code> before it binds.</p>
+
+<h3>Watch a writer stall</h3>
+<p>This program connects a writer to a reader that never calls <code>read</code>. The writer is a non-blocking <code>SocketChannel</code>, so instead of freezing when there's no room, <code>write</code> returns 0. It counts how many bytes went out before that happened, for three buffer settings. Then a blocking writer sends 1 MiB to a reader that takes 64 KiB every 20 ms.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Window.kt</figcaption>
+<!--CODE:e13/Window.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Window.java</figcaption>
+<!--CODE:e13/Window.java--></figure>
+</div>
+<pre class="out">SO_RCVBUF default ->  408300, SO_SNDBUF default ->  146988: writer stopped after   548,344 bytes
+SO_RCVBUF   16384 ->  326640, SO_SNDBUF   16384 ->   65328: writer stopped after   384,764 bytes
+SO_RCVBUF 1048576 -> 1322892, SO_SNDBUF 1048576 -> 1061580: writer stopped after 2,380,440 bytes
+writer: write(1 MiB) returned after 202 ms
+reader: read 1 MiB in 359 ms (about 16 reads)</pre>
+<p>(That's the Java run. Kotlin stopped after 540,152, 376,364 and 2,380,440 bytes, and its slow reader took 404 ms.) Read it line by line:</p>
+<ul>
+  <li><b>The writer always stops.</b> A reader that doesn't read can hold back a writer forever. That's flow control doing its job, with no application code involved.</li>
+  <li><b>Where it stops is about the two buffers added together.</b> 1,322,892 + 1,061,580 = 2,384,472, against 2,380,440 written. Bytes fill the receiver's buffer (that's the advertised window), then pile up in the sender's own buffer, and only then does <code>write</code> say "no room". The first two rows add up the same way, within a few kilobytes.</li>
+  <li><b>The sizes are hints.</b> I asked for 16,384 and macOS reported 326,640. macOS resizes TCP buffers by itself (<code>sysctl net.inet.tcp.autorcvbufmax</code> prints <code>4194304</code> on my machine, the ceiling for that auto-tuning), which is exactly why the docs call the option a hint. Always read the value back.</li>
+  <li><b>A blocking writer runs at the reader's pace.</b> <code>write(1 MiB)</code> is one call, yet it took 202 ms to return, because it could only finish once the remaining bytes fit into the buffers. That's <dfn>backpressure</dfn>: the slow consumer slows the producer down, all the way across the network.</li>
+</ul>
+<p class="callout"><b>Bridge.</b> Backpressure is why L31's SSE endpoint can't outrun a slow phone on a bad network: the server's <code>write</code> eventually blocks. With a virtual thread per connection (L29, L30) that just parks one cheap thread. Reactive frameworks, which don't block, need an explicit protocol to pass the same "slow down" signal upstream.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><code>rcvBuf?.let { server.setOption(SO_RCVBUF, it) }</code> sets an option only when one was given. Java needs a sentinel (<code>0</code> meaning "default") and an <code>if</code>.</li>
+    <li>Nested <code>use { }</code> blocks close the channels in reverse order, the same guarantee as Java's try-with-resources, and the last expression of the block is its value, so <code>fillUntilBlocked</code> returns <code>total</code> without a separate <code>return</code>.</li>
+    <li><code>thread { }</code> starts a platform thread in one call. The socket options themselves are identical: both languages call the same <code>java.nio</code> API.</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: watch the window reopen</div>
+  <p>From a blank file: fill a never-read connection as in <code>Window</code> (default buffers), then repeat six times: the reader reads exactly 64 KiB, and the writer pushes until <code>write</code> keeps returning 0. Print how much more the writer got each round. Before you run it, predict: will it be 65,536 each time?</p>
+  <details class="solution"><summary>Reference solutions and my output</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · Ex1.kt</figcaption>
+<!--CODE:e13/Ex1.kt--></figure>
+      <figure class="java"><figcaption>JAVA · Ex1.java</figcaption>
+<!--CODE:e13/Ex1.java--></figure>
+    </div>
+<pre class="out">writer stopped after 548,344 bytes
+reader took 65,536 bytes -> writer pushed 278,008 more
+reader took 65,536 bytes -> writer pushed 0 more
+reader took 65,536 bytes -> writer pushed 0 more
+reader took 65,536 bytes -> writer pushed 0 more
+reader took 65,536 bytes -> writer pushed 302,584 more
+reader took 65,536 bytes -> writer pushed 0 more</pre>
+    <p>Not 65,536 each time. The Kotlin run had the same shape (310,776, then three zeros, then 302,584). The window reopens in bursts, and the first read let the writer push far more than was read, because macOS grew the buffers while the connection was busy. What you can rely on is the direction, not the exact numbers: a stalled writer only moves again after the reader reads. RFC 9293 §3.8.6.2 ("Silly Window Syndrome Avoidance") is why stacks avoid announcing every tiny reopening.</p>
+  </details>
+</div>
+
+<!--PRACTICE:e13/practice/p1-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1 · Flow control" data-answer="1">
+  <p class="q">Bytes 0–999 and 2000–2999 have arrived; 1000–1999 were lost. Which ACK number does the receiver send?</p>
+  <div class="opts"><button><code>3000</code></button><button><code>1000</code></button><button><code>2000</code></button><button><code>999</code></button></div>
+  <p class="why">ACKs are cumulative: "an acknowledgment of sequence number X indicates that all octets up to but not including X have been received" (RFC 9293 §3.4). The first missing byte is 1000, so the ACK stays at 1000 until the gap is filled.</p>
+  <ol class="whyopts"><li>3000 would claim every byte up to 2999 arrived, including the lost ones.</li><li>The ACK names the first byte not yet received, and it can't jump over the hole.</li><li>2000 is where the held data starts, but a cumulative ACK can't acknowledge past the gap at 1000.</li><li>An ACK names the next byte expected, not the last one received: "up to but not including X".</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1 · Flow control" data-answer="3">
+  <p class="q">The receiving application stops calling <code>read</code>. What eventually happens to the sender?</p>
+  <div class="opts"><button>The connection is reset right away</button><button>Its data is dropped and retransmitted</button><button>It speeds up to catch up</button><button>It waits on a zero window</button></div>
+  <p class="why">The window reflects free buffer space. Once the receiver's buffer is full, it advertises zero, the sender stops, and it only probes until the window reopens (RFC 9293 §3.8.6.1). <code>Window</code> showed exactly this.</p>
+  <ol class="whyopts"><li>A zero window is legal for as long as probes are answered: "MAY keep its offered receive window closed indefinitely".</li><li>Nothing is lost. The sender simply stops sending new data, so there's nothing to retransmit.</li><li>Flow control slows the sender to the reader's pace. It never speeds anything up.</li><li>The sender waits, sending only occasional zero-window probes, until the reader frees space.</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1 · Flow control" data-answer="2">
+  <div class="q"><p>Java. Sequence numbers are 32-bit and wrap. What does this print?</p>
+<!--CODE:e13/cq/SeqWrap.java--></div>
+  <div class="opts"><button><code>true</code> then <code>true</code></button><button><code>true</code> then <code>false</code></button><button><code>false</code> then <code>true</code></button><button><code>false</code> then <code>false</code></button></div>
+  <p class="why"><code>b</code> wrapped around to 16, so as a plain unsigned number it's smaller than <code>a</code> (4,294,967,280): the first test says "not after". But <code>b - a</code> is 32 in 32-bit arithmetic, which is positive, so "modulo 2^32" says <code>b</code> comes 32 bytes after <code>a</code>. That's why RFC 9293 §3.4 says sequence arithmetic "must be performed modulo 2^32".</p>
+  <ol class="whyopts"><li>Comparing as plain unsigned numbers puts 16 below 4,294,967,280, so the first line is false.</li><li>Both halves are backwards: unsigned order breaks at the wrap, and the difference trick survives it.</li><li>Plain comparison fails at the wrap, and the modular difference correctly gives 32.</li><li><code>b - a</code> overflows back to exactly 32, which is greater than 0.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>Congestion control, Nagle and delayed ACKs</h2><span class="t">~20 min</span></div>
+
+<h3>A second window, for the network</h3>
+<p>Flow control protects the receiver. Nothing in it protects the routers in between: a sender that blasts at the receiver's window can overflow a queue in the middle of the path, and every flow through that router suffers. So the sender keeps a second, private window. RFC 5681 defines it: the <dfn>congestion window</dfn> (cwnd) "is a TCP state variable that limits the amount of data a TCP can send. At any given time, a TCP MUST NOT send data with a sequence number higher than the sum of the highest acknowledged sequence number and the minimum of cwnd and rwnd" (<a href="https://www.rfc-editor.org/rfc/rfc5681#section-2">RFC 5681 §2</a>). In flight at once: <b>min(cwnd, rwnd)</b>. The receiver tells you rwnd. Nobody tells you cwnd: the sender has to guess it, and keep guessing.</p>
+<p>The guessing, as standardised in <a href="https://www.rfc-editor.org/rfc/rfc5681#section-3.1">RFC 5681 §3.1</a> (the algorithm family usually called <dfn>Reno</dfn>):</p>
+<ul>
+  <li><b>Slow start.</b> Start small and "increment cwnd by at most SMSS bytes for each ACK received". One more segment per ACK means the window doubles every round trip: exponential, despite the name. It's used "when cwnd &lt; ssthresh".</li>
+  <li><b>Congestion avoidance.</b> Above the threshold, "cwnd is incremented by roughly 1 full-sized segment per round-trip time": linear, cautious probing.</li>
+  <li><b>Loss is the signal.</b> TCP can't see router queues. It infers congestion from loss, because a dropped packet usually means a queue overflowed. On loss, <code>ssthresh = max(FlightSize / 2, 2*SMSS)</code>.</li>
+  <li><b>How the loss was noticed matters.</b> "The fast retransmit algorithm uses the arrival of 3 duplicate ACKs … as an indication that a segment has been lost" (§3.2). Later segments are still arriving, so Reno resends the hole and carries on from half the window. After a <em>timeout</em>, nothing is getting through: cwnd drops to "1 full-sized segment" and slow start begins again.</li>
+</ul>
+<p>Add one segment per round trip, halve on loss: <dfn>additive increase, multiplicative decrease</dfn> (AIMD), which RFC 5681 credits to early work by Chiu and Jain. Here is the shape it makes, in a model counted in whole segments per round trip, on a path that holds 24 segments:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · CwndSim.kt</figcaption>
+<!--CODE:e13/CwndSim.kt--></figure>
+  <figure class="java"><figcaption>JAVA · CwndSim.java</figcaption>
+<!--CODE:e13/CwndSim.java--></figure>
+</div>
+<pre class="out">rtt  1  cwnd  1  slow start #
+rtt  2  cwnd  2  slow start ##
+rtt  3  cwnd  4  slow start ####
+rtt  4  cwnd  8  slow start ########
+rtt  5  cwnd 16  slow start ################
+rtt  6  cwnd 32  slow start ################################  3 dup ACKs -> halve to 16
+rtt  7  cwnd 16  avoidance  ################
+rtt  8  cwnd 17  avoidance  #################
+rtt  9  cwnd 18  avoidance  ##################
+rtt 10  cwnd 19  avoidance  ###################
+rtt 11  cwnd 20  avoidance  ####################
+rtt 12  cwnd 21  avoidance  #####################
+rtt 13  cwnd 22  avoidance  ######################
+rtt 14  cwnd 23  avoidance  #######################
+rtt 15  cwnd 24  avoidance  ########################
+rtt 16  cwnd 25  avoidance  #########################         3 dup ACKs -> halve to 12
+rtt 17  cwnd 12  avoidance  ############
+rtt 18  cwnd 13  avoidance  #############
+rtt 19  cwnd 14  avoidance  ##############
+rtt 20  cwnd 15  avoidance  ###############
+rtt 21  cwnd 16  avoidance  ################                  TIMEOUT  -> ssthresh 8, cwnd 1
+rtt 22  cwnd  1  slow start #
+rtt 23  cwnd  2  slow start ##
+rtt 24  cwnd  4  slow start ####
+rtt 25  cwnd  8  avoidance  ########
+rtt 26  cwnd  9  avoidance  #########
+rtt 27  cwnd 10  avoidance  ##########
+rtt 28  cwnd 11  avoidance  ###########
+rtt 29  cwnd 12  avoidance  ############
+rtt 30  cwnd 13  avoidance  #############</pre>
+<p>(Both languages print exactly this.) Slow start overshoots to 32, a loss halves it, and then the <dfn>sawtooth</dfn> begins: climb by one per round trip until the path overflows at 25, halve, climb again. The timeout at round 21 is far more expensive than a duplicate-ACK loss: back to 1, and it takes ten round trips to get back to where the window was. This is a model: real TCP counts bytes, grows per ACK and starts with an initial window of several segments (§3.1), but the shape is the real one.</p>
+
+<h3>Beyond Reno: CUBIC and BBR</h3>
+<p>Adding one segment per round trip is far too slow on a fast, long path: refilling a window of thousands of segments would take thousands of round trips. Two answers you should be able to name:</p>
+<ul>
+  <li><b>CUBIC</b> (<a href="https://www.rfc-editor.org/rfc/rfc9438">RFC 9438</a>, 2023) grows the window as a cubic function of the time since the last loss, flattening out near the window where the loss happened and then probing faster beyond it. It "sets the multiplicative window decrease factor to 0.7, whereas Reno uses 0.5" (§3.4), and its abstract notes it "has been adopted as the default TCP congestion control algorithm by the Linux, Windows, and Apple stacks". It's still loss-based: it learns about congestion only after a queue has overflowed.</li>
+  <li><b>BBR</b> ("Bottleneck Bandwidth and Round-trip propagation time") is model-based instead. It "uses recent measurements of a transport connection's delivery rate, round-trip time, and packet loss rate to build an explicit model of the network path", and paces its sending to that model, which avoids filling deep buffers ("bufferbloat"). As of late 2026 it's an IETF Internet-Draft with intended status Experimental (<a href="https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/">draft-ietf-ccwg-bbr-07</a>, November 2026, specifying BBRv3), not an RFC.</li>
+</ul>
+<p>As an application programmer you rarely choose the algorithm: the OS does, per machine. What you choose is how you write.</p>
+
+<h3>Nagle's algorithm and delayed ACKs</h3>
+<p>A one-byte segment drags along 40 bytes of TCP/IP header, the waste John Nagle described in <a href="https://www.rfc-editor.org/rfc/rfc896">RFC 896</a> (1984), so TCP tries not to send tiny segments. <dfn>Nagle's algorithm</dfn>: "If there is unacknowledged data (i.e., SND.NXT &gt; SND.UNA), then the sending TCP endpoint buffers all user data (regardless of the PSH bit) until the outstanding data has been acknowledged or until the TCP endpoint can send a full-sized segment" (<a href="https://www.rfc-editor.org/rfc/rfc9293#section-3.7.4">RFC 9293 §3.7.4</a>). Stacks SHOULD implement it, and "there MUST be a way for an application to disable the Nagle algorithm on an individual connection".</p>
+<p>The receiver economises too. A <dfn>delayed ACK</dfn> waits briefly in the hope of piggy-backing the ACK on a reply; "the delay MUST be less than 0.5 seconds", and an ACK should go out at least for every second full-sized segment (<a href="https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.3">§3.8.6.3</a>). Each rule is sensible alone. Together, on the pattern <b>write, write, read</b>, they deadlock for a while: the second small write waits for the ACK of the first (Nagle), and the receiver, which needs both pieces before it replies, delays that ACK hoping to piggy-back it on the reply. RFC 9293 Appendix A.3 admits it: "the combination of the Nagle algorithm and delayed acknowledgments can result in poor application performance", and "many applications simply disable Nagle since this is generally supported by a socket option".</p>
+<p>That option is <code>TCP_NODELAY</code>, set with <a href="https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/net/Socket.html#setTcpNoDelay(boolean)"><code>Socket.setTcpNoDelay(true)</code></a>. Its <a href="https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/net/StandardSocketOptions.html#TCP_NODELAY">docs</a>: "The default value of this socket option is FALSE", so Nagle is on unless you turn it off, and it "should only be enabled in cases where it is known that the coalescing impacts performance". Here's the write-write-read pattern, 2,000 times, each way:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · NoDelay.kt</figcaption>
+<!--CODE:e13/NoDelay.kt--></figure>
+  <figure class="java"><figcaption>JAVA · NoDelay.java</figcaption>
+<!--CODE:e13/NoDelay.java--></figure>
+</div>
+<pre class="out">run 1: Nagle on (default):  51.5 µs per request
+run 1: TCP_NODELAY on:      31.6 µs per request
+run 2: Nagle on (default):  43.6 µs per request
+run 2: TCP_NODELAY on:      29.7 µs per request</pre>
+<p>(Java. The Kotlin run printed 34.2 vs 19.2 and 21.7 vs 14.9 µs; across several runs both languages ranged from about 20 to 90 µs with Nagle on and 15 to 45 µs with it off.) Honestly read, on macOS loopback:</p>
+<ul>
+  <li><b>No dramatic stall.</b> The famous symptom is a delay of a whole delayed-ACK timer per request. I didn't get one here: the receiving side acknowledged quickly enough that Nagle's wait was short. Don't trust a blog's number for your stack; measure.</li>
+  <li><b>But Nagle still costs something, every time.</b> With it on, each request was consistently slower, by roughly one extra trip through loopback: the second write waited for the ACK of the first. On loopback a round trip takes microseconds. Over a real network the same wait is a full network round trip, and if the ACK is delayed, it's up to the delayed-ACK timer.</li>
+</ul>
+<p>The better fix is often not the socket option but your write pattern: hand TCP each message in one call (the exercise measures it). Then there's no small second segment for Nagle to hold back.</p>
+
+<h3>Head-of-line blocking</h3>
+<p>One more consequence of "in order". When a segment is lost, every byte after it waits in the receiver's buffer until the retransmission fills the hole, even bytes that arrived long ago. Your practice in Part 1 did exactly this with its held segments. For a single file download that's fine. For many independent requests sharing one connection, it means one lost packet stalls all of them: <dfn>head-of-line (HoL) blocking</dfn>. Part 3 is the story of the fix.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> Not much in this part, honestly: the congestion window lives in the kernel, and both languages set <code>TCP_NODELAY</code> through the same <code>java.net.Socket</code>. Kotlin's conveniences are syntax: <code>c.tcpNoDelay = noDelay</code> is property syntax for <code>setTcpNoDelay</code>, <code>repeat(rounds + 5) { i -&gt; }</code> replaces a counted loop, and in <code>CwndSim</code> a <code>when</code> with conditions replaces the <code>if</code>/<code>else if</code> chain. Java's checked exceptions force a <code>try</code>/<code>catch</code> inside the echo thread's lambda; Kotlin's <code>thread { }</code> needs none.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: fix Nagle without the socket option</div>
+  <p>Copy <code>NoDelay</code> and add a third mode: Nagle left on, but the client's output wrapped in a <code>BufferedOutputStream</code>, with <code>flush()</code> after the body, so header and body leave in one write. Measure all three, twice. Which fix would you pick for a protocol you control, and why?</p>
+  <details class="solution"><summary>Reference solutions and my output</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · Ex2.kt</figcaption>
+<!--CODE:e13/Ex2.kt--></figure>
+      <figure class="java"><figcaption>JAVA · Ex2.java</figcaption>
+<!--CODE:e13/Ex2.java--></figure>
+    </div>
+<pre class="out">run 1: TWO_WRITES            31.6 µs per request
+run 1: TWO_WRITES_NODELAY    18.7 µs per request
+run 1: BUFFERED_ONE_SEGMENT  15.6 µs per request
+run 2: TWO_WRITES            22.7 µs per request
+run 2: TWO_WRITES_NODELAY    15.1 µs per request
+run 2: BUFFERED_ONE_SEGMENT  13.9 µs per request</pre>
+    <p>That's Kotlin. The Java run printed 35.4 / 15.8 / 20.7 and 38.5 / 27.3 / 29.6 µs. Both fixes remove the Nagle wait, and the difference between them is within the noise. Buffering also sends fewer packets: one segment per request instead of two. I'd buffer first, because it fixes the cause (two small writes for one message) and helps on any stack, and set <code>TCP_NODELAY</code> too for request/response protocols where a small message must go out at once.</p>
+  </details>
+</div>
+
+<!--PRACTICE:e13/practice/p2-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2 · Congestion control" data-answer="0">
+  <p class="q">A sender has cwnd = 40 segments and the receiver advertises rwnd = 16. How many segments may be in flight?</p>
+  <div class="opts"><button>16, the smaller window</button><button>40, the congestion window</button><button>56, both windows added</button><button>24, their difference only</button></div>
+  <p class="why">RFC 5681 §2: never beyond "the minimum of cwnd and rwnd". The receiver's buffer is the tighter limit here.</p>
+  <ol class="whyopts"><li>The minimum of the two limits applies, so the receiver's 16 wins.</li><li>cwnd only protects the network. Sending 40 would overflow the receiver's advertised space.</li><li>The windows are two limits on the same bytes, not two separate allowances.</li><li>Subtracting has no meaning here. The rule takes the minimum of the two windows.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2 · Congestion control" data-answer="2">
+  <p class="q">Why does Reno treat three duplicate ACKs more gently than a timeout?</p>
+  <div class="opts"><button>Duplicate ACKs are always false alarms</button><button>Timeouts only happen on loopback connections</button><button>Duplicates prove later segments still arrive</button><button>The RFC forbids reducing cwnd twice</button></div>
+  <p class="why">Each duplicate ACK is triggered by a segment that did arrive, so the path is still delivering. A timeout means nothing came back at all, so Reno restarts from one segment (RFC 5681 §3.1, §3.2).</p>
+  <ol class="whyopts"><li>They usually mean a real loss. That's why fast retransmit resends the missing segment at once.</li><li>Timeouts happen on every kind of path, whenever no ACKs return before the retransmission timer fires.</li><li>Data is still flowing, so halving is enough. A timeout signals heavier trouble, so cwnd falls to 1.</li><li>There's no such rule. A timeout after fast recovery can cut the window again.</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2 · Congestion control" data-answer="3">
+  <div class="q"><p>Kotlin, counting in segments per round trip. What does this print?</p>
+<!--CODE:e13/cq/Aimd.kt--></div>
+  <div class="opts"><button>Prints 40</button><button>Prints 20</button><button>Prints 5</button><button>Prints 6</button></div>
+  <p class="why"><code>cwnd</code> starts at 10, already above <code>ssthresh</code> (8), so this is congestion avoidance: +1 three times gives 13. Three duplicate ACKs halve it: <code>13 / 2</code> is 6 in integer division.</p>
+  <ol class="whyopts"><li>That's doubling three times (80) and then halving. But 10 isn't below 8, so it's not slow start.</li><li>That's halving 40 instead: doubling twice, then halving. The window never doubles here.</li><li>That's halving 10 and ignoring the three increases before the loss.</li><li>Additive increase to 13, then integer division by 2 gives 6.</li></ol>
+</div>
+<div class="quiz" data-id="p2-4" data-group="Part 2 · Congestion control" data-answer="1">
+  <p class="q">A client writes a 10-byte header, then a 10-byte body, then waits for the reply. Nagle is on. What holds up the body?</p>
+  <div class="opts"><button>The receiver's window is already full</button><button>It waits for the header's ACK</button><button>The congestion window is one segment</button><button>Nothing, both go out at once</button></div>
+  <p class="why">With the header unacknowledged, Nagle buffers the body "until the outstanding data has been acknowledged" (RFC 9293 §3.7.4). If the receiver also delays that ACK, the wait gets longer.</p>
+  <ol class="whyopts"><li>Twenty bytes don't come close to filling any receive window.</li><li>Small data is held back while earlier data is unacknowledged. That's Nagle's rule.</li><li>Even a small window allows several segments. The wait comes from Nagle, not congestion control.</li><li>That's what <code>TCP_NODELAY</code> or a single combined write would give you.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>HTTP/2 multiplexing and QUIC</h2><span class="t">~20 min (+8 min optional)</span></div>
+
+<h3>HTTP/1.1: one exchange at a time</h3>
+<p>An HTTP/1.1 connection carries one request and its response at a time. Pipelining (sending the next request before the response arrives) was allowed, but "this only partially addressed request concurrency and still suffers from application-layer head-of-line blocking. Therefore, HTTP/1.0 and HTTP/1.1 clients use multiple connections to a server to make concurrent requests" (<a href="https://www.rfc-editor.org/rfc/rfc9113#section-1">RFC 9113 §1</a>). Those connections aren't free. RFC 9112 asks clients to "limit the number of simultaneous open connections that it maintains to a given server", because "each connection consumes server resources", and many connections "can cause undesirable side effects in congested networks" (<a href="https://www.rfc-editor.org/rfc/rfc9112#section-9.4">RFC 9112 §9.4</a>). Each one also does its own handshake and its own slow start (Part 2).</p>
+
+<h3>HTTP/2: streams in one connection</h3>
+<p>HTTP/2 keeps HTTP's meaning and changes the wire. Everything travels in <dfn>frames</dfn>, and "all frames begin with a fixed 9-octet header": a 24-bit length, an 8-bit type, 8 bits of flags, a reserved bit and a 31-bit stream identifier (<a href="https://www.rfc-editor.org/rfc/rfc9113#section-4.1">§4.1</a>). Each request/response pair is a <dfn>stream</dfn>, and streams "initiated by a client MUST use odd-numbered stream identifiers" (§5.1.1). Because every frame names its stream, frames from many exchanges can be interleaved on one connection, and a slow response no longer blocks the ones behind it. Headers are compressed with <dfn>HPACK</dfn> (<a href="https://www.rfc-editor.org/rfc/rfc7541">RFC 7541</a>), which replaces repeated header text with indexes into a static table and a per-connection dynamic table. Part 1's idea comes back too: HTTP/2 has its own flow control, "used for both individual streams and the connection as a whole" (§5.2), so one greedy stream can't starve the rest.</p>
+<p><b>Can we run it locally?</b> The JDK's <code>HttpClient</code> "supports HTTP/1.1, HTTP/2, and HTTP/3" (<a href="https://docs.oracle.com/en/java/javase/26/docs/api/java.net.http/java/net/http/HttpClient.html">HttpClient docs</a>). The JDK's own <code>HttpServer</code> is documented as supporting "HTTP and HTTPS" (<a href="https://docs.oracle.com/en/java/javase/26/docs/api/jdk.httpserver/module-summary.html">jdk.httpserver</a>), and when I pointed an HTTP/2 client at it, the response came back as <code>HTTP_1_1</code>, the same fallback L31 saw. So I wrote the server side by hand. It reads frame headers but never decodes the request's HPACK block, and it answers every new stream with two frames: HEADERS containing the single byte <code>0x88</code> (an "indexed header field", RFC 7541 §6.1, pointing to static-table entry 8, <code>:status 200</code>), then DATA. For a plain <code>http://</code> URL the client starts with the <code>Upgrade: h2c</code> request L31 captured. "The HTTP/1.1 request that is sent prior to upgrade is assigned a stream identifier of 1" (<a href="https://www.rfc-editor.org/rfc/rfc7540#section-3.2">RFC 7540 §3.2</a>). RFC 9113 now says this upgrade "was never widely deployed and is deprecated" (§3.1), and real HTTP/2 runs over TLS, but it's perfect for seeing the frames.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · H2.kt</figcaption>
+<!--CODE:e13/H2.kt--></figure>
+  <figure class="java"><figcaption>JAVA · H2.java</figcaption>
+<!--CODE:e13/H2.java--></figure>
+</div>
+<pre class="out">HTTP/1.1: 6 requests in 292 ms over 6 TCP connection(s)
+  finished in this order: [HTTP/1.1 /6 (HTTP_1_1), HTTP/1.1 /5 (HTTP_1_1), HTTP/1.1 /4 (HTTP_1_1), HTTP/1.1 /3 (HTTP_1_1), HTTP/1.1 /2 (HTTP_1_1), HTTP/1.1 /1 (HTTP_1_1)]
+HTTP/2  : 6 requests in 266 ms over 1 TCP connection(s)
+  finished in this order: [stream 13 (HTTP_2), stream 11 (HTTP_2), stream 9 (HTTP_2), stream 7 (HTTP_2), stream 5 (HTTP_2), stream 3 (HTTP_2)]
+  server saw: [conn 7 answered stream 13, conn 7 answered stream 11, conn 7 answered stream 9] ...</pre>
+<p>(Kotlin printed the same, with 298 ms for HTTP/1.1.) In both runs the first request is the slowest to handle (260 ms) and the sixth the fastest (60 ms):</p>
+<ul>
+  <li><b>HTTP/1.1</b> got its concurrency the old way: six requests, six TCP connections, six handshakes. Over one HTTP/1.1 connection the six would have taken 260 + 220 + … + 60 = 960 ms, one after another.</li>
+  <li><b>HTTP/2</b> did the same work on <b>one</b> connection (the server's seventh, after the six HTTP/1.1 ones). The upgrade request took stream 1, and the six concurrent requests became streams 3, 5, …, 13. Stream 13 finished first, with nothing waiting behind stream 3: no HTTP-level head-of-line blocking.</li>
+</ul>
+
+<h3>The blocking HTTP/2 couldn't remove</h3>
+<p>All those streams still ride one TCP byte stream, and Part 2's head-of-line problem is below HTTP's reach. RFC 9113 says so plainly: "TCP head-of-line blocking is not addressed by this protocol" (§1). RFC 9114 spells out the effect: "because the parallel nature of HTTP/2's multiplexing is not visible to TCP's loss recovery mechanisms, a lost or reordered packet causes all active transactions to experience a stall regardless of whether that transaction was directly impacted by the lost packet" (<a href="https://www.rfc-editor.org/rfc/rfc9114#section-1.1">§1.1</a>).</p>
+<p><dfn>QUIC</dfn> (<a href="https://www.rfc-editor.org/rfc/rfc9000">RFC 9000</a>) moves streams into the transport. Its packets "are carried in UDP datagrams" (§1), it's secured with TLS (<a href="https://www.rfc-editor.org/rfc/rfc9001">RFC 9001</a>), and it does its own loss recovery and congestion control (<a href="https://www.rfc-editor.org/rfc/rfc9002">RFC 9002</a>). Crucially, ordering is per stream: "When a packet loss occurs, only streams with data in that packet are blocked waiting for a retransmission to be received, while other streams can continue making progress" (§13). <dfn>HTTP/3</dfn> (<a href="https://www.rfc-editor.org/rfc/rfc9114">RFC 9114</a>) maps HTTP onto QUIC streams, and replaces HPACK with <dfn>QPACK</dfn>, "a variation of HPACK that gives an encoder some control over how much head-of-line blocking can be caused by compression" (§4.2.1). Here's the difference in miniature: three streams, four packets each, interleaved on one path, with one packet of stream A lost and its retransmission arriving at 40 ms:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · HolSim.kt</figcaption>
+<!--CODE:e13/HolSim.kt--></figure>
+  <figure class="java"><figcaption>JAVA · HolSim.java</figcaption>
+<!--CODE:e13/HolSim.java--></figure>
+</div>
+<pre class="out">stream  all its packets arrived  ready over TCP  ready over QUIC
+  A           40 ms                 40 ms           40 ms
+  B           20 ms                 40 ms           20 ms
+  C           21 ms                 40 ms           21 ms</pre>
+<p>(Identical in both languages.) B and C had everything by 21 ms, but over one TCP stream they're stuck behind A's hole until 40 ms. Over QUIC, only A waits. The JDK caught up in JDK 26: <a href="https://openjdk.org/jeps/517">JEP 517</a> added HTTP/3 to the <code>HttpClient</code>, but "The HTTP/3 protocol is not selected by default"; you opt in with <code>HttpClient.Version.HTTP_3</code>. There's no HTTP/3 server in the JDK, so this page doesn't run one.</p>
+
+<h3><span class="deep-tag">Optional deep dive</span> Reading a capture with tcpdump <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(~8 min)</span></h3>
+<p>Everything in this elective is visible on the wire. On macOS, loopback traffic goes through the interface <code>lo0</code>, and capturing needs administrator rights, so this is something you run yourself:</p>
+<pre class="term"><span class="p">$ </span>sudo tcpdump -i lo0 -n port 8081</pre>
+<p><code>-i lo0</code> picks the interface, <code>-n</code> skips turning addresses into names, and <code>port 8081</code> filters to one conversation. The <a href="https://www.tcpdump.org/manpages/tcpdump.1.html">tcpdump man page</a> gives the format of each TCP line, "src &gt; dst: Flags [tcpflags], seq data-seqno, ack ackno, win window, urg urgent, options [opts], length len", and walks through this capture of a connection opening (the start of its own example):</p>
+<pre class="out">IP rtsg.1023 > csam.login: Flags [S], seq 768512:768512, win 4096, opts [mss 1024]
+IP csam.login > rtsg.1023: Flags [S.], seq, 947648:947648, ack 768513, win 4096, opts [mss 1024]
+IP rtsg.1023 > csam.login: Flags [.], ack 1, win 4096
+IP rtsg.1023 > csam.login: Flags [P.], seq 1:2, ack 1, win 4096, length 1
+IP csam.login > rtsg.1023: Flags [.], ack 2, win 4096
+IP rtsg.1023 > csam.login: Flags [P.], seq 2:21, ack 1, win 4096, length 19
+IP csam.login > rtsg.1023: Flags [P.], seq 1:2, ack 21, win 4077, length 1</pre>
+<ul>
+  <li><b>Lines 1–3 are the handshake.</b> <code>S</code> is SYN, <code>.</code> is ACK, so <code>[S.]</code> is the SYN-ACK. Each side picks its own starting sequence number (768512, 947648), and each SYN carries an MSS option.</li>
+  <li><b>After that, numbers are relative.</b> "On subsequent packets of the conversation, the difference between the current packet's sequence number and this initial sequence number is printed", which is why line 3 says <code>ack 1</code>. Use <code>-S</code> for the raw numbers.</li>
+  <li><b><code>seq 2:21</code> means bytes 2 up to but not including 21</b>: 19 bytes, matching <code>length 19</code>. The reply's <code>ack 21</code> is Part 1's cumulative ACK: everything before byte 21 arrived.</li>
+  <li><b>The window moved.</b> On the last line csam's <code>win</code> went from 4096 to 4077: in the man page's words, "Most of this data is apparently sitting in the socket buffer since csam's receive window has gotten 19 bytes smaller". That's flow control, visible in one number.</li>
+</ul>
+<p>Modern captures show more options in the SYN, such as window scale (RFC 7323) and SACK permission (<a href="https://www.rfc-editor.org/rfc/rfc2018">RFC 2018</a>, "TCP Selective Acknowledgment Options"), and a <code>[F.]</code> FIN at the end. The exercise below has you capture your own run.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> Byte-level protocol code looks almost the same in both languages, and both need the same care: a JVM <code>byte</code> is signed, so every byte read must be masked with <code>and 0xff</code> / <code>&amp; 0xff</code> before shifting (this part's Check shows what happens if you forget). Kotlin spells the bit operators as words (<code>shl</code>, <code>shr</code>, <code>and</code>, <code>or</code>), and <code>"stream $stream".toByteArray(Charsets.US_ASCII)</code> is shorter than Java's <code>getBytes(StandardCharsets.US_ASCII)</code>. In <code>HolSim</code>, <code>buildList</code>, <code>filter</code>, <code>take</code> and <code>maxOf</code> replace Java's index loops and running maximums. In <code>H2</code>, <code>synchronized(out) { }</code> is a function in Kotlin, not a keyword, but it takes the same monitor.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: capture your own HTTP/2 connection</div>
+  <ol>
+    <li>Change <code>H2</code> to listen on a fixed port, <code>8081</code>, instead of port 0.</li>
+    <li>In one terminal run <code>sudo tcpdump -i lo0 -n port 8081</code>. In another, run <code>H2</code>. Stop tcpdump with Ctrl+C.</li>
+    <li>From the capture alone: how many handshakes (<code>[S]</code> lines from the client) were there? Which client port carried the HTTP/2 streams? Find the 101 response and the first HTTP/2 frames by their <code>length</code> values.</li>
+  </ol>
+  <details class="solution"><summary>What to look for</summary>
+    <p>Expect seven <code>[S]</code> lines to port 8081, each from a different client port: six for the HTTP/1.1 requests, one for the HTTP/2 connection. Every later line for the HTTP/2 run shares that one client port: frames for streams 1 to 13 all travel inside it. The server's first data on that connection is the 101 response, whose length you can compute from the string <code>H2</code> writes (71 bytes). Then comes a 9-byte segment: an empty SETTINGS frame is just its 9-byte header. A HEADERS frame with <code>0x88</code> is 10 bytes, and each DATA frame is 9 bytes plus <code>"stream N"</code>. Coalescing may merge several frames into one segment, which is Part 2 at work. On a Mac with other loopback traffic, the port filter keeps the noise out.</p>
+  </details>
+</div>
+
+<!--PRACTICE:e13/practice/p3-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3 · HTTP/2 and QUIC" data-answer="2">
+  <p class="q">An HTTP/2 connection carries ten streams, and one TCP segment is lost. What happens?</p>
+  <div class="opts"><button>Only the stream owning it waits</button><button>The connection is reset and reopened</button><button>Every stream stalls until it's resent</button><button>The client switches to HTTP/1.1 connections</button></div>
+  <p class="why">TCP delivers bytes in order and knows nothing about streams, so all of them wait behind the hole: "a lost or reordered packet causes all active transactions to experience a stall" (RFC 9114 §1.1).</p>
+  <ol class="whyopts"><li>That's QUIC's behaviour. Over TCP, later bytes from every stream sit behind the gap.</li><li>A single loss is repaired by retransmission. Nobody resets the connection.</li><li>TCP's in-order delivery holds every byte after the gap, whichever stream it belongs to.</li><li>There's no such fallback. The connection just waits for the retransmission.</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3 · HTTP/2 and QUIC" data-answer="0">
+  <p class="q">Why does HTTP/2 let a client send many requests at once over one connection?</p>
+  <div class="opts"><button>Every frame names its stream</button><button>It runs over UDP datagrams</button><button>Responses always return in order</button><button>Headers are sent as text</button></div>
+  <p class="why">The 9-byte frame header carries a stream identifier (RFC 9113 §4.1), so interleaved frames can always be sorted back into their exchanges. In <code>H2</code>, stream 13 finished before stream 3.</p>
+  <ol class="whyopts"><li>The stream id in each frame header lets the receiver demultiplex interleaved frames.</li><li>HTTP/2 runs over TCP. UDP is QUIC's transport, used by HTTP/3.</li><li>They don't: <code>H2</code>'s responses came back in reverse order, which is the point.</li><li>HTTP/2 frames are binary, and its headers are HPACK-compressed, not text.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3 · HTTP/2 and QUIC" data-answer="3">
+  <div class="q"><p>Java. Reading a 24-bit frame length. What does this print?</p>
+<!--CODE:e13/cq/SignBits.java--></div>
+  <div class="opts"><button><code>200 200</code></button><button><code>-56 -56</code></button><button><code>200 -56</code></button><button><code>-56 200</code></button></div>
+  <p class="why">Java's <code>byte</code> is signed, so <code>(byte) 0xC8</code> is -56, and in <code>wrong</code> it's sign-extended to the int -56 (all upper bits set). Masking with <code>&amp; 0xff</code> keeps only the low 8 bits: 200. The same trap waits in Kotlin, where <code>Byte.toInt()</code> also sign-extends.</p>
+  <ol class="whyopts"><li>The unmasked version can't give 200: sign extension turns the byte <code>0xC8</code> into -56.</li><li>The masked version drops the sign bits, so it really does give 200.</li><li>That's the two results the wrong way round.</li><li>Unmasked, the byte sign-extends to -56. Masked with <code>0xff</code>, it's 200.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p4" data-title="Final exercise"><h2>Reliable transfer over a lossy channel</h2><span class="t">~20 min</span></div>
+
+<p>Build TCP's core idea yourself, in virtual time, so that a run takes milliseconds and gives the same result every time (seeded <code>java.util.Random</code>, the same in both languages, as in L57's simulations). From a blank file:</p>
+<ol>
+  <li><b>The channel.</b> One tick is 1 ms. A message takes 10 ms each way. Each data packet <em>and</em> each ACK is lost with probability <code>loss</code>. The sender may put at most one packet on the wire per tick.</li>
+  <li><b>The receiver</b> keeps <code>expected</code>, the next in-order sequence number. A packet with exactly that number is delivered and <code>expected</code> grows. Anything else is discarded. Every arriving packet is answered with a cumulative ACK carrying <code>expected</code>.</li>
+  <li><b>The sender</b> keeps <code>base</code> (oldest unacknowledged) and <code>next</code> (next to send). It sends while <code>next &lt; base + window</code>. An ACK above <code>base</code> slides <code>base</code> forward and restarts the timer. If the oldest packet stays unacknowledged for 30 ms (the RTO), it goes back to <code>base</code> and resends from there.</li>
+  <li>Stop-and-wait is the same code with <code>window = 1</code>. Transfer 1,000 packets for windows 1, 8 and 32 at 0%, 1%, 5%, 10% and 20% loss. Print packets per second, the number of sends per delivered packet for window 32, and check that every run delivered all 1,000 packets exactly once, in order.</li>
+</ol>
+<pre class="out">loss   packets/s: W=1 (stop-and-wait)   W=8      W=32    sends per packet (W=32)
+   0%                    50       399       980        1.00
+   1%                    48       341       622        1.36
+   5%                    44       222       295        2.56
+  10%                    39       146       178        4.03
+  20%                    28        84        84        8.33
+every run delivered all 1000 packets once, in order</pre>
+<p class="note">Both languages print exactly this. Check your 0% row by hand first. Stop-and-wait sends, waits 10 ms for delivery and 10 ms for the ACK: one packet per 20 ms is 50 per second. A window of 8 fills 8 of the roughly 20 slots in a round trip. A window of 32 is bigger than the path's bandwidth × delay (1 packet/ms × ~20 ms), so it reaches the link's limit of nearly 1,000 per second. That's Part 1's lesson about windows, in numbers.</p>
+<div class="rating-group">
+  <div class="rating" data-id="final-kt" data-label="Final: reliable transfer (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-jv" data-label="Final: reliable transfer (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+</div>
+<details class="solution"><summary>Reference solutions</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · Transfer.kt</figcaption>
+<!--CODE:e13/final/Transfer.kt--></figure>
+    <figure class="java"><figcaption>JAVA · Transfer.java</figcaption>
+<!--CODE:e13/final/Transfer.java--></figure>
+  </div>
+  <p><b>Reading the table:</b></p>
+  <ul>
+    <li><b>Windows matter most when nothing goes wrong.</b> At 0% loss, window 32 is about 20 times faster than stop-and-wait. Every big transfer on the internet depends on this, and it's why RFC 7323's window scaling exists.</li>
+    <li><b>Loss hurts big windows the most.</b> At 20% loss, windows 8 and 32 are equally slow, and window 32 sent every packet 8.33 times on average. This receiver throws away everything after a gap, so one loss makes the sender resend the whole window (this design is called <dfn>Go-Back-N</dfn>). Real TCP receivers keep out-of-order data, as your Part 1 practice did, and Selective Acknowledgements (<a href="https://www.rfc-editor.org/rfc/rfc2018">RFC 2018</a>) tell the sender exactly which blocks arrived, so only the holes are resent.</li>
+    <li><b>Stop-and-wait degrades gently</b> (50 → 28), because it never has more than one packet to lose. Gentle and slow is still slow.</li>
+    <li>There's no congestion control here: the window is fixed. Adding Part 2's rules, shrinking <code>window</code> on a timeout and growing it per round trip, is a good stretch.</li>
+  </ul>
+  <p><b>Stretch:</b> make the receiver buffer out-of-order packets and the sender resend only the packet whose timer expired (<dfn>selective repeat</dfn>). Rerun the 20% row and compare the sends per packet.</p>
+</details>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p4"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="1">
+  <p class="q">An SSE endpoint (L31) streams events to a phone that has stopped reading. What does the server thread eventually see?</p>
+  <div class="opts"><button>An exception on next write</button><button>A write call that blocks</button><button>Events silently dropped by TCP</button><button>A faster connection to compensate</button></div>
+  <p class="why">The phone's window closes, the server's send buffer fills, and the next blocking <code>write</code> waits: Part 1's backpressure. That's why each connection gets its own cheap virtual thread (L29, L30), and why the server needs a write timeout or a heartbeat to notice dead clients.</p>
+  <ol class="whyopts"><li>A closed window is not an error: TCP may keep it closed for as long as probes are answered.</li><li>Flow control stalls the writer once both buffers are full.</li><li>TCP never drops accepted data. It stops accepting more instead.</li><li>Flow control only ever slows a sender down to the reader's pace.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="3">
+  <p class="q">QUIC runs over UDP (L30), which guarantees neither delivery nor order. How is HTTP/3 still reliable?</p>
+  <div class="opts"><button>UDP is reliable on modern networks</button><button>HTTP/3 resends whole requests on errors</button><button>Browsers retry every failed page load</button><button>QUIC does acknowledgements and retransmission itself</button></div>
+  <p class="why">QUIC re-implements reliability, flow control and congestion control above UDP (RFC 9000, with loss detection in RFC 9002). UDP just carries the packets, and lets QUIC order each stream separately.</p>
+  <ol class="whyopts"><li>UDP still promises nothing (RFC 768). Packets are lost on modern networks too.</li><li>Recovery happens per lost packet inside QUIC, not by repeating HTTP requests.</li><li>Retrying pages would be slow and unsafe for non-idempotent requests (L32). The transport handles loss.</li><li>QUIC numbers its packets, acknowledges them and retransmits lost data, per stream.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="0">
+  <p class="q">Your request/response protocol writes each message as a header write plus a body write. The cleanest fix for Nagle delays?</p>
+  <div class="opts"><button>Send each message in one write</button><button>Make the receive buffer much bigger</button><button>Open a new connection per message</button><button>Lower the retransmission timeout value instead</button></div>
+  <p class="why">One write per message gives Nagle nothing to hold back, and sends fewer packets too (Ex2). <code>TCP_NODELAY</code> is the other standard fix, often used together with it.</p>
+  <ol class="whyopts"><li>Buffer the message and flush once, so no small second segment waits for an ACK.</li><li>The receive buffer controls flow control. Nagle waits for an ACK, not for buffer space.</li><li>New connections add a handshake and a fresh slow start to every message.</li><li>The RTO governs lost packets. Nagle's wait has nothing to do with loss.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>Draw the sender's four zones (acked, in flight, may send, must wait) and say which event moves each edge.</li>
+    <li>Explain the difference between rwnd and cwnd in two sentences: who sets each one, and what it protects.</li>
+    <li>Sketch Reno's sawtooth, marking slow start, a duplicate-ACK loss and a timeout.</li>
+    <li>Write down the write-write-read pattern and the two ways to stop Nagle from delaying it.</li>
+    <li>In one sentence each: what HTTP/2 fixed about HTTP/1.1, and what QUIC fixed about HTTP/2.</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary sources for this elective</b>
+  The TCP specification, <a href="https://www.rfc-editor.org/rfc/rfc9293">RFC 9293</a> (sequence numbers §3.4, windows §3.8.6, Nagle §3.7.4), and <a href="https://www.rfc-editor.org/rfc/rfc5681">RFC 5681, TCP Congestion Control</a>, which is short and readable. Then <a href="https://www.rfc-editor.org/rfc/rfc9113">RFC 9113 (HTTP/2)</a> §1–5 and <a href="https://www.rfc-editor.org/rfc/rfc9000">RFC 9000 (QUIC)</a> §1–2. For a guided tour of the same ground, read Ilya Grigorik's free <a href="https://hpbn.co/building-blocks-of-tcp/"><em>High Performance Browser Networking</em>, "Building Blocks of TCP"</a> and the chapters after it.
+</div>
+
+<p><b>Reference sheet:</b> <a href="../reference/networks-and-web.html">Networks &amp; the Web</a>.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "why does my Linux server show a 40 ms delay when my Mac doesn't?" or "should our gRPC services worry about TCP head-of-line blocking?" are exactly the right kind.</p>
+
+<div class="lesson-nav">
+  <a href="0031-http.html">← L31 · HTTP</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-bash.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

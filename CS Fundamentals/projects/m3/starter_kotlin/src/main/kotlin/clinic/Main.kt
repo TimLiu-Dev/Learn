@@ -19,7 +19,12 @@ fun main(args: Array<String>) {
         exitProcess(2)
     }
 
+    print(runReport(file))
+}
+
+/** The whole program minus argument checking: the seam the golden tests call. */
+fun runReport(file: File): String {
     val lines = LogReader(file).readLines()
     val stats = Analyzer().analyze(lines)
-    print(ReportWriter().render(stats))
+    return ReportWriter().render(stats)
 }

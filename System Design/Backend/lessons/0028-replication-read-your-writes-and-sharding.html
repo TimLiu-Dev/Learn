@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 0028: DB Replication, Read-Your-Writes &amp; Sharding Fundamentals</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="page-container">
+    <nav class="top-nav">
+      <a href="../master-plan.html" class="nav-brand">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="15 18 9 12 15 6"></polyline></svg>
+        <span>Back to Master Plan</span>
+      </a>
+      <ul class="nav-links">
+        <li><a href="../master-plan.html">Master Plan</a></li>
+        <li><a href="../reference/0003-backend-foundations-cheatsheet.html">Foundations Cheat Sheet</a></li>
+        <li><a href="../reference/0004-capstone-part1-pulseorder-spec.html">Part 1 Capstone</a></li>
+      </ul>
+    </nav>
+
+    <header>
+      <div class="badge-group">
+        <span class="badge badge-benchmark">Step 14 of 32 · Module 0028</span>
+        <span class="badge badge-mid">Part 1 · Phase 2: Mid-Level Scale</span>
+        <span class="badge badge-senior">Mid-Level (L4)</span>
+        <span class="badge badge-big">~25 min</span>
+      </div>
+      <h1>DB Replication, Read-Your-Writes Consistency &amp; Sharding Fundamentals</h1>
+      <p style="font-size: 1.15rem;">
+        Your stateless Spring Boot tier scales horizontally in seconds, leaving your single PostgreSQL primary as the bottleneck. Adding <strong>read replicas</strong> scales reads, and <strong>sharding</strong> scales writes — yet both introduce classic interview traps: a user places an order on your Android app, opens Order History 50 ms later, and their order isn't there!
+      </p>
+    </header>
+
+    <section>
+      <h2>1. Single-Leader WAL Replication: Sync vs Async</h2>
+      <p>In PostgreSQL streaming replication (<a href="https://www.postgresql.org/docs/current/warm-standby.html#STREAMING-REPLICATION">PostgreSQL: Streaming Replication</a>), every write goes to the <strong>Primary (Leader)</strong>, which appends bytes to its Write-Ahead Log (WAL) at monotonically increasing <strong>Log Sequence Numbers (LSNs)</strong> and streams those WAL records to <strong>Read Replicas (Followers)</strong>:</p>
+      <div class="table-wrapper"><table>
+        <thead><tr><th>Mode</th><th>When Primary ACKs client</th><th>Trade-off</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Asynchronous</strong> (default)</td><td>As soon as Primary flushes its own WAL</td><td><strong>Fastest writes (~1–3 ms)</strong>; replicas never block checkout if one dies, <em>but</em> replicas lag by milliseconds to seconds, and an un-streamed tail can be lost on sudden Primary hardware death (<code>RPO &gt; 0</code>).</td></tr>
+          <tr><td><strong>Synchronous</strong> (<code>synchronous_commit = on</code>)</td><td>After Primary + at least 1 standby flush WAL</td><td><strong>Zero data loss on failover (<code>RPO = 0</code>)</strong>, at the cost of extra cross-AZ network RTT on every write. Never make <em>all</em> replicas synchronous, or one slow replica halts writes!</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section>
+      <h2>2. Replication Lag Anomalies &amp; Read-Your-Writes</h2>
+      <div class="diagram-box">
+        <div class="diagram-title">The Missing-Order Bug Under Async Replication Lag</div>
+<pre class="ascii-diagram">
+  Android app ──(1) POST /orders ──&gt; [ Primary DB ]  (commits order #99 at LSN 500)
+       │                                    │
+       │                                    └── async WAL stream (lag: 120 ms, replica still at LSN 480)
+       │
+       └──(2) GET /orders (50 ms later) ──&gt; [ Read Replica ] (at LSN 480) ──&gt; order #99 MISSING!
+</pre>
+      </div>
+      <p>Kleppmann highlights two user-visible anomalies (<a href="https://dataintensive.net/">DDIA ch. 5</a>):</p>
+      <ul>
+        <li><strong>Read-Your-Writes violation:</strong> a user submits a write, then reads from a lagging replica that hasn't applied it yet.
+          <ul>
+            <li><strong>Fix A — Post-write primary window:</strong> store <code>lastWriteAt</code> in session/JWT/Valkey; for 5 seconds after a user writes, route that user's reads to the <strong>Primary</strong>.</li>
+            <li><strong>Fix B — LSN causality token:</strong> return the commit LSN (<code>pg_current_wal_lsn()</code>) to the client/session; only route a read to a replica whose <code>pg_last_wal_replay_lsn() &ge; minLsn</code>, falling back to the Primary if all replicas lag!</li>
+          </ul>
+        </li>
+        <li><strong>Monotonic Reads violation:</strong> refreshing twice hits Replica 1 (caught up at LSN 500) then Replica 2 (lagging at LSN 480), making data appear to <em>travel backward in time</em>. Fix: hash <code>userId</code> consistently to the same replica, or advance the client's <code>minLsn</code> on every read.</li>
+      </ul>
+
+      <p>In Spring Boot, an <code>AbstractRoutingDataSource</code> routes <code>@Transactional(readOnly = true)</code> methods to replicas while keeping recent writers on the primary:</p>
+<pre><code>// PrimaryReplicaRoutingDataSource.kt
+class PrimaryReplicaDataSource(private val stickinessWindowMs: Long = 5_000) : AbstractRoutingDataSource() {
+    override fun determineCurrentLookupKey(): String {
+        val writeTx = !TransactionSynchronizationManager.isCurrentTransactionReadOnly()
+        val recentUserWrite = RequestContext.lastUserWriteAgeMs() &lt; stickinessWindowMs
+        return if (writeTx || recentUserWrite) "PRIMARY" else "REPLICA"
+    }
+}</code></pre>
+      <details class="java-side">
+        <summary>☕ Java on the side: <code>AbstractRoutingDataSource</code></summary>
+<pre><code>public class PrimaryReplicaDataSource extends AbstractRoutingDataSource {
+    @Override
+    protected Object determineCurrentLookupKey() {
+        boolean readOnly = TransactionSynchronizationManager.isCurrentTransactionReadOnly();
+        boolean recentWrite = RequestContext.lastUserWriteAgeMs() &lt; 5_000L;
+        return (!readOnly || recentWrite) ? "PRIMARY" : "REPLICA";
+    }
+}</code></pre>
+      </details>
+    </section>
+
+    <section>
+      <h2>3. When Replicas Aren't Enough: Sharding (Partitioning)</h2>
+      <p>Replicas only scale <strong>reads</strong> — every replica still replays 100% of writes. When write QPS or storage outgrows a single hefty primary (vertical scaling first!), you split rows across independent primaries called <strong>shards</strong> (<a href="https://dataintensive.net/">DDIA ch. 6</a>):</p>
+      <div class="table-wrapper"><table>
+        <thead><tr><th>Strategy</th><th>How keys map to shards</th><th>Watch out for…</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Range Sharding</strong></td><td>Contiguous key ranges, e.g. <code>created_at</code> by month or <code>A–F</code>, <code>G–M</code></td><td>Easy range scans, <strong>fatal write hotspot</strong> if sharded by timestamp: 100% of live orders slam the newest shard while older shards sit idle!</td></tr>
+          <tr><td><strong>Hash Sharding</strong></td><td><code>hash(shard_key)</code> mapped across shards (using consistent hashing in <a href="0006-consistent-hashing-and-partitioning.html">0006</a>)</td><td>Uniform write spread, <em>but</em> cross-shard queries must <strong>scatter-gather</strong> across every shard. Pick a key that co-locates your main access pattern (<code>user_id</code> or <code>tenant_id</code>).</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section>
+      <h2>4. Practice: LSN Read-Your-Writes &amp; Monotonic Router + Shard Picker</h2>
+      <p>Implement two functions used in mid/senior interviews:</p>
+      <ul>
+        <li><code>routeRead({ minLsn, replicas })</code>: filter <code>replicas</code> to those with <code>healthy === true</code> and <code>appliedLsn &gt;= minLsn</code>. If one or more qualify, pick the qualifying replica with the <strong>lowest <code>activeConnections</code></strong> (tie-break by array order) and return <code>{ target: replica.id, newMinLsn: Math.max(minLsn, replica.appliedLsn) }</code> so subsequent reads remain monotonic! If no replica qualifies, return <code>{ target: 'PRIMARY', newMinLsn: minLsn }</code>.</li>
+        <li><code>pickHashShard(shardKey, numShards)</code>: compute an unsigned 32-bit DJB2 hash (helper provided) and map deterministically to <code>0 .. numShards - 1</code>.</li>
+      </ul>
+      <div id="sandbox-0028"></div>
+    </section>
+
+    <section>
+      <h2>5. Check yourself</h2>
+      <div id="quiz-0028-a"></div>
+      <div id="quiz-0028-b"></div>
+      <div id="quiz-0028-c"></div>
+    </section>
+
+    <section>
+      <h2>6. Capstone &amp; Primary Sources</h2>
+      <div class="callout callout-tip">
+        <div class="callout-title">🏗 Capstone milestone (PulseOrder M8 scaling defense)</div>
+        <p>In <code>docs/design-doc.md</code>, explain how PulseOrder scales 10&times;: add a Postgres read replica for <code>GET /orders</code> history, protect <code>POST /orders &rarr; GET /orders</code> with a 5-second Read-Your-Writes primary stickiness window, and identify <code>shop_id</code> / <code>tenant_id</code> as the future Part 2 shard key (<a href="../reference/0004-capstone-part1-pulseorder-spec.html">PulseOrder spec</a>).</p>
+      </div>
+      <ul>
+        <li><strong>Primary sources:</strong> Martin Kleppmann, <a href="https://dataintensive.net/"><em>Designing Data-Intensive Applications</em></a>, Ch. 5 (Replication) &amp; Ch. 6 (Partitioning) · <a href="https://www.postgresql.org/docs/current/warm-standby.html#STREAMING-REPLICATION">PostgreSQL 18 Streaming Replication Docs</a>.</li>
+        <li><strong>Previous:</strong> <a href="0026-worked-designs-url-shortener-notification-system.html">0026 Worked Designs I</a> · <strong>Next:</strong> <a href="0006-consistent-hashing-and-partitioning.html">0006 Consistent Hashing &amp; Partitioning</a></li>
+      </ul>
+    </section>
+
+    <footer class="page-footer">
+      <div class="lesson-pager">
+        <a href="0026-worked-designs-url-shortener-notification-system.html">← 0026 Worked Designs I</a>
+        <a href="../master-plan.html">Master Plan (Step 14 of 32)</a>
+        <a href="0006-consistent-hashing-and-partitioning.html">0006 Consistent Hashing →</a>
+      </div>
+      <div class="agent-help-box">
+        <p style="margin-bottom: 0.5rem;"><strong>Ask your teacher:</strong> <em>"What happens during automatic primary failover if the old primary comes back online thinking it is still leader (split-brain)?"</em></p>
+        <p style="margin-bottom: 0;">In the next lesson (<a href="0006-consistent-hashing-and-partitioning.html">0006</a>), you'll solve how to add or remove shards without reshuffling 90% of your keys.</p>
+      </div>
+    </footer>
+  </div>
+
+  <script src="../assets/quiz.js"></script>
+  <script src="../assets/code-runner.js"></script>
+  <script>
+    const eq = (a, b, label) => {
+      if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(label + ': expected ' + JSON.stringify(b) + ', got ' + JSON.stringify(a));
+    };
+
+    new CodeRunner('sandbox-0028', {
+      id: 'lesson0028_replication_router',
+      successMessage: 'Your router enforces both Read-Your-Writes and Monotonic Reads via LSN watermarks and falls back cleanly to PRIMARY when replicas lag.',
+      starterCode: `function djb2Hash(str) {
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) h = (((h << 5) + h) + str.charCodeAt(i)) >>> 0;
+  return h;
+}
+
+// opts = { minLsn: number, replicas: [{ id, healthy, appliedLsn, activeConnections }] }
+// 1. Filter to healthy === true && appliedLsn >= minLsn
+// 2. Pick lowest activeConnections among qualifying replicas
+// 3. Return { target: chosen.id, newMinLsn: Math.max(minLsn, chosen.appliedLsn) }
+// 4. If none qualify, return { target: 'PRIMARY', newMinLsn: minLsn }
+function routeRead(opts) {
+  // TODO
+  return { target: 'REPLICA_1', newMinLsn: 0 };
+}
+
+function pickHashShard(shardKey, numShards) {
+  // TODO: map shardKey deterministically to 0 .. numShards - 1 using djb2Hash
+  return -1;
+}
+`,
+      solutionCode: `function djb2Hash(str) {
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) h = (((h << 5) + h) + str.charCodeAt(i)) >>> 0;
+  return h;
+}
+
+function routeRead(opts) {
+  const { minLsn, replicas } = opts;
+  const eligible = (replicas || []).filter(r => r.healthy && r.appliedLsn >= minLsn);
+  if (eligible.length === 0) {
+    return { target: 'PRIMARY', newMinLsn: minLsn };
+  }
+  let best = eligible[0];
+  for (let i = 1; i < eligible.length; i++) {
+    if (eligible[i].activeConnections < best.activeConnections) {
+      best = eligible[i];
+    }
+  }
+  return {
+    target: best.id,
+    newMinLsn: Math.max(minLsn, best.appliedLsn)
+  };
+}
+
+function pickHashShard(shardKey, numShards) {
+  return djb2Hash(String(shardKey)) % numShards;
+}
+`,
+      hints: [
+        { title: 'Filter caught-up replicas first', content: 'Use <code>replicas.filter(r =&gt; r.healthy &amp;&amp; r.appliedLsn &gt;= minLsn)</code>. A replica with <code>appliedLsn &lt; minLsn</code> would hide the user\'s recent write.' },
+        { title: 'Least-connections selection', content: 'If <code>eligible.length === 0</code>, return <code>{ target: "PRIMARY", newMinLsn: minLsn }</code>. Otherwise scan for the lowest <code>activeConnections</code>.' },
+        { title: 'Monotonic watermark', content: 'Advance <code>newMinLsn = Math.max(minLsn, best.appliedLsn)</code> so the user\'s next read can never hit a replica behind what they already saw.' }
+      ],
+      tests: [
+        { name: 'Falls back to PRIMARY when all replicas lag behind user write LSN', exportSymbol: 'routeRead', testFn: (x) => {
+          const res = x.routeRead({
+            minLsn: 500,
+            replicas: [
+              { id: 'r1', healthy: true, appliedLsn: 480, activeConnections: 3 },
+              { id: 'r2', healthy: true, appliedLsn: 499, activeConnections: 1 }
+            ]
+          });
+          eq(res, { target: 'PRIMARY', newMinLsn: 500 }, 'lagging replicas');
+        }},
+        { name: 'Picks caught-up healthy replica with fewest active connections', exportSymbol: 'routeRead', testFn: (x) => {
+          const res = x.routeRead({
+            minLsn: 500,
+            replicas: [
+              { id: 'r1', healthy: true, appliedLsn: 510, activeConnections: 18 },
+              { id: 'r2', healthy: true, appliedLsn: 505, activeConnections: 4 },
+              { id: 'r3', healthy: false, appliedLsn: 550, activeConnections: 0 }
+            ]
+          });
+          eq(res, { target: 'r2', newMinLsn: 505 }, 'picks r2');
+        }},
+        { name: 'Advances newMinLsn to preserve monotonic reads across refreshes', exportSymbol: 'routeRead', testFn: (x) => {
+          const first = x.routeRead({
+            minLsn: 100,
+            replicas: [{ id: 'r1', healthy: true, appliedLsn: 240, activeConnections: 2 }]
+          });
+          eq(first.newMinLsn, 240, 'advanced watermark');
+          const second = x.routeRead({
+            minLsn: first.newMinLsn,
+            replicas: [{ id: 'r_stale', healthy: true, appliedLsn: 200, activeConnections: 1 }]
+          });
+          eq(second.target, 'PRIMARY', 'never goes backward to LSN 200');
+        }},
+        { name: 'pickHashShard maps identical tenant/user keys to the same shard', exportSymbol: 'pickHashShard', testFn: (x) => {
+          const s1 = x.pickHashShard('user:42', 8);
+          const s2 = x.pickHashShard('user:42', 8);
+          if (s1 < 0 || s1 >= 8 || s1 !== s2) throw new Error('Expected deterministic shard in 0..7, got ' + s1);
+        }},
+        { name: 'pickHashShard spreads 200 distinct user keys across all 4 shards', exportSymbol: 'pickHashShard', testFn: (x) => {
+          const counts = [0, 0, 0, 0];
+          for (let i = 0; i < 200; i++) counts[x.pickHashShard('user:' + i, 4)]++;
+          if (counts.some(c => c < 25)) throw new Error('Expected balanced spread across 4 shards, got ' + counts.join(','));
+        }}
+      ]
+    });
+
+    new QuizEngine('quiz-0028-a', {
+      id: 'l0028_a',
+      question: 'A user places a PulseOrder checkout on Primary, immediately opens Order History routed to a Read Replica, and does not see their new order. What happened?',
+      options: [
+        { text: 'PostgreSQL silently dropped the committed transaction during failover.', rationale: 'No failover occurred; the order is safely committed on the Primary and appears moments later.' },
+        { text: 'Asynchronous WAL replication lagged behind the customer\'s read.', rationale: 'Correct. Under async streaming replication, the replica may be tens of milliseconds behind the Primary\'s WAL when the user\'s follow-up GET arrives.' },
+        { text: 'Read Committed isolation hides rows across separate connections.', rationale: 'Read Committed makes committed rows immediately visible to any new query on the same database node.' },
+        { text: 'B+ Tree secondary indexes rebuild asynchronously every minute.', rationale: 'PostgreSQL updates B+ Tree indexes synchronously inside the committing transaction.' }
+      ],
+      correctIndex: 1,
+      summary: 'Async replication decouples write latency from replica health, at the cost of temporary replication lag.'
+    });
+
+    new QuizEngine('quiz-0028-b', {
+      id: 'l0028_b',
+      question: 'Which technique cleanly guarantees Read-Your-Writes consistency without giving up read replicas for normal traffic?',
+      options: [
+        { text: 'Enable synchronous replication across ten global read replicas.', rationale: 'Making every replica synchronous stalls all writes whenever any single replica slows down or disconnects.' },
+        { text: 'Switch database isolation to Serializable on every replica.', rationale: 'Isolation levels govern concurrent transactions on one node; they do not accelerate cross-node WAL shipping.' },
+        { text: 'Route reads to replicas meeting the write\'s LSN.', rationale: 'Correct. Tracking the user\'s commit LSN (or pinning the user to Primary for a 5-second post-write window) guarantees they see their write while still offloading most reads.' },
+        { text: 'Disable connection pooling inside the Spring Boot service.', rationale: 'Connection pooling affects socket reuse, not replication lag between Primary and Replica.' }
+      ],
+      correctIndex: 2,
+      summary: 'Pin recent writers to Primary briefly or gate replica selection on applied WAL LSN.'
+    });
+
+    new QuizEngine('quiz-0028-c', {
+      id: 'l0028_c',
+      question: 'Why is range-sharding an orders table purely by created_at timestamp dangerous under high checkout load?',
+      options: [
+        { text: 'All new writes concentrate on the highest shard.', rationale: 'Correct. Because every live checkout has "now()" as its timestamp, 100% of write traffic hits the single active time-range shard while historical shards sit idle.' },
+        { text: 'Range queries must scatter across every database shard.', rationale: 'Range sharding actually makes time-range queries hit one or two shards; scatter-gather is the drawback of hash sharding.' },
+        { text: 'Primary keys collide whenever two shards restart simultaneously.', rationale: 'Shard-prefixed sequences or UUIDv7 prevent ID collisions across shards.' },
+        { text: 'PostgreSQL prohibits B+ Tree indexes on timestamp columns.', rationale: 'PostgreSQL indexes TIMESTAMPTZ columns efficiently with standard B+ Trees.' }
+      ],
+      correctIndex: 0,
+      summary: 'Avoid monotonic timestamps as your sole write-sharding key; shard by tenant_id or user_id (or compound prefix) to spread writes evenly.'
+    });
+  </script>
+</body>
+</html>

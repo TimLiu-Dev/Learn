@@ -1,14 +1,14 @@
 /* ==========================================================================
    Reusable ATS Text-Stream & Boolean Query Lab (./assets/ats-sandbox.js)
    Simulates left-to-right PDF text extraction and Greenhouse-style Boolean
-   evaluation (`""`, `()`, `NOT`, `AND`, `OR`, trailing `*` wildcard).
+   evaluation (`""`, `()`, `NOT`, `AND`, `OR`, trailing `*` wildcard, and
+   symbol-safe token boundaries for C++, C#, .NET, Node.js).
    ========================================================================== */
 
 (function () {
   const SAMPLES = {
     twoColumn: {
       label: "Two-Column Graphic Resume (Broken)",
-      visualNote: "Left sidebar: Skills & Contact | Right main: Experience & Projects",
       extractedText: [
         "ALEX RIVERA SKILLS",
         "alex.rivera@mail.com Kotlin, Jetpack",
@@ -23,7 +23,6 @@
     },
     singleColumn: {
       label: "Single-Column Linear Resume (ATS-Safe)",
-      visualNote: "Strictly vertical top-to-bottom sections with standard headers",
       extractedText: [
         "ALEX RIVERA",
         "Madison, WI | alex.rivera@mail.com | github.com/arivera-dev",
@@ -34,11 +33,11 @@
         "- Cut Jetpack Compose frame jank by 38% across connected-fitness screens.",
         "",
         "PROJECTS",
-        "SignalApply (Spring Boot 4, Java 21, PostgreSQL, Jetpack Compose)",
-        "- Engineered job-pipeline REST API with Testcontainers integration coverage.",
+        "SignalApply (Spring Boot 4, Java 25, PostgreSQL, Jetpack Compose)",
+        "- Engineered job-pipeline REST API with @ServiceConnection Testcontainers coverage.",
         "",
         "SKILLS",
-        "Mobile: Kotlin, Jetpack Compose, Hilt, Room | Backend: Java, Spring Boot, PostgreSQL",
+        "Mobile: Kotlin, Jetpack Compose, Navigation 3, Hilt, Room | Backend: Java, Spring Boot, PostgreSQL",
         "",
         "EDUCATION",
         "B.S. Computer Science — May 2025"
@@ -63,7 +62,14 @@
       if (ch === '"') {
         let j = i + 1;
         while (j < query.length && query[j] !== '"') j++;
-        tokens.push({ type: "PHRASE", value: query.slice(i + 1, j) });
+        if (j >= query.length) {
+          throw new Error('Unclosed quotation mark in phrase query.');
+        }
+        const phraseVal = query.slice(i + 1, j).trim();
+        if (!phraseVal) {
+          throw new Error('Empty quoted phrase "" is invalid.');
+        }
+        tokens.push({ type: "PHRASE", value: phraseVal });
         i = j + 1;
         continue;
       }
@@ -94,22 +100,43 @@
     return out;
   }
 
+  function escapeRegex(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
   function matchTerm(textLower, rawTerm, isPhrase) {
-    const target = rawTerm.toLowerCase();
-    if (!target) return true;
+    const target = rawTerm.toLowerCase().trim();
+    if (!target) return false;
     if (isPhrase) {
-      return textLower.includes(target);
+      // Exact horizontal phrase match (collapsing intra-line spaces, but NOT newlines)
+      const normLines = textLower.split(/\r?\n/).map((l) => l.replace(/[ \t]+/g, " "));
+      const normTarget = target.replace(/[ \t]+/g, " ");
+      const re = new RegExp(`(?<![a-z0-9_])${escapeRegex(normTarget)}(?![a-z0-9_])`, "i");
+      return normLines.some((line) => re.test(line));
     }
-    if (target.endsWith("*")) {
-      const stem = target.slice(0, -1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`\\b${stem}\\w*`, "i").test(textLower);
+    if (target.endsWith("*") && target.length > 1) {
+      const stem = escapeRegex(target.slice(0, -1));
+      return new RegExp(`(?<![a-z0-9_])${stem}[a-z0-9_+.#-]*`, "i").test(textLower);
     }
-    const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(`\\b${escaped}\\b`, "i").test(textLower);
+    // Lookaround alphanumeric boundaries so C++, C#, .NET, and Node.js match cleanly
+    const escaped = escapeRegex(target);
+    return new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`, "i").test(textLower);
   }
 
   function evaluateBoolean(query, text) {
-    const tokens = insertImplicitAnd(tokenizeBoolean(query));
+    if (!query || !query.trim()) {
+      return { ok: false, error: "Enter a Boolean query to evaluate." };
+    }
+    let tokens;
+    try {
+      tokens = insertImplicitAnd(tokenizeBoolean(query));
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+    if (tokens.length === 0) {
+      return { ok: false, error: "Enter a Boolean query to evaluate." };
+    }
+
     const textLower = text.toLowerCase();
     let pos = 0;
 
@@ -120,7 +147,6 @@
       return tokens[pos++];
     }
 
-    // Precedence: OR (lowest) -> AND -> NOT -> Atom (PHRASE, TERM, ())
     function parseOr() {
       let left = parseAnd();
       while (peek() && peek().type === "OR") {
@@ -151,12 +177,26 @@
 
     function parseAtom() {
       const t = peek();
-      if (!t) return true;
+      if (!t) {
+        throw new Error("Unexpected end of query after operator.");
+      }
       if (t.type === "(") {
         consume();
+        if (peek() && peek().type === ")") {
+          throw new Error("Empty parentheses () are invalid.");
+        }
         const val = parseOr();
-        if (peek() && peek().type === ")") consume();
+        if (!peek() || peek().type !== ")") {
+          throw new Error("Missing closing parenthesis ')'.");
+        }
+        consume();
         return val;
+      }
+      if (t.type === ")") {
+        throw new Error("Unexpected closing parenthesis ')'.");
+      }
+      if (t.type === "AND" || t.type === "OR") {
+        throw new Error(`Unexpected binary operator '${t.type}' without left operand.`);
       }
       if (t.type === "PHRASE") {
         consume();
@@ -166,61 +206,63 @@
         consume();
         return matchTerm(textLower, t.value, false);
       }
-      consume();
-      return true;
+      throw new Error(`Unexpected token: ${t.value}`);
     }
 
-    if (tokens.length === 0) return { ok: false, error: "Enter a query." };
     try {
-      return { ok: true, match: parseOr() };
+      const match = parseOr();
+      if (pos < tokens.length) {
+        throw new Error(`Unexpected token '${tokens[pos].value}' near position ${pos + 1}.`);
+      }
+      return { ok: true, match };
     } catch (e) {
       return { ok: false, error: e.message };
     }
   }
 
   function initSandboxes() {
-    document.querySelectorAll(".ats-sandbox[data-sandbox]").forEach((root) => {
+    document.querySelectorAll(".ats-sandbox[data-sandbox]").forEach((root, idx) => {
       let mode = "twoColumn";
+      const inputId = `ats-bool-input-${idx}`;
 
       root.innerHTML = `
         <div class="sandbox-panel">
           <div class="sandbox-controls">
-            <button type="button" class="sandbox-btn is-active" data-mode="twoColumn">Two-Column Layout</button>
-            <button type="button" class="sandbox-btn" data-mode="singleColumn">Single-Column Layout</button>
+            <button type="button" class="sandbox-btn is-active" data-mode="twoColumn">Two-Column Layout (Broken)</button>
+            <button type="button" class="sandbox-btn" data-mode="singleColumn">Single-Column Layout (ATS-Safe)</button>
           </div>
-          <label for="ats-bool-input" style="display:block;font-weight:600;margin-bottom:0.35rem;">
+          <label for="${inputId}" style="display:block;font-weight:600;margin-bottom:0.35rem;">
             Recruiter Boolean Query (Greenhouse / LinkedIn Precedence):
           </label>
-          <input id="ats-bool-input" class="sandbox-input" type="text"
+          <input id="${inputId}" class="sandbox-input" type="text"
             value='("Android Developer" OR "Android Engineer") AND Kotlin AND "Jetpack Compose" NOT Senior' />
-          <div id="ats-sandbox-verdict" style="font-weight:600;margin-bottom:0.75rem;"></div>
+          <div class="ats-sandbox-verdict" style="font-weight:600;margin-bottom:0.75rem;"></div>
           <div class="sandbox-grid">
             <div class="sandbox-box">
               <h4>Extracted Plain-Text Stream</h4>
-              <pre style="margin:0;white-space:pre-wrap;"><code id="ats-stream-out"></code></pre>
+              <pre style="margin:0;white-space:pre-wrap;"><code class="ats-stream-out"></code></pre>
             </div>
             <div class="sandbox-box">
               <h4>Field Mapping Diagnostics</h4>
-              <div id="ats-field-diag" style="font-size:0.84rem;line-height:1.5;"></div>
+              <div class="ats-field-diag" style="font-size:0.84rem;line-height:1.5;"></div>
             </div>
           </div>
         </div>
       `;
 
       const buttons = root.querySelectorAll(".sandbox-btn[data-mode]");
-      const input = root.querySelector("#ats-bool-input");
-      const verdictEl = root.querySelector("#ats-sandbox-verdict");
-      const streamEl = root.querySelector("#ats-stream-out");
-      const diagEl = root.querySelector("#ats-field-diag");
+      const input = root.querySelector(`#${inputId}`);
+      const verdictEl = root.querySelector(".ats-sandbox-verdict");
+      const streamEl = root.querySelector(".ats-stream-out");
+      const diagEl = root.querySelector(".ats-field-diag");
 
       function render() {
         const sample = SAMPLES[mode];
         streamEl.textContent = sample.extractedText;
-        const q = input.value;
-        const res = evaluateBoolean(q, sample.extractedText);
+        const res = evaluateBoolean(input.value, sample.extractedText);
 
         if (!res.ok) {
-          verdictEl.textContent = `Query issue: ${res.error}`;
+          verdictEl.textContent = `Query syntax error: ${res.error}`;
           verdictEl.style.color = "var(--warn)";
         } else if (res.match) {
           verdictEl.textContent = "MATCH — Candidate surfaced in recruiter search results.";
@@ -234,18 +276,18 @@
           diagEl.innerHTML = `
             <p style="margin:0 0 0.45rem;"><strong>Status:</strong> <span style="color:var(--accent)">Field Corruption</span></p>
             <ul style="margin:0;padding-left:1.15rem;">
-              <li><code>Name</code> merged with header <code>SKILLS</code> -> <code>ALEX RIVERA SKILLS</code>.</li>
-              <li><code>Kotlin, Jetpack Compose</code> split across lines 2 and 3, breaking exact-phrase search.</li>
-              <li><code>Projects</code> row interleaved with <code>Android Developer — JHT</code>, corrupting structured title/date extraction.</li>
+              <li><code>Name</code> merged with header <code>SKILLS</code> &rarr; <code>ALEX RIVERA SKILLS</code>.</li>
+              <li><code>"Jetpack Compose"</code> split across lines 2 and 3, breaking exact-phrase search.</li>
+              <li><code>PROJECTS</code> row interleaved with <code>Android Developer — JHT</code>, corrupting structured title/date extraction.</li>
             </ul>
           `;
         } else {
           diagEl.innerHTML = `
             <p style="margin:0 0 0.45rem;"><strong>Status:</strong> <span style="color:var(--ok)">Clean Top-to-Bottom Parse</span></p>
             <ul style="margin:0;padding-left:1.15rem;">
-              <li><code>Name</code> & <code>Contact</code> isolated cleanly on lines 1–2.</li>
+              <li><code>Name</code> &amp; <code>Contact</code> isolated cleanly on lines 1–2.</li>
               <li>Standard headers (<code>EXPERIENCE</code>, <code>PROJECTS</code>, <code>SKILLS</code>, <code>EDUCATION</code>) map accurately.</li>
-              <li>Clean phrase boundaries preserve <code>"Android Developer"</code>, <code>"Jetpack Compose"</code>, and <code>"Spring Boot"</code>.</li>
+              <li>Clean phrase boundaries preserve <code>"Android Developer"</code>, <code>"Jetpack Compose"</code>, <code>"Navigation 3"</code>, and <code>"Spring Boot"</code>.</li>
             </ul>
           `;
         }

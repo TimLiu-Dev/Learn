@@ -1,0 +1,2023 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E13 · TCP &amp; the Network in Depth</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cmds th code, .vs th code { text-transform: none; letter-spacing: 0; }
+</style>
+</head>
+<body data-lesson="e13">
+<main>
+
+<div class="kicker">Elective E13 · Networking &amp; security · take after L31 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>TCP &amp; the Network in Depth</h1>
+<p class="subtitle">L30 said TCP is "a reliable, in-order byte stream" and moved on. This elective opens the box: how acknowledgements and windows make the stream reliable without drowning the receiver, how a sender decides how fast the network can go, why two small writes can cost a round trip, and why HTTP/2 and then QUIC were invented to stop one lost packet from stalling everything.</p>
+
+<p class="note"><b>Optional.</b> No core lesson depends on this elective. It assumes L30 (IP, TCP vs UDP, ports, sockets, framing, timeouts) and L31 (HTTP/1.1, TLS, HTTP/2 and HTTP/3 in one paragraph, SSE and WebSockets). Every output on this page comes from a real run on JDK 26.0.1 and Kotlin 2.4.20 on an Apple M5 Max running macOS. Timings are from my machine; yours will differ.</p>
+
+<div class="lesson-meta">
+  <span><b>~90–105 min</b> · warm-up + 3 parts + final</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  A reliable transfer protocol of your own, running over a channel that drops packets on purpose: first stop-and-wait, then a sliding window, with throughput measured at 0% to 20% loss. On the way you'll make a fast writer stall against a reader that never reads, catch Nagle's algorithm costing a round trip, and serve six HTTP/2 streams over one TCP connection from a server you wrote by hand.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · Reliable delivery and flow control</a><span class="t">18 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · Congestion control, Nagle and delayed ACKs</a><span class="t">20 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · HTTP/2 multiplexing and QUIC</a><span class="t">20 min</span></li>
+  <li data-part="p4"><a href="#p4">Final exercise: reliable transfer over a lossy channel</a><span class="t">20 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e13/</code>. The Java examples are single files you run with <code>java File.java</code>. Every server binds to <code>127.0.0.1</code> on a free port and stops when the program ends.</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L30 and L31</h2><span class="t">~5 min</span></div>
+<div class="warmup">
+  <div class="label">From memory: no peeking</div>
+  <ol>
+    <li>Name the three steps of TCP's handshake, and which side ends up in TIME_WAIT after a close. (L30)</li>
+    <li>How does a length-prefixed protocol know where one message ends? (L30)</li>
+  </ol>
+</div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="2">
+  <p class="q">What does a TCP connection promise the application? (L30)</p>
+  <div class="opts"><button>Each write arrives as one read</button><button>Delivery within a fixed time limit</button><button>All bytes, in order, without boundaries</button><button>Separate messages, possibly out of order</button></div>
+  <p class="why">RFC 9293 §2.2: "a reliable, in-order, byte-stream service". L30's <code>Stream</code> demo merged three writes into one read. Part 1 shows the machinery that makes the "reliable, in-order" part true.</p>
+  <ol class="whyopts"><li>Write boundaries vanish: three writes can come back as one read, or one write as several reads.</li><li>TCP retransmits until it succeeds or gives up, so there's no time promise. That's why L30 set timeouts.</li><li>Every byte arrives once and in order, but message boundaries are your protocol's job.</li><li>That describes UDP datagrams, which keep boundaries but promise neither delivery nor order.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="0">
+  <p class="q">L31's <code>HttpClient</code> asked the local server for HTTP/2 over plain <code>http://</code>. Why did it get HTTP/1.1? (L31)</p>
+  <div class="opts"><button>The server ignored the h2c upgrade</button><button>HTTP/2 needs a UDP socket underneath</button><button>The client only speaks HTTP/1.1 today</button><button>Loopback connections cannot carry HTTP/2 frames</button></div>
+  <p class="why">The client sent <code>Upgrade: h2c</code>, the server didn't answer <code>101</code>, so the client fell back to HTTP/1.1. Part 3 writes a server that does answer the upgrade.</p>
+  <ol class="whyopts"><li>No <code>101 Switching Protocols</code> came back, so the exchange stayed HTTP/1.1, exactly as the client docs promise.</li><li>HTTP/2 runs over TCP. It's HTTP/3 that runs over QUIC, which uses UDP.</li><li>The JDK client supports HTTP/1.1, HTTP/2 and, since JDK 26, HTTP/3.</li><li>Loopback is an ordinary TCP path. Any protocol that works over TCP works there.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>Reliable delivery and flow control</h2><span class="t">~18 min</span></div>
+
+<h3>Every byte has a number</h3>
+<p>IP delivers packets on a best-effort basis: they can be lost, duplicated or reordered (L30). TCP builds its byte stream on top with one idea: "every octet of data sent over a TCP connection has a sequence number. Since every octet is sequenced, each of them can be acknowledged. The acknowledgment mechanism employed is cumulative so that an acknowledgment of sequence number X indicates that all octets up to but not including X have been received" (<a href="https://www.rfc-editor.org/rfc/rfc9293#section-3.4">RFC 9293 §3.4</a>).</p>
+<ul>
+  <li><b>Cumulative</b> means an ACK can't skip a hole. If bytes 0–999 and 2000–2999 have arrived but 1000–1999 haven't, the receiver keeps answering "ACK 1000", however much later data it holds. Those repeated answers are <dfn>duplicate ACKs</dfn>, and Part 2 uses them as a loss signal.</li>
+  <li>The sender keeps every unacknowledged byte. If no ACK covers it before the <dfn>retransmission timeout</dfn> (RTO) expires, it sends it again. <a href="https://www.rfc-editor.org/rfc/rfc6298">RFC 6298</a> ("Computing TCP's Retransmission Timer") sets the RTO from measured round-trip times.</li>
+  <li>A duplicate arriving at the receiver is harmless: its sequence numbers are below what's already been acknowledged, so it's dropped.</li>
+  <li>The numbers are 32 bits and wrap: "all arithmetic dealing with sequence numbers must be performed modulo 2^32" (§3.4). Comparing them is the <code>b - a &gt; 0</code> trick in this part's Check, not a plain <code>&lt;</code>.</li>
+</ul>
+
+<h3>The receive window: flow control</h3>
+<p>Acknowledging bytes isn't enough: a fast sender could still bury a slow receiver. So every segment also carries a <dfn>window</dfn>: "The window sent in each segment indicates the range of sequence numbers the sender of the window (the data receiver) is currently prepared to accept. There is an assumption that this is related to the data buffer space currently available for this connection" (<a href="https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6">RFC 9293 §3.8.6</a>). From the sender's side, the byte stream splits into four zones:</p>
+<pre class="out">  sent and ACKed | sent, not yet ACKed | may send now | must wait
+ ----------------+---------------------+--------------+-----------
+                 ^ oldest unACKed      ^ next to send ^ ACK + window</pre>
+<p>Each ACK slides the left edge forward, and each window update moves the right edge. When the receiving application stops reading, its buffer fills and the advertised window shrinks to zero. The sender must stop, but it doesn't hang up: it sends occasional <dfn>zero-window probes</dfn>, and "A TCP implementation MAY keep its offered receive window closed indefinitely" for as long as the probes are answered (§3.8.6.1). The RFC's example is a printer that ran out of paper.</p>
+<p>The window field in the header is only 16 bits, so "the largest window that can be used is 2^16 = 64 KiB". On a path where bandwidth × delay is bigger than that, the window caps throughput, so <a href="https://www.rfc-editor.org/rfc/rfc7323#section-1.1">RFC 7323</a> adds a window-scale option, negotiated in the handshake, that multiplies it.</p>
+<p>In Java, you size the receive buffer with <code>SO_RCVBUF</code>, and the <a href="https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/net/Socket.html#setReceiveBufferSize(int)"><code>Socket</code> docs</a> spell out the link: "The value of SO_RCVBUF is also used to set the TCP receive window that is advertised to the remote peer". It's only "a hint", and "if a receive window larger than 64K is required then this must be requested before the socket is connected", which for accepted sockets means on the <code>ServerSocket</code> before it binds.</p>
+
+<h3>Watch a writer stall</h3>
+<p>This program connects a writer to a reader that never calls <code>read</code>. The writer is a non-blocking <code>SocketChannel</code>, so instead of freezing when there's no room, <code>write</code> returns 0. It counts how many bytes went out before that happened, for three buffer settings. Then a blocking writer sends 1 MiB to a reader that takes 64 KiB every 20 ms.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Window.kt</figcaption>
+<pre><code class="language-kotlin">import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.StandardSocketOptions.SO_RCVBUF
+import java.net.StandardSocketOptions.SO_SNDBUF
+import java.nio.ByteBuffer
+import java.nio.channels.ServerSocketChannel
+import java.nio.channels.SocketChannel
+import kotlin.concurrent.thread
+
+// How many bytes can a writer push before a reader that never reads stops it?
+fun fillUntilBlocked(rcvBuf: Int?, sndBuf: Int?): Long =
+    ServerSocketChannel.open().use { server -&gt;
+        rcvBuf?.let { server.setOption(SO_RCVBUF, it) }      // before bind: inherited by accepted sockets
+        server.bind(InetSocketAddress("127.0.0.1", 0))
+        SocketChannel.open().use { writer -&gt;
+            sndBuf?.let { writer.setOption(SO_SNDBUF, it) }
+            writer.connect(server.localAddress)
+            server.accept().use { reader -&gt;                    // accepted, but never read
+                writer.configureBlocking(false)                // write() returns 0 instead of blocking
+                val chunk = ByteBuffer.allocate(8192)
+                var total = 0L
+                var zeros = 0
+                while (zeros &lt; 3) {                            // 0 three times in a row: really full
+                    chunk.clear()
+                    val n = writer.write(chunk)
+                    if (n == 0) { zeros++; Thread.sleep(50) } else { zeros = 0; total += n }
+                }
+                println("SO_RCVBUF %7s -&gt; %7d, SO_SNDBUF %7s -&gt; %7d: writer stopped after %,9d bytes".format(
+                    rcvBuf ?: "default", reader.getOption(SO_RCVBUF),
+                    sndBuf ?: "default", writer.getOption(SO_SNDBUF), total))
+                total
+            }
+        }
+    }
+
+// A blocking writer and a slow reader: the writer can only go as fast as the reader reads.
+fun slowReader() {
+    ServerSocket().use { server -&gt;
+        server.receiveBufferSize = 16384
+        server.bind(InetSocketAddress("127.0.0.1", 0))
+        Socket().use { w -&gt;
+            w.sendBufferSize = 16384
+            w.connect(server.localSocketAddress)
+            server.accept().use { r -&gt;
+                val start = System.nanoTime()
+                val total = 1 shl 20                           // 1 MiB
+                val writer = thread {
+                    w.getOutputStream().write(ByteArray(total)) // one call, blocks until it all fits
+                    println("writer: write(1 MiB) returned after ${(System.nanoTime() - start) / 1_000_000} ms")
+                }
+                val input = r.getInputStream()
+                val buf = ByteArray(65536)
+                var read = 0L
+                while (read &lt; total) {
+                    Thread.sleep(20)                           // a slow consumer: 64 KiB per 20 ms at most
+                    read += input.read(buf)
+                }
+                writer.join()
+                println("reader: read 1 MiB in ${(System.nanoTime() - start) / 1_000_000} ms (about ${total / 65536} reads)")
+            }
+        }
+    }
+}
+
+fun main() {
+    fillUntilBlocked(null, null)
+    fillUntilBlocked(16384, 16384)
+    fillUntilBlocked(1 shl 20, 1 shl 20)
+    slowReader()
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Window.java</figcaption>
+<pre><code class="language-java">import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.StandardSocketOptions;
+import java.nio.ByteBuffer;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+
+public class Window {
+    // How many bytes can a writer push before a reader that never reads stops it?
+    static long fillUntilBlocked(int rcvBuf, int sndBuf) throws Exception {
+        try (ServerSocketChannel server = ServerSocketChannel.open()) {
+            if (rcvBuf &gt; 0) server.setOption(StandardSocketOptions.SO_RCVBUF, rcvBuf); // before bind: inherited by accepted sockets
+            server.bind(new InetSocketAddress("127.0.0.1", 0));
+            try (SocketChannel writer = SocketChannel.open()) {
+                if (sndBuf &gt; 0) writer.setOption(StandardSocketOptions.SO_SNDBUF, sndBuf);
+                writer.connect(server.getLocalAddress());
+                try (SocketChannel reader = server.accept()) {        // accepted, but never read
+                    writer.configureBlocking(false);                  // write() returns 0 instead of blocking
+                    ByteBuffer chunk = ByteBuffer.allocate(8192);
+                    long total = 0;
+                    int zeros = 0;
+                    while (zeros &lt; 3) {                               // 0 three times in a row: really full
+                        chunk.clear();
+                        int n = writer.write(chunk);
+                        if (n == 0) { zeros++; Thread.sleep(50); } else { zeros = 0; total += n; }
+                    }
+                    System.out.printf("SO_RCVBUF %7s -&gt; %7d, SO_SNDBUF %7s -&gt; %7d: writer stopped after %,9d bytes%n",
+                            rcvBuf &gt; 0 ? rcvBuf : "default", reader.getOption(StandardSocketOptions.SO_RCVBUF),
+                            sndBuf &gt; 0 ? sndBuf : "default", writer.getOption(StandardSocketOptions.SO_SNDBUF), total);
+                    return total;
+                }
+            }
+        }
+    }
+
+    // A blocking writer and a slow reader: the writer can only go as fast as the reader reads.
+    static void slowReader() throws Exception {
+        try (ServerSocket server = new ServerSocket()) {
+            server.setReceiveBufferSize(16384);
+            server.bind(new InetSocketAddress("127.0.0.1", 0));
+            try (Socket w = new Socket()) {
+                w.setSendBufferSize(16384);
+                w.connect(server.getLocalSocketAddress());
+                try (Socket r = server.accept()) {
+                    long start = System.nanoTime();
+                    int total = 1 &lt;&lt; 20;                              // 1 MiB
+                    Thread writer = Thread.ofPlatform().start(() -&gt; {
+                        try {
+                            OutputStream out = w.getOutputStream();
+                            out.write(new byte[total]);               // one call, blocks until it all fits
+                            System.out.printf("writer: write(1 MiB) returned after %d ms%n", (System.nanoTime() - start) / 1_000_000);
+                        } catch (Exception e) { throw new RuntimeException(e); }
+                    });
+                    InputStream in = r.getInputStream();
+                    byte[] buf = new byte[65536];
+                    long read = 0;
+                    while (read &lt; total) {
+                        Thread.sleep(20);                             // a slow consumer: 64 KiB per 20 ms at most
+                        int n = in.read(buf);
+                        read += n;
+                    }
+                    writer.join();
+                    System.out.printf("reader: read 1 MiB in %d ms (about %d reads)%n", (System.nanoTime() - start) / 1_000_000, total / 65536);
+                }
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        fillUntilBlocked(0, 0);
+        fillUntilBlocked(16384, 16384);
+        fillUntilBlocked(1 &lt;&lt; 20, 1 &lt;&lt; 20);
+        slowReader();
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">SO_RCVBUF default ->  408300, SO_SNDBUF default ->  146988: writer stopped after   548,344 bytes
+SO_RCVBUF   16384 ->  326640, SO_SNDBUF   16384 ->   65328: writer stopped after   384,764 bytes
+SO_RCVBUF 1048576 -> 1322892, SO_SNDBUF 1048576 -> 1061580: writer stopped after 2,380,440 bytes
+writer: write(1 MiB) returned after 202 ms
+reader: read 1 MiB in 359 ms (about 16 reads)</pre>
+<p>(That's the Java run. Kotlin stopped after 540,152, 376,364 and 2,380,440 bytes, and its slow reader took 404 ms.) Read it line by line:</p>
+<ul>
+  <li><b>The writer always stops.</b> A reader that doesn't read can hold back a writer forever. That's flow control doing its job, with no application code involved.</li>
+  <li><b>Where it stops is about the two buffers added together.</b> 1,322,892 + 1,061,580 = 2,384,472, against 2,380,440 written. Bytes fill the receiver's buffer (that's the advertised window), then pile up in the sender's own buffer, and only then does <code>write</code> say "no room". The first two rows add up the same way, within a few kilobytes.</li>
+  <li><b>The sizes are hints.</b> I asked for 16,384 and macOS reported 326,640. macOS resizes TCP buffers by itself (<code>sysctl net.inet.tcp.autorcvbufmax</code> prints <code>4194304</code> on my machine, the ceiling for that auto-tuning), which is exactly why the docs call the option a hint. Always read the value back.</li>
+  <li><b>A blocking writer runs at the reader's pace.</b> <code>write(1 MiB)</code> is one call, yet it took 202 ms to return, because it could only finish once the remaining bytes fit into the buffers. That's <dfn>backpressure</dfn>: the slow consumer slows the producer down, all the way across the network.</li>
+</ul>
+<p class="callout"><b>Bridge.</b> Backpressure is why L31's SSE endpoint can't outrun a slow phone on a bad network: the server's <code>write</code> eventually blocks. With a virtual thread per connection (L29, L30) that just parks one cheap thread. Reactive frameworks, which don't block, need an explicit protocol to pass the same "slow down" signal upstream.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><code>rcvBuf?.let { server.setOption(SO_RCVBUF, it) }</code> sets an option only when one was given. Java needs a sentinel (<code>0</code> meaning "default") and an <code>if</code>.</li>
+    <li>Nested <code>use { }</code> blocks close the channels in reverse order, the same guarantee as Java's try-with-resources, and the last expression of the block is its value, so <code>fillUntilBlocked</code> returns <code>total</code> without a separate <code>return</code>.</li>
+    <li><code>thread { }</code> starts a platform thread in one call. The socket options themselves are identical: both languages call the same <code>java.nio</code> API.</li>
+  </ul>
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: watch the window reopen</div>
+  <p>From a blank file: fill a never-read connection as in <code>Window</code> (default buffers), then repeat six times: the reader reads exactly 64 KiB, and the writer pushes until <code>write</code> keeps returning 0. Print how much more the writer got each round. Before you run it, predict: will it be 65,536 each time?</p>
+  <details class="solution"><summary>Reference solutions and my output</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · Ex1.kt</figcaption>
+<pre><code class="language-kotlin">import java.net.InetSocketAddress
+import java.nio.ByteBuffer
+import java.nio.channels.ServerSocketChannel
+import java.nio.channels.SocketChannel
+
+fun fill(writer: SocketChannel): Long {                    // push until write() keeps returning 0
+    val chunk = ByteBuffer.allocate(8192)
+    var total = 0L
+    var zeros = 0
+    while (zeros &lt; 3) {
+        chunk.clear()
+        val n = writer.write(chunk)
+        if (n == 0) { zeros++; Thread.sleep(50) } else { zeros = 0; total += n }
+    }
+    return total
+}
+
+fun main() {
+    ServerSocketChannel.open().bind(InetSocketAddress("127.0.0.1", 0)).use { server -&gt;
+        SocketChannel.open(server.localAddress).use { writer -&gt;
+            server.accept().use { reader -&gt;
+                writer.configureBlocking(false)
+                println("writer stopped after %,d bytes".format(fill(writer)))
+                repeat(6) {
+                    val buf = ByteBuffer.allocate(65536)
+                    while (buf.hasRemaining()) reader.read(buf)    // the app reads 64 KiB
+                    println("reader took 65,536 bytes -&gt; writer pushed %,d more".format(fill(writer)))
+                }
+            }
+        }
+    }
+}</code></pre></figure>
+      <figure class="java"><figcaption>JAVA · Ex1.java</figcaption>
+<pre><code class="language-java">import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+
+public class Ex1 {
+    static long fill(SocketChannel writer) throws Exception {          // push until write() keeps returning 0
+        ByteBuffer chunk = ByteBuffer.allocate(8192);
+        long total = 0;
+        for (int zeros = 0; zeros &lt; 3; ) {
+            chunk.clear();
+            int n = writer.write(chunk);
+            if (n == 0) { zeros++; Thread.sleep(50); } else { zeros = 0; total += n; }
+        }
+        return total;
+    }
+
+    public static void main(String[] args) throws Exception {
+        try (ServerSocketChannel server = ServerSocketChannel.open().bind(new InetSocketAddress("127.0.0.1", 0));
+             SocketChannel writer = SocketChannel.open(server.getLocalAddress());
+             SocketChannel reader = server.accept()) {
+            writer.configureBlocking(false);
+            System.out.printf("writer stopped after %,d bytes%n", fill(writer));
+            for (int round = 1; round &lt;= 6; round++) {
+                ByteBuffer buf = ByteBuffer.allocate(65536);
+                while (buf.hasRemaining()) reader.read(buf);                // the app reads 64 KiB
+                System.out.printf("reader took 65,536 bytes -&gt; writer pushed %,d more%n", fill(writer));
+            }
+        }
+    }
+}</code></pre></figure>
+    </div>
+<pre class="out">writer stopped after 548,344 bytes
+reader took 65,536 bytes -> writer pushed 278,008 more
+reader took 65,536 bytes -> writer pushed 0 more
+reader took 65,536 bytes -> writer pushed 0 more
+reader took 65,536 bytes -> writer pushed 0 more
+reader took 65,536 bytes -> writer pushed 302,584 more
+reader took 65,536 bytes -> writer pushed 0 more</pre>
+    <p>Not 65,536 each time. The Kotlin run had the same shape (310,776, then three zeros, then 302,584). The window reopens in bursts, and the first read let the writer push far more than was read, because macOS grew the buffers while the connection was busy. What you can rely on is the direction, not the exact numbers: a stalled writer only moves again after the reader reads. RFC 9293 §3.8.6.2 ("Silly Window Syndrome Avoidance") is why stacks avoid announcing every tiny reopening.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p1">
+  <div class="label">Practice · A receiver with cumulative ACKs and a window</div>
+<p>Build the receiving side of TCP's reliable delivery. Data arrives as segments <code>(seq, data)</code>, where <code>seq</code> is the offset of the segment's first byte (one character = one byte here).</p>
+<ul>
+  <li>A segment starting exactly at <code>next</code> is appended to the unread buffer. Then any held segments that now fit are appended too.</li>
+  <li>A segment that starts beyond <code>next</code> (a gap before it) is held. A segment that starts before <code>next</code> is a duplicate: ignore it.</li>
+  <li>Every segment, even an empty window probe, gets an <code>Ack(next, capacity - unread)</code>. <code>read(max)</code> hands up to <code>max</code> bytes to the application and frees that space.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">data class Ack(val ackNo: Int, val window: Int)
+
+class Receiver(private val capacity: Int) {
+    private var next = 0                                // next byte offset we expect
+    private val unread = StringBuilder()                // in-order bytes the app hasn't read yet
+    private val held = sortedMapOf&lt;Int, String&gt;()       // out-of-order segments, by offset
+
+    fun onSegment(seq: Int, data: String): Ack {
+        TODO("append in-order data (and any held segments it unlocks), hold early data, ignore duplicates; return ack()")
+    }
+
+    fun read(max: Int): String = TODO("take up to max bytes from the front of unread")
+
+    private fun ack() = Ack(next, capacity - unread.length)
+}</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class ReceiverTest {
+    @Test fun `in-order segments move the ACK and shrink the window`() {
+        val r = Receiver(10)
+        assertEquals(Ack(3, 7), r.onSegment(0, "hel"))
+        assertEquals(Ack(5, 5), r.onSegment(3, "lo"))
+        assertEquals("hello", r.read(10))
+    }
+
+    @Test fun `a segment after a gap is held, and the ACK repeats`() {
+        val r = Receiver(10)
+        r.onSegment(0, "ab")
+        assertEquals("duplicate ACK: still waiting for byte 2", Ack(2, 8), r.onSegment(4, "ef"))
+        assertEquals("held bytes are not readable yet", "ab", r.read(10))
+    }
+
+    @Test fun `filling the gap jumps the cumulative ACK past the held data`() {
+        val r = Receiver(10)
+        r.onSegment(0, "ab")
+        r.onSegment(4, "ef")
+        assertEquals(Ack(6, 4), r.onSegment(2, "cd"))
+        assertEquals("abcdef", r.read(10))
+    }
+
+    @Test fun `a retransmitted duplicate is ignored`() {
+        val r = Receiver(10)
+        r.onSegment(0, "ab")
+        assertEquals(Ack(2, 8), r.onSegment(0, "ab"))
+        assertEquals("ab", r.read(10))
+    }
+
+    @Test fun `a full buffer advertises zero, and reading reopens the window`() {
+        val r = Receiver(4)
+        assertEquals(Ack(4, 0), r.onSegment(0, "abcd"))
+        assertEquals("ab", r.read(2))
+        assertEquals("an empty window probe gets the new window", Ack(4, 2), r.onSegment(4, ""))
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.Objects;
+import java.util.TreeMap;
+
+public class Practice {
+    record Ack(int ackNo, int window) {}
+
+    static class Receiver {
+        private final int capacity;
+        private int next = 0;                                       // next byte offset we expect
+        private final StringBuilder unread = new StringBuilder();   // in-order bytes the app hasn't read yet
+        private final TreeMap&lt;Integer, String&gt; held = new TreeMap&lt;&gt;(); // out-of-order segments, by offset
+
+        Receiver(int capacity) { this.capacity = capacity; }
+
+        Ack onSegment(int seq, String data) {
+            throw new UnsupportedOperationException("TODO: append in-order data (and any held segments it unlocks), hold early data, ignore duplicates; return ack()");
+        }
+
+        String read(int max) {
+            throw new UnsupportedOperationException("TODO: take up to max bytes from the front of unread");
+        }
+
+        private Ack ack() { return new Ack(next, capacity - unread.length()); }
+    }
+
+    // CHECKS
+    public static void main(String[] args) throws Exception {
+        check("in-order segments", new Ack(5, 5), () -&gt; { Receiver r = new Receiver(10); r.onSegment(0, "hel"); return r.onSegment(3, "lo"); });
+        check("in-order data is readable", "hello", () -&gt; { Receiver r = new Receiver(10); r.onSegment(0, "hel"); r.onSegment(3, "lo"); return r.read(10); });
+        check("a gap repeats the ACK", new Ack(2, 8), () -&gt; { Receiver r = new Receiver(10); r.onSegment(0, "ab"); return r.onSegment(4, "ef"); });
+        check("filling the gap jumps the ACK", new Ack(6, 4), () -&gt; { Receiver r = new Receiver(10); r.onSegment(0, "ab"); r.onSegment(4, "ef"); return r.onSegment(2, "cd"); });
+        check("a duplicate is ignored", "ab", () -&gt; { Receiver r = new Receiver(10); r.onSegment(0, "ab"); r.onSegment(0, "ab"); return r.read(10); });
+        check("reading reopens a zero window", new Ack(4, 2), () -&gt; { Receiver r = new Receiver(4); r.onSegment(0, "abcd"); r.read(2); return r.onSegment(4, ""); });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>Three cases, decided by comparing <code>seq</code> with <code>next</code>: greater (hold it in <code>held</code>), equal (append it), smaller (do nothing). Every case ends with <code>return ack()</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>After appending an in-order segment, <code>next</code> has moved. Maybe a held segment starts exactly there now: <code>held.remove(next)</code> returns it (or <code>null</code>). Keep doing that in a loop until it returns <code>null</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p><code>read</code>: <code>val n = minOf(max, unread.length)</code>, take <code>unread.substring(0, n)</code>, then <code>unread.delete(0, n)</code>. In Java the held map is a <code>TreeMap&lt;Integer, String&gt;</code>, and <code>remove(next)</code> works the same way.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">data class Ack(val ackNo: Int, val window: Int)
+
+class Receiver(private val capacity: Int) {
+    private var next = 0                                // next byte offset we expect
+    private val unread = StringBuilder()                // in-order bytes the app hasn't read yet
+    private val held = sortedMapOf&lt;Int, String&gt;()       // out-of-order segments, by offset
+
+    fun onSegment(seq: Int, data: String): Ack {
+        if (seq &gt; next) {
+            held[seq] = data                            // a gap before it: keep it for later
+        } else if (seq == next) {
+            unread.append(data)
+            next += data.length
+            while (true) {                              // the gap may be filled now
+                val waiting = held.remove(next) ?: break
+                unread.append(waiting)
+                next += waiting.length
+            }
+        }                                               // seq &lt; next: a duplicate we already have
+        return ack()
+    }
+
+    fun read(max: Int): String {
+        val n = minOf(max, unread.length)
+        val taken = unread.substring(0, n)
+        unread.delete(0, n)
+        return taken
+    }
+
+    private fun ack() = Ack(next, capacity - unread.length)
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.Objects;
+import java.util.TreeMap;
+
+public class Practice {
+    record Ack(int ackNo, int window) {}
+
+    static class Receiver {
+        private final int capacity;
+        private int next = 0;                                       // next byte offset we expect
+        private final StringBuilder unread = new StringBuilder();   // in-order bytes the app hasn't read yet
+        private final TreeMap&lt;Integer, String&gt; held = new TreeMap&lt;&gt;(); // out-of-order segments, by offset
+
+        Receiver(int capacity) { this.capacity = capacity; }
+
+        Ack onSegment(int seq, String data) {
+            if (seq &gt; next) {
+                held.put(seq, data);                                // a gap before it: keep it for later
+            } else if (seq == next) {
+                unread.append(data);
+                next += data.length();
+                String waiting;
+                while ((waiting = held.remove(next)) != null) {     // the gap may be filled now
+                    unread.append(waiting);
+                    next += waiting.length();
+                }
+            }                                                       // seq &lt; next: a duplicate we already have
+            return ack();
+        }
+
+        String read(int max) {
+            int n = Math.min(max, unread.length());
+            String taken = unread.substring(0, n);
+            unread.delete(0, n);
+            return taken;
+        }
+
+        private Ack ack() { return new Ack(next, capacity - unread.length()); }
+    }
+
+    // CHECKS
+    public static void main(String[] args) throws Exception {
+        check("in-order segments", new Ack(5, 5), () -&gt; { Receiver r = new Receiver(10); r.onSegment(0, "hel"); return r.onSegment(3, "lo"); });
+        check("in-order data is readable", "hello", () -&gt; { Receiver r = new Receiver(10); r.onSegment(0, "hel"); r.onSegment(3, "lo"); return r.read(10); });
+        check("a gap repeats the ACK", new Ack(2, 8), () -&gt; { Receiver r = new Receiver(10); r.onSegment(0, "ab"); return r.onSegment(4, "ef"); });
+        check("filling the gap jumps the ACK", new Ack(6, 4), () -&gt; { Receiver r = new Receiver(10); r.onSegment(0, "ab"); r.onSegment(4, "ef"); return r.onSegment(2, "cd"); });
+        check("a duplicate is ignored", "ab", () -&gt; { Receiver r = new Receiver(10); r.onSegment(0, "ab"); r.onSegment(0, "ab"); return r.read(10); });
+        check("reading reopens a zero window", new Ack(4, 2), () -&gt; { Receiver r = new Receiver(4); r.onSegment(0, "abcd"); r.read(2); return r.onSegment(4, ""); });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> The ACK number is cumulative: it names the first byte not yet received, so it can't move past a hole (RFC 9293 §3.4). Held segments wait until the hole is filled, and then one ACK jumps over all of them. The window is simply the free buffer space, which is why a reader that stops reading drives it to zero, and why only <code>read</code> can open it again.</p>
+<p><b>Common mistake.</b> Appending the in-order segment but forgetting to pull in the held ones. The ACK then stops at the end of the gap-filler, and the sender retransmits data you already have. Real TCP also counts held out-of-order bytes against the buffer; this model leaves them out to stay small.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1 · Flow control" data-answer="1">
+  <p class="q">Bytes 0–999 and 2000–2999 have arrived; 1000–1999 were lost. Which ACK number does the receiver send?</p>
+  <div class="opts"><button><code>3000</code></button><button><code>1000</code></button><button><code>2000</code></button><button><code>999</code></button></div>
+  <p class="why">ACKs are cumulative: "an acknowledgment of sequence number X indicates that all octets up to but not including X have been received" (RFC 9293 §3.4). The first missing byte is 1000, so the ACK stays at 1000 until the gap is filled.</p>
+  <ol class="whyopts"><li>3000 would claim every byte up to 2999 arrived, including the lost ones.</li><li>The ACK names the first byte not yet received, and it can't jump over the hole.</li><li>2000 is where the held data starts, but a cumulative ACK can't acknowledge past the gap at 1000.</li><li>An ACK names the next byte expected, not the last one received: "up to but not including X".</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1 · Flow control" data-answer="3">
+  <p class="q">The receiving application stops calling <code>read</code>. What eventually happens to the sender?</p>
+  <div class="opts"><button>The connection is reset right away</button><button>Its data is dropped and retransmitted</button><button>It speeds up to catch up</button><button>It waits on a zero window</button></div>
+  <p class="why">The window reflects free buffer space. Once the receiver's buffer is full, it advertises zero, the sender stops, and it only probes until the window reopens (RFC 9293 §3.8.6.1). <code>Window</code> showed exactly this.</p>
+  <ol class="whyopts"><li>A zero window is legal for as long as probes are answered: "MAY keep its offered receive window closed indefinitely".</li><li>Nothing is lost. The sender simply stops sending new data, so there's nothing to retransmit.</li><li>Flow control slows the sender to the reader's pace. It never speeds anything up.</li><li>The sender waits, sending only occasional zero-window probes, until the reader frees space.</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1 · Flow control" data-answer="2">
+  <div class="q"><p>Java. Sequence numbers are 32-bit and wrap. What does this print?</p>
+<pre><code class="language-java">public class SeqWrap {
+    public static void main(String[] args) {
+        int a = 0xFFFFFFF0;          // sequence number 4,294,967,280: just before the 32-bit wrap
+        int b = a + 0x20;            // 32 bytes later, it wraps around to 16
+        System.out.println(Integer.compareUnsigned(b, a) &gt; 0);   // "is b after a?" as plain unsigned numbers
+        System.out.println(b - a &gt; 0);                           // "is b after a?" modulo 2^32
+    }
+}</code></pre></div>
+  <div class="opts"><button><code>true</code> then <code>true</code></button><button><code>true</code> then <code>false</code></button><button><code>false</code> then <code>true</code></button><button><code>false</code> then <code>false</code></button></div>
+  <p class="why"><code>b</code> wrapped around to 16, so as a plain unsigned number it's smaller than <code>a</code> (4,294,967,280): the first test says "not after". But <code>b - a</code> is 32 in 32-bit arithmetic, which is positive, so "modulo 2^32" says <code>b</code> comes 32 bytes after <code>a</code>. That's why RFC 9293 §3.4 says sequence arithmetic "must be performed modulo 2^32".</p>
+  <ol class="whyopts"><li>Comparing as plain unsigned numbers puts 16 below 4,294,967,280, so the first line is false.</li><li>Both halves are backwards: unsigned order breaks at the wrap, and the difference trick survives it.</li><li>Plain comparison fails at the wrap, and the modular difference correctly gives 32.</li><li><code>b - a</code> overflows back to exactly 32, which is greater than 0.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>Congestion control, Nagle and delayed ACKs</h2><span class="t">~20 min</span></div>
+
+<h3>A second window, for the network</h3>
+<p>Flow control protects the receiver. Nothing in it protects the routers in between: a sender that blasts at the receiver's window can overflow a queue in the middle of the path, and every flow through that router suffers. So the sender keeps a second, private window. RFC 5681 defines it: the <dfn>congestion window</dfn> (cwnd) "is a TCP state variable that limits the amount of data a TCP can send. At any given time, a TCP MUST NOT send data with a sequence number higher than the sum of the highest acknowledged sequence number and the minimum of cwnd and rwnd" (<a href="https://www.rfc-editor.org/rfc/rfc5681#section-2">RFC 5681 §2</a>). In flight at once: <b>min(cwnd, rwnd)</b>. The receiver tells you rwnd. Nobody tells you cwnd: the sender has to guess it, and keep guessing.</p>
+<p>The guessing, as standardised in <a href="https://www.rfc-editor.org/rfc/rfc5681#section-3.1">RFC 5681 §3.1</a> (the algorithm family usually called <dfn>Reno</dfn>):</p>
+<ul>
+  <li><b>Slow start.</b> Start small and "increment cwnd by at most SMSS bytes for each ACK received". One more segment per ACK means the window doubles every round trip: exponential, despite the name. It's used "when cwnd &lt; ssthresh".</li>
+  <li><b>Congestion avoidance.</b> Above the threshold, "cwnd is incremented by roughly 1 full-sized segment per round-trip time": linear, cautious probing.</li>
+  <li><b>Loss is the signal.</b> TCP can't see router queues. It infers congestion from loss, because a dropped packet usually means a queue overflowed. On loss, <code>ssthresh = max(FlightSize / 2, 2*SMSS)</code>.</li>
+  <li><b>How the loss was noticed matters.</b> "The fast retransmit algorithm uses the arrival of 3 duplicate ACKs … as an indication that a segment has been lost" (§3.2). Later segments are still arriving, so Reno resends the hole and carries on from half the window. After a <em>timeout</em>, nothing is getting through: cwnd drops to "1 full-sized segment" and slow start begins again.</li>
+</ul>
+<p>Add one segment per round trip, halve on loss: <dfn>additive increase, multiplicative decrease</dfn> (AIMD), which RFC 5681 credits to early work by Chiu and Jain. Here is the shape it makes, in a model counted in whole segments per round trip, on a path that holds 24 segments:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · CwndSim.kt</figcaption>
+<pre><code class="language-kotlin">// Reno's congestion window, one line per round trip, counted in segments (RFC 5681).
+fun main() {
+    val capacity = 24        // the path holds 24 segments; one more and a router queue drops something
+    val timeoutAt = 21       // a burst of loss at this round kills the ACK clock entirely
+    var cwnd = 1
+    var ssthresh = 64
+    for (rtt in 1..30) {
+        val phase = if (cwnd &lt; ssthresh) "slow start" else "avoidance "
+        when {
+            rtt == timeoutAt -&gt; {                  // no ACKs come back: wait for the retransmission timer
+                ssthresh = maxOf(cwnd / 2, 2)
+                show(rtt, cwnd, phase, "TIMEOUT  -&gt; ssthresh $ssthresh, cwnd 1")
+                cwnd = 1
+            }
+            cwnd &gt; capacity -&gt; {                   // a drop, noticed through 3 duplicate ACKs
+                ssthresh = maxOf(cwnd / 2, 2)
+                show(rtt, cwnd, phase, "3 dup ACKs -&gt; halve to $ssthresh")
+                cwnd = ssthresh                    // fast recovery: carry on from half, not from 1
+            }
+            else -&gt; {
+                show(rtt, cwnd, phase, "")
+                cwnd = if (cwnd &lt; ssthresh) minOf(cwnd * 2, maxOf(ssthresh, 2)) else cwnd + 1
+            }
+        }
+    }
+}
+
+fun show(rtt: Int, cwnd: Int, phase: String, event: String) =
+    println("rtt %2d  cwnd %2d  %s %-33s %s".format(rtt, cwnd, phase, "#".repeat(cwnd), event).trimEnd())</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · CwndSim.java</figcaption>
+<pre><code class="language-java">public class CwndSim {
+    // Reno's congestion window, one line per round trip, counted in segments (RFC 5681).
+    public static void main(String[] args) {
+        int capacity = 24;       // the path holds 24 segments; one more and a router queue drops something
+        int timeoutAt = 21;      // a burst of loss at this round kills the ACK clock entirely
+        int cwnd = 1, ssthresh = 64;
+        for (int rtt = 1; rtt &lt;= 30; rtt++) {
+            String phase = cwnd &lt; ssthresh ? "slow start" : "avoidance ";
+            String event;
+            if (rtt == timeoutAt) {                    // no ACKs come back: wait for the retransmission timer
+                ssthresh = Math.max(cwnd / 2, 2);
+                event = "TIMEOUT  -&gt; ssthresh " + ssthresh + ", cwnd 1";
+                print(rtt, cwnd, phase, event);
+                cwnd = 1;
+            } else if (cwnd &gt; capacity) {              // a drop, noticed through 3 duplicate ACKs
+                ssthresh = Math.max(cwnd / 2, 2);
+                event = "3 dup ACKs -&gt; halve to " + ssthresh;
+                print(rtt, cwnd, phase, event);
+                cwnd = ssthresh;                       // fast recovery: carry on from half, not from 1
+            } else {
+                print(rtt, cwnd, phase, "");
+                cwnd = cwnd &lt; ssthresh ? Math.min(cwnd * 2, Math.max(ssthresh, 2)) : cwnd + 1;
+            }
+        }
+    }
+
+    static void print(int rtt, int cwnd, String phase, String event) {
+        System.out.println(String.format("rtt %2d  cwnd %2d  %s %-33s %s", rtt, cwnd, phase, "#".repeat(cwnd), event).stripTrailing());
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">rtt  1  cwnd  1  slow start #
+rtt  2  cwnd  2  slow start ##
+rtt  3  cwnd  4  slow start ####
+rtt  4  cwnd  8  slow start ########
+rtt  5  cwnd 16  slow start ################
+rtt  6  cwnd 32  slow start ################################  3 dup ACKs -> halve to 16
+rtt  7  cwnd 16  avoidance  ################
+rtt  8  cwnd 17  avoidance  #################
+rtt  9  cwnd 18  avoidance  ##################
+rtt 10  cwnd 19  avoidance  ###################
+rtt 11  cwnd 20  avoidance  ####################
+rtt 12  cwnd 21  avoidance  #####################
+rtt 13  cwnd 22  avoidance  ######################
+rtt 14  cwnd 23  avoidance  #######################
+rtt 15  cwnd 24  avoidance  ########################
+rtt 16  cwnd 25  avoidance  #########################         3 dup ACKs -> halve to 12
+rtt 17  cwnd 12  avoidance  ############
+rtt 18  cwnd 13  avoidance  #############
+rtt 19  cwnd 14  avoidance  ##############
+rtt 20  cwnd 15  avoidance  ###############
+rtt 21  cwnd 16  avoidance  ################                  TIMEOUT  -> ssthresh 8, cwnd 1
+rtt 22  cwnd  1  slow start #
+rtt 23  cwnd  2  slow start ##
+rtt 24  cwnd  4  slow start ####
+rtt 25  cwnd  8  avoidance  ########
+rtt 26  cwnd  9  avoidance  #########
+rtt 27  cwnd 10  avoidance  ##########
+rtt 28  cwnd 11  avoidance  ###########
+rtt 29  cwnd 12  avoidance  ############
+rtt 30  cwnd 13  avoidance  #############</pre>
+<p>(Both languages print exactly this.) Slow start overshoots to 32, a loss halves it, and then the <dfn>sawtooth</dfn> begins: climb by one per round trip until the path overflows at 25, halve, climb again. The timeout at round 21 is far more expensive than a duplicate-ACK loss: back to 1, and it takes ten round trips to get back to where the window was. This is a model: real TCP counts bytes, grows per ACK and starts with an initial window of several segments (§3.1), but the shape is the real one.</p>
+
+<h3>Beyond Reno: CUBIC and BBR</h3>
+<p>Adding one segment per round trip is far too slow on a fast, long path: refilling a window of thousands of segments would take thousands of round trips. Two answers you should be able to name:</p>
+<ul>
+  <li><b>CUBIC</b> (<a href="https://www.rfc-editor.org/rfc/rfc9438">RFC 9438</a>, 2023) grows the window as a cubic function of the time since the last loss, flattening out near the window where the loss happened and then probing faster beyond it. It "sets the multiplicative window decrease factor to 0.7, whereas Reno uses 0.5" (§3.4), and its abstract notes it "has been adopted as the default TCP congestion control algorithm by the Linux, Windows, and Apple stacks". It's still loss-based: it learns about congestion only after a queue has overflowed.</li>
+  <li><b>BBR</b> ("Bottleneck Bandwidth and Round-trip propagation time") is model-based instead. It "uses recent measurements of a transport connection's delivery rate, round-trip time, and packet loss rate to build an explicit model of the network path", and paces its sending to that model, which avoids filling deep buffers ("bufferbloat"). As of late 2026 it's an IETF Internet-Draft with intended status Experimental (<a href="https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/">draft-ietf-ccwg-bbr-07</a>, November 2026, specifying BBRv3), not an RFC.</li>
+</ul>
+<p>As an application programmer you rarely choose the algorithm: the OS does, per machine. What you choose is how you write.</p>
+
+<h3>Nagle's algorithm and delayed ACKs</h3>
+<p>A one-byte segment drags along 40 bytes of TCP/IP header, the waste John Nagle described in <a href="https://www.rfc-editor.org/rfc/rfc896">RFC 896</a> (1984), so TCP tries not to send tiny segments. <dfn>Nagle's algorithm</dfn>: "If there is unacknowledged data (i.e., SND.NXT &gt; SND.UNA), then the sending TCP endpoint buffers all user data (regardless of the PSH bit) until the outstanding data has been acknowledged or until the TCP endpoint can send a full-sized segment" (<a href="https://www.rfc-editor.org/rfc/rfc9293#section-3.7.4">RFC 9293 §3.7.4</a>). Stacks SHOULD implement it, and "there MUST be a way for an application to disable the Nagle algorithm on an individual connection".</p>
+<p>The receiver economises too. A <dfn>delayed ACK</dfn> waits briefly in the hope of piggy-backing the ACK on a reply; "the delay MUST be less than 0.5 seconds", and an ACK should go out at least for every second full-sized segment (<a href="https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.3">§3.8.6.3</a>). Each rule is sensible alone. Together, on the pattern <b>write, write, read</b>, they deadlock for a while: the second small write waits for the ACK of the first (Nagle), and the receiver, which needs both pieces before it replies, delays that ACK hoping to piggy-back it on the reply. RFC 9293 Appendix A.3 admits it: "the combination of the Nagle algorithm and delayed acknowledgments can result in poor application performance", and "many applications simply disable Nagle since this is generally supported by a socket option".</p>
+<p>That option is <code>TCP_NODELAY</code>, set with <a href="https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/net/Socket.html#setTcpNoDelay(boolean)"><code>Socket.setTcpNoDelay(true)</code></a>. Its <a href="https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/net/StandardSocketOptions.html#TCP_NODELAY">docs</a>: "The default value of this socket option is FALSE", so Nagle is on unless you turn it off, and it "should only be enabled in cases where it is known that the coalescing impacts performance". Here's the write-write-read pattern, 2,000 times, each way:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · NoDelay.kt</figcaption>
+<pre><code class="language-kotlin">import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import kotlin.concurrent.thread
+
+// Each request is written in two small pieces (header, then body), then the client waits for a 1-byte reply.
+fun averageMicros(noDelay: Boolean, rounds: Int): Double =
+    ServerSocket(0, 50, InetAddress.getLoopbackAddress()).use { server -&gt;
+        val echo = thread {
+            server.accept().use { s -&gt;
+                val input = s.getInputStream()
+                val out = s.getOutputStream()
+                while (input.readNBytes(20).size == 20) out.write('k'.code)  // full request in, one byte out
+            }
+        }
+        Socket(server.inetAddress, server.localPort).use { c -&gt;
+            c.tcpNoDelay = noDelay
+            val out = c.getOutputStream()
+            val input = c.getInputStream()
+            val header = ByteArray(10)
+            val body = ByteArray(10)
+            var start = 0L
+            repeat(rounds + 5) { i -&gt;
+                if (i == 5) start = System.nanoTime()        // 5 warm-up rounds, not timed
+                out.write(header)                            // write ...
+                out.write(body)                              // ... write ...
+                input.read()                                 // ... read: the pattern Nagle hates
+            }
+            val micros = (System.nanoTime() - start) / 1e3 / rounds
+            c.shutdownOutput()
+            echo.join()
+            micros
+        }
+    }
+
+fun main() {
+    for (run in 1..2) {
+        println("run %d: Nagle on (default): %5.1f µs per request".format(run, averageMicros(false, 2000)))
+        println("run %d: TCP_NODELAY on:     %5.1f µs per request".format(run, averageMicros(true, 2000)))
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · NoDelay.java</figcaption>
+<pre><code class="language-java">import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+
+public class NoDelay {
+    // Each request is written in two small pieces (header, then body), then the client waits for a 1-byte reply.
+    static double averageMicros(boolean noDelay, int rounds) throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            Thread echo = Thread.ofPlatform().start(() -&gt; {
+                try (Socket s = server.accept()) {
+                    InputStream in = s.getInputStream();
+                    OutputStream out = s.getOutputStream();
+                    while (in.readNBytes(20).length == 20) out.write('k');  // full request in, one byte out
+                } catch (Exception e) { throw new RuntimeException(e); }
+            });
+            try (Socket c = new Socket(server.getInetAddress(), server.getLocalPort())) {
+                c.setTcpNoDelay(noDelay);
+                OutputStream out = c.getOutputStream();
+                InputStream in = c.getInputStream();
+                byte[] header = new byte[10], body = new byte[10];
+                long start = 0;
+                for (int i = 0; i &lt; rounds + 5; i++) {
+                    if (i == 5) start = System.nanoTime();       // 5 warm-up rounds, not timed
+                    out.write(header);                           // write ...
+                    out.write(body);                             // ... write ...
+                    in.read();                                   // ... read: the pattern Nagle hates
+                }
+                double micros = (System.nanoTime() - start) / 1e3 / rounds;
+                c.shutdownOutput();
+                echo.join();
+                return micros;
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        for (int run = 1; run &lt;= 2; run++) {
+            System.out.printf("run %d: Nagle on (default): %5.1f µs per request%n", run, averageMicros(false, 2000));
+            System.out.printf("run %d: TCP_NODELAY on:     %5.1f µs per request%n", run, averageMicros(true, 2000));
+        }
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">run 1: Nagle on (default):  51.5 µs per request
+run 1: TCP_NODELAY on:      31.6 µs per request
+run 2: Nagle on (default):  43.6 µs per request
+run 2: TCP_NODELAY on:      29.7 µs per request</pre>
+<p>(Java. The Kotlin run printed 34.2 vs 19.2 and 21.7 vs 14.9 µs; across several runs both languages ranged from about 20 to 90 µs with Nagle on and 15 to 45 µs with it off.) Honestly read, on macOS loopback:</p>
+<ul>
+  <li><b>No dramatic stall.</b> The famous symptom is a delay of a whole delayed-ACK timer per request. I didn't get one here: the receiving side acknowledged quickly enough that Nagle's wait was short. Don't trust a blog's number for your stack; measure.</li>
+  <li><b>But Nagle still costs something, every time.</b> With it on, each request was consistently slower, by roughly one extra trip through loopback: the second write waited for the ACK of the first. On loopback a round trip takes microseconds. Over a real network the same wait is a full network round trip, and if the ACK is delayed, it's up to the delayed-ACK timer.</li>
+</ul>
+<p>The better fix is often not the socket option but your write pattern: hand TCP each message in one call (the exercise measures it). Then there's no small second segment for Nagle to hold back.</p>
+
+<h3>Head-of-line blocking</h3>
+<p>One more consequence of "in order". When a segment is lost, every byte after it waits in the receiver's buffer until the retransmission fills the hole, even bytes that arrived long ago. Your practice in Part 1 did exactly this with its held segments. For a single file download that's fine. For many independent requests sharing one connection, it means one lost packet stalls all of them: <dfn>head-of-line (HoL) blocking</dfn>. Part 3 is the story of the fix.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> Not much in this part, honestly: the congestion window lives in the kernel, and both languages set <code>TCP_NODELAY</code> through the same <code>java.net.Socket</code>. Kotlin's conveniences are syntax: <code>c.tcpNoDelay = noDelay</code> is property syntax for <code>setTcpNoDelay</code>, <code>repeat(rounds + 5) { i -&gt; }</code> replaces a counted loop, and in <code>CwndSim</code> a <code>when</code> with conditions replaces the <code>if</code>/<code>else if</code> chain. Java's checked exceptions force a <code>try</code>/<code>catch</code> inside the echo thread's lambda; Kotlin's <code>thread { }</code> needs none.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: fix Nagle without the socket option</div>
+  <p>Copy <code>NoDelay</code> and add a third mode: Nagle left on, but the client's output wrapped in a <code>BufferedOutputStream</code>, with <code>flush()</code> after the body, so header and body leave in one write. Measure all three, twice. Which fix would you pick for a protocol you control, and why?</p>
+  <details class="solution"><summary>Reference solutions and my output</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · Ex2.kt</figcaption>
+<pre><code class="language-kotlin">import java.io.BufferedOutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import kotlin.concurrent.thread
+
+enum class Mode { TWO_WRITES, TWO_WRITES_NODELAY, BUFFERED_ONE_SEGMENT }
+
+fun averageMicros(mode: Mode, rounds: Int): Double =
+    ServerSocket(0, 50, InetAddress.getLoopbackAddress()).use { server -&gt;
+        val echo = thread {
+            server.accept().use { s -&gt;
+                val input = s.getInputStream()
+                val out = s.getOutputStream()
+                while (input.readNBytes(20).size == 20) out.write('k'.code)
+            }
+        }
+        Socket(server.inetAddress, server.localPort).use { c -&gt;
+            c.tcpNoDelay = mode == Mode.TWO_WRITES_NODELAY
+            val out = if (mode == Mode.BUFFERED_ONE_SEGMENT) BufferedOutputStream(c.getOutputStream()) else c.getOutputStream()
+            val input = c.getInputStream()
+            val header = ByteArray(10)
+            val body = ByteArray(10)
+            var start = 0L
+            repeat(rounds + 5) { i -&gt;
+                if (i == 5) start = System.nanoTime()
+                out.write(header)
+                out.write(body)
+                out.flush()                      // buffered: header + body leave in ONE write
+                input.read()
+            }
+            val micros = (System.nanoTime() - start) / 1e3 / rounds
+            c.shutdownOutput()
+            echo.join()
+            micros
+        }
+    }
+
+fun main() {
+    for (run in 1..2)
+        for (m in Mode.entries)
+            println("run %d: %-20s %5.1f µs per request".format(run, m, averageMicros(m, 2000)))
+}</code></pre></figure>
+      <figure class="java"><figcaption>JAVA · Ex2.java</figcaption>
+<pre><code class="language-java">import java.io.BufferedOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+
+public class Ex2 {
+    enum Mode { TWO_WRITES, TWO_WRITES_NODELAY, BUFFERED_ONE_SEGMENT }
+
+    static double averageMicros(Mode mode, int rounds) throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            Thread echo = Thread.ofPlatform().start(() -&gt; {
+                try (Socket s = server.accept()) {
+                    InputStream in = s.getInputStream();
+                    OutputStream out = s.getOutputStream();
+                    while (in.readNBytes(20).length == 20) out.write('k');
+                } catch (Exception e) { throw new RuntimeException(e); }
+            });
+            try (Socket c = new Socket(server.getInetAddress(), server.getLocalPort())) {
+                c.setTcpNoDelay(mode == Mode.TWO_WRITES_NODELAY);
+                OutputStream raw = c.getOutputStream();
+                OutputStream out = mode == Mode.BUFFERED_ONE_SEGMENT ? new BufferedOutputStream(raw) : raw;
+                InputStream in = c.getInputStream();
+                byte[] header = new byte[10], body = new byte[10];
+                long start = 0;
+                for (int i = 0; i &lt; rounds + 5; i++) {
+                    if (i == 5) start = System.nanoTime();
+                    out.write(header);
+                    out.write(body);
+                    out.flush();                 // buffered: header + body leave in ONE write
+                    in.read();
+                }
+                double micros = (System.nanoTime() - start) / 1e3 / rounds;
+                c.shutdownOutput();
+                echo.join();
+                return micros;
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        for (int run = 1; run &lt;= 2; run++)
+            for (Mode m : Mode.values())
+                System.out.printf("run %d: %-20s %5.1f µs per request%n", run, m, averageMicros(m, 2000));
+    }
+}</code></pre></figure>
+    </div>
+<pre class="out">run 1: TWO_WRITES            31.6 µs per request
+run 1: TWO_WRITES_NODELAY    18.7 µs per request
+run 1: BUFFERED_ONE_SEGMENT  15.6 µs per request
+run 2: TWO_WRITES            22.7 µs per request
+run 2: TWO_WRITES_NODELAY    15.1 µs per request
+run 2: BUFFERED_ONE_SEGMENT  13.9 µs per request</pre>
+    <p>That's Kotlin. The Java run printed 35.4 / 15.8 / 20.7 and 38.5 / 27.3 / 29.6 µs. Both fixes remove the Nagle wait, and the difference between them is within the noise. Buffering also sends fewer packets: one segment per request instead of two. I'd buffer first, because it fixes the cause (two small writes for one message) and helps on any stack, and set <code>TCP_NODELAY</code> too for request/response protocols where a small message must go out at once.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p2">
+  <div class="label">Practice · Reno, one round trip at a time</div>
+<p>Model Reno's congestion window in whole segments, one round trip per step. Each round trip ends with one of three signals:</p>
+<ul>
+  <li><code>ACKED_ALL</code>: below <code>ssthresh</code>, double <code>cwnd</code> but never past <code>ssthresh</code> (slow start); otherwise add 1 (congestion avoidance).</li>
+  <li><code>DUP_ACKS</code> (fast retransmit): <code>ssthresh = max(cwnd / 2, 2)</code>, and <code>cwnd</code> continues from the new <code>ssthresh</code>.</li>
+  <li><code>TIMEOUT</code>: the same <code>ssthresh</code>, but <code>cwnd</code> falls to 1.</li>
+</ul>
+<p>Then write <code>trace</code>, which starts at <code>Cc(1, 64)</code> and returns the window after each signal.</p>
+  <pre class="pg-src"><code class="language-kotlin">enum class Signal { ACKED_ALL, DUP_ACKS, TIMEOUT }
+
+data class Cc(val cwnd: Int, val ssthresh: Int)
+
+fun step(s: Cc, signal: Signal): Cc = TODO("one round trip of Reno")
+
+fun trace(signals: List&lt;Signal&gt;): List&lt;Int&gt; = TODO("start at Cc(1, 64); the cwnd after each signal")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class RenoTest {
+    @Test fun `slow start doubles below ssthresh`() {
+        assertEquals(Cc(8, 64), step(Cc(4, 64), Signal.ACKED_ALL))
+    }
+
+    @Test fun `slow start stops at ssthresh instead of overshooting`() {
+        assertEquals(Cc(12, 12), step(Cc(8, 12), Signal.ACKED_ALL))
+    }
+
+    @Test fun `congestion avoidance adds one segment per round trip`() {
+        assertEquals(Cc(13, 12), step(Cc(12, 12), Signal.ACKED_ALL))
+    }
+
+    @Test fun `three duplicate ACKs halve the window`() {
+        assertEquals(Cc(10, 10), step(Cc(20, 64), Signal.DUP_ACKS))
+        assertEquals("ssthresh never goes below 2", Cc(2, 2), step(Cc(3, 64), Signal.DUP_ACKS))
+    }
+
+    @Test fun `a timeout restarts from one segment`() {
+        assertEquals(Cc(1, 10), step(Cc(20, 64), Signal.TIMEOUT))
+    }
+
+    @Test fun `trace shows the sawtooth`() {
+        val a = Signal.ACKED_ALL
+        assertEquals(listOf(2, 4, 8, 4, 5, 6, 1, 2, 3, 4),
+            trace(listOf(a, a, a, Signal.DUP_ACKS, a, a, Signal.TIMEOUT, a, a, a)))
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+public class Practice {
+    enum Signal { ACKED_ALL, DUP_ACKS, TIMEOUT }
+
+    record Cc(int cwnd, int ssthresh) {}
+
+    static Cc step(Cc s, Signal signal) {
+        throw new UnsupportedOperationException("TODO: one round trip of Reno");
+    }
+
+    static List&lt;Integer&gt; trace(List&lt;Signal&gt; signals) {
+        throw new UnsupportedOperationException("TODO: start at new Cc(1, 64); the cwnd after each signal");
+    }
+
+    // CHECKS
+    public static void main(String[] args) throws Exception {
+        check("slow start doubles", new Cc(8, 64), () -&gt; step(new Cc(4, 64), Signal.ACKED_ALL));
+        check("slow start stops at ssthresh", new Cc(12, 12), () -&gt; step(new Cc(8, 12), Signal.ACKED_ALL));
+        check("avoidance adds one", new Cc(13, 12), () -&gt; step(new Cc(12, 12), Signal.ACKED_ALL));
+        check("dup ACKs halve", new Cc(10, 10), () -&gt; step(new Cc(20, 64), Signal.DUP_ACKS));
+        check("ssthresh floor is 2", new Cc(2, 2), () -&gt; step(new Cc(3, 64), Signal.DUP_ACKS));
+        check("timeout restarts from 1", new Cc(1, 10), () -&gt; step(new Cc(20, 64), Signal.TIMEOUT));
+        Signal a = Signal.ACKED_ALL;
+        check("trace shows the sawtooth", List.of(2, 4, 8, 4, 5, 6, 1, 2, 3, 4),
+                () -&gt; trace(List.of(a, a, a, Signal.DUP_ACKS, a, a, Signal.TIMEOUT, a, a, a)));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>Write <code>step</code> as one <code>when (signal)</code> with three branches. Only <code>ACKED_ALL</code> needs an inner choice: is <code>cwnd</code> still below <code>ssthresh</code>?</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>Both loss signals compute the same new threshold, <code>maxOf(s.cwnd / 2, 2)</code>. They differ only in where <code>cwnd</code> restarts: at that threshold (fast recovery) or at 1 (timeout).</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p><code>trace</code> is a running fold: <code>signals.runningFold(Cc(1, 64), ::step)</code> gives every state, including the starting one, so <code>drop(1)</code> and map to <code>cwnd</code>. In Java, loop over the signals, update a <code>Cc</code> variable, and add its <code>cwnd</code> to a list.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">enum class Signal { ACKED_ALL, DUP_ACKS, TIMEOUT }
+
+data class Cc(val cwnd: Int, val ssthresh: Int)
+
+fun step(s: Cc, signal: Signal): Cc = when (signal) {
+    Signal.ACKED_ALL -&gt;
+        if (s.cwnd &lt; s.ssthresh) s.copy(cwnd = minOf(s.cwnd * 2, s.ssthresh))  // slow start
+        else s.copy(cwnd = s.cwnd + 1)                                        // additive increase
+    Signal.DUP_ACKS -&gt; maxOf(s.cwnd / 2, 2).let { Cc(cwnd = it, ssthresh = it) } // multiplicative decrease
+    Signal.TIMEOUT -&gt; Cc(cwnd = 1, ssthresh = maxOf(s.cwnd / 2, 2))            // start over from 1
+}
+
+fun trace(signals: List&lt;Signal&gt;): List&lt;Int&gt; =
+    signals.runningFold(Cc(1, 64), ::step).drop(1).map { it.cwnd }</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+public class Practice {
+    enum Signal { ACKED_ALL, DUP_ACKS, TIMEOUT }
+
+    record Cc(int cwnd, int ssthresh) {}
+
+    static Cc step(Cc s, Signal signal) {
+        return switch (signal) {
+            case ACKED_ALL -&gt; s.cwnd() &lt; s.ssthresh()
+                    ? new Cc(Math.min(s.cwnd() * 2, s.ssthresh()), s.ssthresh())   // slow start
+                    : new Cc(s.cwnd() + 1, s.ssthresh());                          // additive increase
+            case DUP_ACKS -&gt; {
+                int half = Math.max(s.cwnd() / 2, 2);                              // multiplicative decrease
+                yield new Cc(half, half);
+            }
+            case TIMEOUT -&gt; new Cc(1, Math.max(s.cwnd() / 2, 2));                  // start over from 1
+        };
+    }
+
+    static List&lt;Integer&gt; trace(List&lt;Signal&gt; signals) {
+        List&lt;Integer&gt; out = new ArrayList&lt;&gt;();
+        Cc s = new Cc(1, 64);
+        for (Signal signal : signals) {
+            s = step(s, signal);
+            out.add(s.cwnd());
+        }
+        return out;
+    }
+
+    // CHECKS
+    public static void main(String[] args) throws Exception {
+        check("slow start doubles", new Cc(8, 64), () -&gt; step(new Cc(4, 64), Signal.ACKED_ALL));
+        check("slow start stops at ssthresh", new Cc(12, 12), () -&gt; step(new Cc(8, 12), Signal.ACKED_ALL));
+        check("avoidance adds one", new Cc(13, 12), () -&gt; step(new Cc(12, 12), Signal.ACKED_ALL));
+        check("dup ACKs halve", new Cc(10, 10), () -&gt; step(new Cc(20, 64), Signal.DUP_ACKS));
+        check("ssthresh floor is 2", new Cc(2, 2), () -&gt; step(new Cc(3, 64), Signal.DUP_ACKS));
+        check("timeout restarts from 1", new Cc(1, 10), () -&gt; step(new Cc(20, 64), Signal.TIMEOUT));
+        Signal a = Signal.ACKED_ALL;
+        check("trace shows the sawtooth", List.of(2, 4, 8, 4, 5, 6, 1, 2, 3, 4),
+                () -&gt; trace(List.of(a, a, a, Signal.DUP_ACKS, a, a, Signal.TIMEOUT, a, a, a)));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> This is RFC 5681 at round-trip granularity: slow start grows the window by one segment per ACK, which doubles it each round trip, until it reaches <code>ssthresh</code>. Congestion avoidance then adds about one segment per round trip, and a loss sets <code>ssthresh</code> to half the data in flight. Additive increase and multiplicative decrease together make the sawtooth.</p>
+<p><b>Common mistake.</b> Treating a timeout like three duplicate ACKs. Duplicate ACKs prove later segments are still getting through, so Reno keeps half its window. A timeout means nothing came back at all, so RFC 5681 drops <code>cwnd</code> to one segment (the loss window) and slow-starts again.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2 · Congestion control" data-answer="0">
+  <p class="q">A sender has cwnd = 40 segments and the receiver advertises rwnd = 16. How many segments may be in flight?</p>
+  <div class="opts"><button>16, the smaller window</button><button>40, the congestion window</button><button>56, both windows added</button><button>24, their difference only</button></div>
+  <p class="why">RFC 5681 §2: never beyond "the minimum of cwnd and rwnd". The receiver's buffer is the tighter limit here.</p>
+  <ol class="whyopts"><li>The minimum of the two limits applies, so the receiver's 16 wins.</li><li>cwnd only protects the network. Sending 40 would overflow the receiver's advertised space.</li><li>The windows are two limits on the same bytes, not two separate allowances.</li><li>Subtracting has no meaning here. The rule takes the minimum of the two windows.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2 · Congestion control" data-answer="2">
+  <p class="q">Why does Reno treat three duplicate ACKs more gently than a timeout?</p>
+  <div class="opts"><button>Duplicate ACKs are always false alarms</button><button>Timeouts only happen on loopback connections</button><button>Duplicates prove later segments still arrive</button><button>The RFC forbids reducing cwnd twice</button></div>
+  <p class="why">Each duplicate ACK is triggered by a segment that did arrive, so the path is still delivering. A timeout means nothing came back at all, so Reno restarts from one segment (RFC 5681 §3.1, §3.2).</p>
+  <ol class="whyopts"><li>They usually mean a real loss. That's why fast retransmit resends the missing segment at once.</li><li>Timeouts happen on every kind of path, whenever no ACKs return before the retransmission timer fires.</li><li>Data is still flowing, so halving is enough. A timeout signals heavier trouble, so cwnd falls to 1.</li><li>There's no such rule. A timeout after fast recovery can cut the window again.</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2 · Congestion control" data-answer="3">
+  <div class="q"><p>Kotlin, counting in segments per round trip. What does this print?</p>
+<pre><code class="language-kotlin">fun main() {
+    var cwnd = 10
+    val ssthresh = 8
+    repeat(3) { cwnd = if (cwnd &lt; ssthresh) cwnd * 2 else cwnd + 1 }
+    cwnd = maxOf(cwnd / 2, 2)        // three duplicate ACKs
+    println(cwnd)
+}</code></pre></div>
+  <div class="opts"><button>Prints 40</button><button>Prints 20</button><button>Prints 5</button><button>Prints 6</button></div>
+  <p class="why"><code>cwnd</code> starts at 10, already above <code>ssthresh</code> (8), so this is congestion avoidance: +1 three times gives 13. Three duplicate ACKs halve it: <code>13 / 2</code> is 6 in integer division.</p>
+  <ol class="whyopts"><li>That's doubling three times (80) and then halving. But 10 isn't below 8, so it's not slow start.</li><li>That's halving 40 instead: doubling twice, then halving. The window never doubles here.</li><li>That's halving 10 and ignoring the three increases before the loss.</li><li>Additive increase to 13, then integer division by 2 gives 6.</li></ol>
+</div>
+<div class="quiz" data-id="p2-4" data-group="Part 2 · Congestion control" data-answer="1">
+  <p class="q">A client writes a 10-byte header, then a 10-byte body, then waits for the reply. Nagle is on. What holds up the body?</p>
+  <div class="opts"><button>The receiver's window is already full</button><button>It waits for the header's ACK</button><button>The congestion window is one segment</button><button>Nothing, both go out at once</button></div>
+  <p class="why">With the header unacknowledged, Nagle buffers the body "until the outstanding data has been acknowledged" (RFC 9293 §3.7.4). If the receiver also delays that ACK, the wait gets longer.</p>
+  <ol class="whyopts"><li>Twenty bytes don't come close to filling any receive window.</li><li>Small data is held back while earlier data is unacknowledged. That's Nagle's rule.</li><li>Even a small window allows several segments. The wait comes from Nagle, not congestion control.</li><li>That's what <code>TCP_NODELAY</code> or a single combined write would give you.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>HTTP/2 multiplexing and QUIC</h2><span class="t">~20 min (+8 min optional)</span></div>
+
+<h3>HTTP/1.1: one exchange at a time</h3>
+<p>An HTTP/1.1 connection carries one request and its response at a time. Pipelining (sending the next request before the response arrives) was allowed, but "this only partially addressed request concurrency and still suffers from application-layer head-of-line blocking. Therefore, HTTP/1.0 and HTTP/1.1 clients use multiple connections to a server to make concurrent requests" (<a href="https://www.rfc-editor.org/rfc/rfc9113#section-1">RFC 9113 §1</a>). Those connections aren't free. RFC 9112 asks clients to "limit the number of simultaneous open connections that it maintains to a given server", because "each connection consumes server resources", and many connections "can cause undesirable side effects in congested networks" (<a href="https://www.rfc-editor.org/rfc/rfc9112#section-9.4">RFC 9112 §9.4</a>). Each one also does its own handshake and its own slow start (Part 2).</p>
+
+<h3>HTTP/2: streams in one connection</h3>
+<p>HTTP/2 keeps HTTP's meaning and changes the wire. Everything travels in <dfn>frames</dfn>, and "all frames begin with a fixed 9-octet header": a 24-bit length, an 8-bit type, 8 bits of flags, a reserved bit and a 31-bit stream identifier (<a href="https://www.rfc-editor.org/rfc/rfc9113#section-4.1">§4.1</a>). Each request/response pair is a <dfn>stream</dfn>, and streams "initiated by a client MUST use odd-numbered stream identifiers" (§5.1.1). Because every frame names its stream, frames from many exchanges can be interleaved on one connection, and a slow response no longer blocks the ones behind it. Headers are compressed with <dfn>HPACK</dfn> (<a href="https://www.rfc-editor.org/rfc/rfc7541">RFC 7541</a>), which replaces repeated header text with indexes into a static table and a per-connection dynamic table. Part 1's idea comes back too: HTTP/2 has its own flow control, "used for both individual streams and the connection as a whole" (§5.2), so one greedy stream can't starve the rest.</p>
+<p><b>Can we run it locally?</b> The JDK's <code>HttpClient</code> "supports HTTP/1.1, HTTP/2, and HTTP/3" (<a href="https://docs.oracle.com/en/java/javase/26/docs/api/java.net.http/java/net/http/HttpClient.html">HttpClient docs</a>). The JDK's own <code>HttpServer</code> is documented as supporting "HTTP and HTTPS" (<a href="https://docs.oracle.com/en/java/javase/26/docs/api/jdk.httpserver/module-summary.html">jdk.httpserver</a>), and when I pointed an HTTP/2 client at it, the response came back as <code>HTTP_1_1</code>, the same fallback L31 saw. So I wrote the server side by hand. It reads frame headers but never decodes the request's HPACK block, and it answers every new stream with two frames: HEADERS containing the single byte <code>0x88</code> (an "indexed header field", RFC 7541 §6.1, pointing to static-table entry 8, <code>:status 200</code>), then DATA. For a plain <code>http://</code> URL the client starts with the <code>Upgrade: h2c</code> request L31 captured. "The HTTP/1.1 request that is sent prior to upgrade is assigned a stream identifier of 1" (<a href="https://www.rfc-editor.org/rfc/rfc7540#section-3.2">RFC 7540 §3.2</a>). RFC 9113 now says this upgrade "was never widely deployed and is deprecated" (§3.1), and real HTTP/2 runs over TLS, but it's perfect for seeing the frames.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · H2.kt</figcaption>
+<pre><code class="language-kotlin">import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+
+// A tiny server that speaks HTTP/1.1, or just enough HTTP/2 to answer: it never decodes request
+// headers (that needs HPACK), it only reads frame headers and answers each new stream.
+val connections = AtomicInteger()
+val log = CopyOnWriteArrayList&lt;String&gt;()
+
+fun readLine(input: InputStream): String? {                 // raw bytes up to \r\n, no buffering
+    val line = ByteArrayOutputStream()
+    var b: Int
+    while (true) {
+        b = input.read()
+        if (b == -1 || b == '\n'.code) break
+        if (b != '\r'.code) line.write(b)
+    }
+    return if (b == -1 &amp;&amp; line.size() == 0) null else line.toString(Charsets.US_ASCII)
+}
+
+fun frame(out: OutputStream, type: Int, flags: Int, stream: Int, payload: ByteArray) = synchronized(out) {
+    val n = payload.size                                     // frames from many streams share one socket
+    out.write(byteArrayOf((n shr 16).toByte(), (n shr 8).toByte(), n.toByte(), type.toByte(), flags.toByte(),
+        (stream shr 24).toByte(), (stream shr 16).toByte(), (stream shr 8).toByte(), stream.toByte()))
+    out.write(payload)
+    out.flush()
+}
+
+fun answerStream(out: OutputStream, conn: Int, stream: Int, delayMs: Int) {
+    Thread.ofVirtual().start {
+        try {
+            Thread.sleep(delayMs.toLong())                   // a slow handler
+            frame(out, 0x1, 0x4, stream, byteArrayOf(0x88.toByte()))  // HEADERS, END_HEADERS; 0x88 = ":status: 200" (HPACK static table)
+            frame(out, 0x0, 0x1, stream, "stream $stream".toByteArray(Charsets.US_ASCII)) // DATA, END_STREAM
+            log += "conn $conn answered stream $stream"
+        } catch (e: IOException) { /* connection closed */ }
+    }
+}
+
+fun serve(s: Socket) {
+    val conn = connections.incrementAndGet()
+    try {
+        s.use {
+            val input = s.getInputStream()
+            val out = s.getOutputStream()
+            while (true) {
+                val requestLine = readLine(input) ?: return
+                var upgrade = false
+                while (true) {
+                    val h = readLine(input) ?: return
+                    if (h.isEmpty()) break
+                    if (h.equals("Upgrade: h2c", ignoreCase = true)) upgrade = true
+                }
+                if (!upgrade) {                              // plain HTTP/1.1, one request at a time
+                    val path = requestLine.split(" ")[1]
+                    Thread.sleep(300L - 40 * path.drop(1).toInt())   // /1 slowest ... /6 fastest
+                    val body = "HTTP/1.1 $path"
+                    out.write("HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n$body".toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    log += "conn $conn answered $requestLine"
+                    continue
+                }
+                out.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                frame(out, 0x4, 0x0, 0, ByteArray(0))        // our SETTINGS (all defaults)
+                val data = DataInputStream(input)
+                data.readFully(ByteArray(24))                // client preface "PRI * HTTP/2.0..."
+                answerStream(out, conn, 1, 0)                // the upgraded request became stream 1
+                val head = ByteArray(9)
+                while (true) {
+                    data.readFully(head)
+                    val length = (head[0].toInt() and 0xff shl 16) or (head[1].toInt() and 0xff shl 8) or (head[2].toInt() and 0xff)
+                    val type = head[3].toInt()
+                    val flags = head[4].toInt()
+                    val stream = (head[5].toInt() and 0x7f shl 24) or (head[6].toInt() and 0xff shl 16) or
+                        (head[7].toInt() and 0xff shl 8) or (head[8].toInt() and 0xff)
+                    data.readFully(ByteArray(length))        // payload unread: we don't decode HPACK
+                    if (type == 0x4 &amp;&amp; flags and 0x1 == 0) frame(out, 0x4, 0x1, 0, ByteArray(0)) // ACK their SETTINGS
+                    if (type == 0x1) answerStream(out, conn, stream, 300 - 40 * (stream - 1) / 2) // stream 3 slowest ... 13 fastest
+                    if (type == 0x7) return                  // GOAWAY
+                }
+            }
+        }
+    } catch (e: Exception) { /* client went away */ }
+}
+
+fun run(client: HttpClient, label: String, port: Int) {
+    log.clear()
+    val start = System.nanoTime()
+    val finished = CopyOnWriteArrayList&lt;String&gt;()
+    val calls = (1..6).map { i -&gt;
+        val req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/$i")).build()
+        client.sendAsync(req, HttpResponse.BodyHandlers.ofString()).thenAccept { r -&gt; finished += "${r.body()} (${r.version()})" }
+    }
+    CompletableFuture.allOf(*calls.toTypedArray()).join()
+    println("%s: 6 requests in %d ms over %d TCP connection(s)".format(label, (System.nanoTime() - start) / 1_000_000,
+        log.map { it.split(" ")[1] }.distinct().size))
+    println("  finished in this order: $finished")
+}
+
+fun main() {
+    ServerSocket(0, 50, InetAddress.getLoopbackAddress()).use { server -&gt;
+        Thread.ofPlatform().daemon().start {
+            while (true) {
+                val s = try { server.accept() } catch (e: IOException) { break }
+                Thread.ofVirtual().start { serve(s) }
+            }
+        }
+        val port = server.localPort
+        HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build().use { h1 -&gt; run(h1, "HTTP/1.1", port) }
+        HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build().use { h2 -&gt;
+            h2.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/warm")).build(),
+                HttpResponse.BodyHandlers.ofString())        // upgrade once: stream 1
+            run(h2, "HTTP/2  ", port)
+            println("  server saw: ${log.subList(0, 3)} ...")
+        }
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · H2.java</figcaption>
+<pre><code class="language-java">import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+
+// A tiny server that speaks HTTP/1.1, or just enough HTTP/2 to answer: it never decodes request
+// headers (that needs HPACK), it only reads frame headers and answers each new stream.
+public class H2 {
+    static final AtomicInteger connections = new AtomicInteger();
+    static final List&lt;String&gt; log = new CopyOnWriteArrayList&lt;&gt;();
+
+    static String readLine(InputStream in) throws IOException {        // raw bytes up to \r\n, no buffering
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        int b;
+        while ((b = in.read()) != -1 &amp;&amp; b != '\n') if (b != '\r') line.write(b);
+        return b == -1 &amp;&amp; line.size() == 0 ? null : line.toString(StandardCharsets.US_ASCII);
+    }
+
+    static void frame(OutputStream out, int type, int flags, int stream, byte[] payload) throws IOException {
+        synchronized (out) {                                           // frames from many streams share one socket
+            int n = payload.length;
+            out.write(new byte[]{(byte) (n &gt;&gt; 16), (byte) (n &gt;&gt; 8), (byte) n, (byte) type, (byte) flags,
+                    (byte) (stream &gt;&gt; 24), (byte) (stream &gt;&gt; 16), (byte) (stream &gt;&gt; 8), (byte) stream});
+            out.write(payload);
+            out.flush();
+        }
+    }
+
+    static void answerStream(OutputStream out, int conn, int stream, int delayMs) {
+        Thread.ofVirtual().start(() -&gt; {
+            try {
+                Thread.sleep(delayMs);                                 // a slow handler
+                frame(out, 0x1, 0x4, stream, new byte[]{(byte) 0x88});  // HEADERS, END_HEADERS; 0x88 = ":status: 200" (HPACK static table)
+                frame(out, 0x0, 0x1, stream, ("stream " + stream).getBytes(StandardCharsets.US_ASCII)); // DATA, END_STREAM
+                log.add("conn " + conn + " answered stream " + stream);
+            } catch (Exception e) { /* connection closed */ }
+        });
+    }
+
+    static void serve(Socket s) {
+        int conn = connections.incrementAndGet();
+        try (s) {
+            InputStream in = s.getInputStream();
+            OutputStream out = s.getOutputStream();
+            String requestLine;
+            while ((requestLine = readLine(in)) != null) {
+                boolean upgrade = false;
+                for (String h; !(h = readLine(in)).isEmpty(); ) upgrade |= h.equalsIgnoreCase("Upgrade: h2c");
+                if (!upgrade) {                                        // plain HTTP/1.1, one request at a time
+                    String path = requestLine.split(" ")[1];
+                    Thread.sleep(300 - 40 * Integer.parseInt(path.substring(1)));   // /1 slowest ... /6 fastest
+                    String body = "HTTP/1.1 " + path;
+                    out.write(("HTTP/1.1 200 OK\r\nContent-Length: " + body.length() + "\r\n\r\n" + body).getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    log.add("conn " + conn + " answered " + requestLine);
+                    continue;
+                }
+                out.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                frame(out, 0x4, 0x0, 0, new byte[0]);                  // our SETTINGS (all defaults)
+                DataInputStream data = new DataInputStream(in);
+                data.readFully(new byte[24]);                          // client preface "PRI * HTTP/2.0..."
+                answerStream(out, conn, 1, 0);                         // the upgraded request became stream 1
+                byte[] head = new byte[9];
+                while (true) {
+                    data.readFully(head);
+                    int length = (head[0] &amp; 0xff) &lt;&lt; 16 | (head[1] &amp; 0xff) &lt;&lt; 8 | (head[2] &amp; 0xff);
+                    int type = head[3], flags = head[4];
+                    int stream = ((head[5] &amp; 0x7f) &lt;&lt; 24) | ((head[6] &amp; 0xff) &lt;&lt; 16) | ((head[7] &amp; 0xff) &lt;&lt; 8) | (head[8] &amp; 0xff);
+                    data.readFully(new byte[length]);                  // payload unread: we don't decode HPACK
+                    if (type == 0x4 &amp;&amp; (flags &amp; 0x1) == 0) frame(out, 0x4, 0x1, 0, new byte[0]); // ACK their SETTINGS
+                    if (type == 0x1) answerStream(out, conn, stream, 300 - 40 * (stream - 1) / 2); // stream 3 slowest ... 13 fastest
+                    if (type == 0x7) return;                           // GOAWAY
+                }
+            }
+        } catch (Exception e) { /* client went away */ }
+    }
+
+    static void run(HttpClient client, String label, int port) throws Exception {
+        log.clear();
+        long start = System.nanoTime();
+        List&lt;String&gt; finished = new CopyOnWriteArrayList&lt;&gt;();
+        List&lt;CompletableFuture&lt;?&gt;&gt; calls = new ArrayList&lt;&gt;();
+        for (int i = 1; i &lt;= 6; i++) {
+            HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/" + i)).build();
+            calls.add(client.sendAsync(req, HttpResponse.BodyHandlers.ofString())
+                    .thenAccept(r -&gt; finished.add(r.body() + " (" + r.version() + ")")));
+        }
+        CompletableFuture.allOf(calls.toArray(CompletableFuture[]::new)).join();
+        System.out.printf("%s: 6 requests in %d ms over %d TCP connection(s)%n", label, (System.nanoTime() - start) / 1_000_000,
+                log.stream().map(line -&gt; line.split(" ")[1]).distinct().count());
+        System.out.println("  finished in this order: " + finished);
+    }
+
+    public static void main(String[] args) throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            Thread.ofPlatform().daemon().start(() -&gt; {
+                while (true) {
+                    try { Socket s = server.accept(); Thread.ofVirtual().start(() -&gt; serve(s)); } catch (IOException e) { return; }
+                }
+            });
+            int port = server.getLocalPort();
+            try (HttpClient h1 = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()) {
+                run(h1, "HTTP/1.1", port);
+            }
+            try (HttpClient h2 = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build()) {
+                h2.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/warm")).build(),
+                        HttpResponse.BodyHandlers.ofString());                 // upgrade once: stream 1
+                run(h2, "HTTP/2  ", port);
+                System.out.println("  server saw: " + log.subList(0, 3) + " ...");
+            }
+        }
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">HTTP/1.1: 6 requests in 292 ms over 6 TCP connection(s)
+  finished in this order: [HTTP/1.1 /6 (HTTP_1_1), HTTP/1.1 /5 (HTTP_1_1), HTTP/1.1 /4 (HTTP_1_1), HTTP/1.1 /3 (HTTP_1_1), HTTP/1.1 /2 (HTTP_1_1), HTTP/1.1 /1 (HTTP_1_1)]
+HTTP/2  : 6 requests in 266 ms over 1 TCP connection(s)
+  finished in this order: [stream 13 (HTTP_2), stream 11 (HTTP_2), stream 9 (HTTP_2), stream 7 (HTTP_2), stream 5 (HTTP_2), stream 3 (HTTP_2)]
+  server saw: [conn 7 answered stream 13, conn 7 answered stream 11, conn 7 answered stream 9] ...</pre>
+<p>(Kotlin printed the same, with 298 ms for HTTP/1.1.) In both runs the first request is the slowest to handle (260 ms) and the sixth the fastest (60 ms):</p>
+<ul>
+  <li><b>HTTP/1.1</b> got its concurrency the old way: six requests, six TCP connections, six handshakes. Over one HTTP/1.1 connection the six would have taken 260 + 220 + … + 60 = 960 ms, one after another.</li>
+  <li><b>HTTP/2</b> did the same work on <b>one</b> connection (the server's seventh, after the six HTTP/1.1 ones). The upgrade request took stream 1, and the six concurrent requests became streams 3, 5, …, 13. Stream 13 finished first, with nothing waiting behind stream 3: no HTTP-level head-of-line blocking.</li>
+</ul>
+
+<h3>The blocking HTTP/2 couldn't remove</h3>
+<p>All those streams still ride one TCP byte stream, and Part 2's head-of-line problem is below HTTP's reach. RFC 9113 says so plainly: "TCP head-of-line blocking is not addressed by this protocol" (§1). RFC 9114 spells out the effect: "because the parallel nature of HTTP/2's multiplexing is not visible to TCP's loss recovery mechanisms, a lost or reordered packet causes all active transactions to experience a stall regardless of whether that transaction was directly impacted by the lost packet" (<a href="https://www.rfc-editor.org/rfc/rfc9114#section-1.1">§1.1</a>).</p>
+<p><dfn>QUIC</dfn> (<a href="https://www.rfc-editor.org/rfc/rfc9000">RFC 9000</a>) moves streams into the transport. Its packets "are carried in UDP datagrams" (§1), it's secured with TLS (<a href="https://www.rfc-editor.org/rfc/rfc9001">RFC 9001</a>), and it does its own loss recovery and congestion control (<a href="https://www.rfc-editor.org/rfc/rfc9002">RFC 9002</a>). Crucially, ordering is per stream: "When a packet loss occurs, only streams with data in that packet are blocked waiting for a retransmission to be received, while other streams can continue making progress" (§13). <dfn>HTTP/3</dfn> (<a href="https://www.rfc-editor.org/rfc/rfc9114">RFC 9114</a>) maps HTTP onto QUIC streams, and replaces HPACK with <dfn>QPACK</dfn>, "a variation of HPACK that gives an encoder some control over how much head-of-line blocking can be caused by compression" (§4.2.1). Here's the difference in miniature: three streams, four packets each, interleaved on one path, with one packet of stream A lost and its retransmission arriving at 40 ms:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · HolSim.kt</figcaption>
+<pre><code class="language-kotlin">data class Packet(val stream: Char, val seq: Int, val arrivesAt: Int)
+
+fun main() {
+    // Three streams, four packets each, sent interleaved one per ms: A1 B1 C1 A2 B2 C2 ...
+    // The path takes 10 ms one way. A2 is lost; its retransmission arrives at t = 40 ms.
+    val wire = buildList {                                        // in sending order = transport order
+        var t = 0
+        for (seq in 1..4) for (s in "ABC") {
+            val lost = s == 'A' &amp;&amp; seq == 2
+            add(Packet(s, seq, if (lost) 40 else t + 10))
+            t++
+        }
+    }
+    println("stream  all its packets arrived  ready over TCP  ready over QUIC")
+    for (s in "ABC") {
+        val mine = wire.indices.filter { wire[it].stream == s }
+        val arrived = mine.maxOf { wire[it].arrivesAt }
+        // TCP: one ordered byte stream. A byte is handed to the app only when
+        // every earlier byte, from ANY stream, has arrived.
+        val tcp = wire.take(mine.last() + 1).maxOf { it.arrivesAt }
+        // QUIC: ordering is per stream, so only this stream's own packets matter.
+        val quic = wire.filter { it.stream == s }.maxOf { it.arrivesAt }
+        println("  %c     %8d ms              %5d ms        %5d ms".format(s, arrived, tcp, quic))
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · HolSim.java</figcaption>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+
+public class HolSim {
+    record Packet(char stream, int seq, int arrivesAt) {}
+
+    public static void main(String[] args) {
+        // Three streams, four packets each, sent interleaved one per ms: A1 B1 C1 A2 B2 C2 ...
+        // The path takes 10 ms one way. A2 is lost; its retransmission arrives at t = 40 ms.
+        List&lt;Packet&gt; wire = new ArrayList&lt;&gt;();                    // in sending order = transport order
+        int t = 0;
+        for (int seq = 1; seq &lt;= 4; seq++)
+            for (char s : new char[]{'A', 'B', 'C'}) {
+                boolean lost = s == 'A' &amp;&amp; seq == 2;
+                wire.add(new Packet(s, seq, lost ? 40 : t + 10));
+                t++;
+            }
+        System.out.println("stream  all its packets arrived  ready over TCP  ready over QUIC");
+        for (char s : new char[]{'A', 'B', 'C'}) {
+            int last = 0, arrived = 0, tcp = 0;
+            for (int i = 0; i &lt; wire.size(); i++)
+                if (wire.get(i).stream() == s) { last = i; arrived = Math.max(arrived, wire.get(i).arrivesAt()); }
+            // TCP: one ordered byte stream. A byte is handed to the app only when
+            // every earlier byte, from ANY stream, has arrived.
+            for (int i = 0; i &lt;= last; i++) tcp = Math.max(tcp, wire.get(i).arrivesAt());
+            // QUIC: ordering is per stream, so only this stream's own packets matter.
+            int quic = arrived;
+            System.out.printf("  %c     %8d ms              %5d ms        %5d ms%n", s, arrived, tcp, quic);
+        }
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">stream  all its packets arrived  ready over TCP  ready over QUIC
+  A           40 ms                 40 ms           40 ms
+  B           20 ms                 40 ms           20 ms
+  C           21 ms                 40 ms           21 ms</pre>
+<p>(Identical in both languages.) B and C had everything by 21 ms, but over one TCP stream they're stuck behind A's hole until 40 ms. Over QUIC, only A waits. The JDK caught up in JDK 26: <a href="https://openjdk.org/jeps/517">JEP 517</a> added HTTP/3 to the <code>HttpClient</code>, but "The HTTP/3 protocol is not selected by default"; you opt in with <code>HttpClient.Version.HTTP_3</code>. There's no HTTP/3 server in the JDK, so this page doesn't run one.</p>
+
+<h3><span class="deep-tag">Optional deep dive</span> Reading a capture with tcpdump <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(~8 min)</span></h3>
+<p>Everything in this elective is visible on the wire. On macOS, loopback traffic goes through the interface <code>lo0</code>, and capturing needs administrator rights, so this is something you run yourself:</p>
+<pre class="term"><span class="p">$ </span>sudo tcpdump -i lo0 -n port 8081</pre>
+<p><code>-i lo0</code> picks the interface, <code>-n</code> skips turning addresses into names, and <code>port 8081</code> filters to one conversation. The <a href="https://www.tcpdump.org/manpages/tcpdump.1.html">tcpdump man page</a> gives the format of each TCP line, "src &gt; dst: Flags [tcpflags], seq data-seqno, ack ackno, win window, urg urgent, options [opts], length len", and walks through this capture of a connection opening (the start of its own example):</p>
+<pre class="out">IP rtsg.1023 > csam.login: Flags [S], seq 768512:768512, win 4096, opts [mss 1024]
+IP csam.login > rtsg.1023: Flags [S.], seq, 947648:947648, ack 768513, win 4096, opts [mss 1024]
+IP rtsg.1023 > csam.login: Flags [.], ack 1, win 4096
+IP rtsg.1023 > csam.login: Flags [P.], seq 1:2, ack 1, win 4096, length 1
+IP csam.login > rtsg.1023: Flags [.], ack 2, win 4096
+IP rtsg.1023 > csam.login: Flags [P.], seq 2:21, ack 1, win 4096, length 19
+IP csam.login > rtsg.1023: Flags [P.], seq 1:2, ack 21, win 4077, length 1</pre>
+<ul>
+  <li><b>Lines 1–3 are the handshake.</b> <code>S</code> is SYN, <code>.</code> is ACK, so <code>[S.]</code> is the SYN-ACK. Each side picks its own starting sequence number (768512, 947648), and each SYN carries an MSS option.</li>
+  <li><b>After that, numbers are relative.</b> "On subsequent packets of the conversation, the difference between the current packet's sequence number and this initial sequence number is printed", which is why line 3 says <code>ack 1</code>. Use <code>-S</code> for the raw numbers.</li>
+  <li><b><code>seq 2:21</code> means bytes 2 up to but not including 21</b>: 19 bytes, matching <code>length 19</code>. The reply's <code>ack 21</code> is Part 1's cumulative ACK: everything before byte 21 arrived.</li>
+  <li><b>The window moved.</b> On the last line csam's <code>win</code> went from 4096 to 4077: in the man page's words, "Most of this data is apparently sitting in the socket buffer since csam's receive window has gotten 19 bytes smaller". That's flow control, visible in one number.</li>
+</ul>
+<p>Modern captures show more options in the SYN, such as window scale (RFC 7323) and SACK permission (<a href="https://www.rfc-editor.org/rfc/rfc2018">RFC 2018</a>, "TCP Selective Acknowledgment Options"), and a <code>[F.]</code> FIN at the end. The exercise below has you capture your own run.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> Byte-level protocol code looks almost the same in both languages, and both need the same care: a JVM <code>byte</code> is signed, so every byte read must be masked with <code>and 0xff</code> / <code>&amp; 0xff</code> before shifting (this part's Check shows what happens if you forget). Kotlin spells the bit operators as words (<code>shl</code>, <code>shr</code>, <code>and</code>, <code>or</code>), and <code>"stream $stream".toByteArray(Charsets.US_ASCII)</code> is shorter than Java's <code>getBytes(StandardCharsets.US_ASCII)</code>. In <code>HolSim</code>, <code>buildList</code>, <code>filter</code>, <code>take</code> and <code>maxOf</code> replace Java's index loops and running maximums. In <code>H2</code>, <code>synchronized(out) { }</code> is a function in Kotlin, not a keyword, but it takes the same monitor.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: capture your own HTTP/2 connection</div>
+  <ol>
+    <li>Change <code>H2</code> to listen on a fixed port, <code>8081</code>, instead of port 0.</li>
+    <li>In one terminal run <code>sudo tcpdump -i lo0 -n port 8081</code>. In another, run <code>H2</code>. Stop tcpdump with Ctrl+C.</li>
+    <li>From the capture alone: how many handshakes (<code>[S]</code> lines from the client) were there? Which client port carried the HTTP/2 streams? Find the 101 response and the first HTTP/2 frames by their <code>length</code> values.</li>
+  </ol>
+  <details class="solution"><summary>What to look for</summary>
+    <p>Expect seven <code>[S]</code> lines to port 8081, each from a different client port: six for the HTTP/1.1 requests, one for the HTTP/2 connection. Every later line for the HTTP/2 run shares that one client port: frames for streams 1 to 13 all travel inside it. The server's first data on that connection is the 101 response, whose length you can compute from the string <code>H2</code> writes (71 bytes). Then comes a 9-byte segment: an empty SETTINGS frame is just its 9-byte header. A HEADERS frame with <code>0x88</code> is 10 bytes, and each DATA frame is 9 bytes plus <code>"stream N"</code>. Coalescing may merge several frames into one segment, which is Part 2 at work. On a Mac with other loopback traffic, the port filter keeps the noise out.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p3">
+  <div class="label">Practice · HTTP/2 frames: one connection, many streams</div>
+<p>Every HTTP/2 frame starts with a 9-byte header: a 24-bit length, an 8-bit type, 8 bits of flags, then 1 reserved bit and a 31-bit stream id, all big-endian (RFC 9113 §4.1).</p>
+<ul>
+  <li><code>encodeHeader(length, type, flags, stream)</code> returns those 9 bytes. Clear the reserved bit.</li>
+  <li><code>demux(frames)</code> reassembles interleaved frames into one body per stream. DATA (type 0) frames add their payload. A stream is complete when a DATA or HEADERS (type 1) frame has the END_STREAM flag (0x1). Ignore stream 0: it carries connection-level frames like SETTINGS.</li>
+  <li>Return only completed streams, in the order they completed.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">data class Frame(val type: Int, val flags: Int, val stream: Int, val payload: String)
+
+const val DATA = 0x0
+const val HEADERS = 0x1
+const val END_STREAM = 0x1
+
+fun encodeHeader(length: Int, type: Int, flags: Int, stream: Int): ByteArray =
+    TODO("3 bytes of length, 1 of type, 1 of flags, 4 of stream id (top bit cleared)")
+
+fun demux(frames: List&lt;Frame&gt;): Map&lt;Int, String&gt; =
+    TODO("collect DATA per stream; a stream is done at END_STREAM; completion order")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class FramesTest {
+    @Test fun `a small DATA header on stream 3`() {
+        assertEquals(listOf(0, 0, 5, 0, 1, 0, 0, 0, 3), encodeHeader(5, DATA, END_STREAM, 3).map { it.toInt() and 0xff })
+    }
+
+    @Test fun `length uses three bytes and the reserved bit is cleared`() {
+        assertEquals(listOf(0x01, 0x11, 0x70, 1, 4, 0x7f, 0xff, 0xff, 0xff),
+            encodeHeader(70000, HEADERS, 0x4, -1).map { it.toInt() and 0xff })
+    }
+
+    @Test fun `interleaved streams come apart, in completion order`() {
+        val frames = listOf(
+            Frame(HEADERS, 0x4, 1, ""), Frame(HEADERS, 0x4, 3, ""),
+            Frame(DATA, 0, 1, "hel"), Frame(DATA, 0, 3, "wor"),
+            Frame(DATA, END_STREAM, 3, "ld"), Frame(DATA, END_STREAM, 1, "lo"))
+        val result = demux(frames)
+        assertEquals(mapOf(3 to "world", 1 to "hello"), result)
+        assertEquals("stream 3 finished first", listOf(3, 1), result.keys.toList())
+    }
+
+    @Test fun `stream 0 is ignored and HEADERS can end a stream with no body`() {
+        val frames = listOf(Frame(0x4, 0, 0, "settings"), Frame(HEADERS, 0x4 or END_STREAM, 5, ""))
+        assertEquals(mapOf(5 to ""), demux(frames))
+    }
+
+    @Test fun `an unfinished stream is not returned`() {
+        val frames = listOf(Frame(DATA, 0, 7, "partial"), Frame(DATA, END_STREAM, 9, "ok"))
+        assertEquals(mapOf(9 to "ok"), demux(frames))
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+public class Practice {
+    record Frame(int type, int flags, int stream, String payload) {}
+
+    static final int DATA = 0x0, HEADERS = 0x1, END_STREAM = 0x1;
+
+    static byte[] encodeHeader(int length, int type, int flags, int stream) {
+        throw new UnsupportedOperationException("TODO: 3 bytes of length, 1 of type, 1 of flags, 4 of stream id (top bit cleared)");
+    }
+
+    static Map&lt;Integer, String&gt; demux(List&lt;Frame&gt; frames) {
+        throw new UnsupportedOperationException("TODO: collect DATA per stream; a stream is done at END_STREAM; completion order");
+    }
+
+    // CHECKS
+    public static void main(String[] args) throws Exception {
+        check("a small DATA header", "[0, 0, 5, 0, 1, 0, 0, 0, 3]", () -&gt; unsigned(encodeHeader(5, DATA, END_STREAM, 3)));
+        check("3-byte length, reserved bit cleared", "[1, 17, 112, 1, 4, 127, 255, 255, 255]", () -&gt; unsigned(encodeHeader(70000, HEADERS, 0x4, -1)));
+        List&lt;Frame&gt; mixed = List.of(new Frame(HEADERS, 0x4, 1, ""), new Frame(HEADERS, 0x4, 3, ""),
+                new Frame(DATA, 0, 1, "hel"), new Frame(DATA, 0, 3, "wor"),
+                new Frame(DATA, END_STREAM, 3, "ld"), new Frame(DATA, END_STREAM, 1, "lo"));
+        check("interleaved streams come apart", "{3=world, 1=hello}", () -&gt; demux(mixed).toString());
+        check("stream 0 ignored, HEADERS can end a stream", "{5=}",
+                () -&gt; demux(List.of(new Frame(0x4, 0, 0, "settings"), new Frame(HEADERS, 0x4 | END_STREAM, 5, ""))).toString());
+        check("unfinished stream not returned", "{9=ok}",
+                () -&gt; demux(List.of(new Frame(DATA, 0, 7, "partial"), new Frame(DATA, END_STREAM, 9, "ok"))).toString());
+    }
+
+    static String unsigned(byte[] b) {
+        int[] u = new int[b.length];
+        for (int i = 0; i &lt; b.length; i++) u[i] = b[i] &amp; 0xff;
+        return Arrays.toString(u);
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>For the header, shift and truncate: the most significant byte of the length is <code>(length shr 16).toByte()</code>. For the stream id, first clear the top bit with <code>stream and 0x7fffffff</code>, then take four bytes the same way.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>For <code>demux</code>, keep two maps: one from stream id to a <code>StringBuilder</code> for streams still open, and a <code>linkedMapOf</code> for finished bodies, because it remembers insertion order. Skip stream 0, and skip frame types other than DATA and HEADERS.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>For each frame: <code>getOrPut</code> its builder, append the payload if it's DATA, and if <code>flags and END_STREAM != 0</code>, move the text into the finished map with <code>open.remove(stream)</code>. In Java, use <code>LinkedHashMap</code> and <code>computeIfAbsent</code>.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">data class Frame(val type: Int, val flags: Int, val stream: Int, val payload: String)
+
+const val DATA = 0x0
+const val HEADERS = 0x1
+const val END_STREAM = 0x1
+
+fun encodeHeader(length: Int, type: Int, flags: Int, stream: Int): ByteArray {
+    val id = stream and 0x7fffffff                               // the reserved bit stays 0
+    return byteArrayOf(
+        (length shr 16).toByte(), (length shr 8).toByte(), length.toByte(),
+        type.toByte(), flags.toByte(),
+        (id shr 24).toByte(), (id shr 16).toByte(), (id shr 8).toByte(), id.toByte())
+}
+
+fun demux(frames: List&lt;Frame&gt;): Map&lt;Int, String&gt; {
+    val open = mutableMapOf&lt;Int, StringBuilder&gt;()
+    val done = linkedMapOf&lt;Int, String&gt;()                         // insertion order = completion order
+    for (f in frames) {
+        if (f.stream == 0 || (f.type != DATA &amp;&amp; f.type != HEADERS)) continue
+        val body = open.getOrPut(f.stream) { StringBuilder() }
+        if (f.type == DATA) body.append(f.payload)
+        if (f.flags and END_STREAM != 0) done[f.stream] = open.remove(f.stream).toString()
+    }
+    return done
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+public class Practice {
+    record Frame(int type, int flags, int stream, String payload) {}
+
+    static final int DATA = 0x0, HEADERS = 0x1, END_STREAM = 0x1;
+
+    static byte[] encodeHeader(int length, int type, int flags, int stream) {
+        int id = stream &amp; 0x7fffffff;                                  // the reserved bit stays 0
+        return new byte[]{(byte) (length &gt;&gt; 16), (byte) (length &gt;&gt; 8), (byte) length,
+                (byte) type, (byte) flags,
+                (byte) (id &gt;&gt; 24), (byte) (id &gt;&gt; 16), (byte) (id &gt;&gt; 8), (byte) id};
+    }
+
+    static Map&lt;Integer, String&gt; demux(List&lt;Frame&gt; frames) {
+        Map&lt;Integer, StringBuilder&gt; open = new HashMap&lt;&gt;();
+        Map&lt;Integer, String&gt; done = new LinkedHashMap&lt;&gt;();             // insertion order = completion order
+        for (Frame f : frames) {
+            if (f.stream() == 0 || (f.type() != DATA &amp;&amp; f.type() != HEADERS)) continue;
+            StringBuilder body = open.computeIfAbsent(f.stream(), k -&gt; new StringBuilder());
+            if (f.type() == DATA) body.append(f.payload());
+            if ((f.flags() &amp; END_STREAM) != 0) done.put(f.stream(), open.remove(f.stream()).toString());
+        }
+        return done;
+    }
+
+    // CHECKS
+    public static void main(String[] args) throws Exception {
+        check("a small DATA header", "[0, 0, 5, 0, 1, 0, 0, 0, 3]", () -&gt; unsigned(encodeHeader(5, DATA, END_STREAM, 3)));
+        check("3-byte length, reserved bit cleared", "[1, 17, 112, 1, 4, 127, 255, 255, 255]", () -&gt; unsigned(encodeHeader(70000, HEADERS, 0x4, -1)));
+        List&lt;Frame&gt; mixed = List.of(new Frame(HEADERS, 0x4, 1, ""), new Frame(HEADERS, 0x4, 3, ""),
+                new Frame(DATA, 0, 1, "hel"), new Frame(DATA, 0, 3, "wor"),
+                new Frame(DATA, END_STREAM, 3, "ld"), new Frame(DATA, END_STREAM, 1, "lo"));
+        check("interleaved streams come apart", "{3=world, 1=hello}", () -&gt; demux(mixed).toString());
+        check("stream 0 ignored, HEADERS can end a stream", "{5=}",
+                () -&gt; demux(List.of(new Frame(0x4, 0, 0, "settings"), new Frame(HEADERS, 0x4 | END_STREAM, 5, ""))).toString());
+        check("unfinished stream not returned", "{9=ok}",
+                () -&gt; demux(List.of(new Frame(DATA, 0, 7, "partial"), new Frame(DATA, END_STREAM, 9, "ok"))).toString());
+    }
+
+    static String unsigned(byte[] b) {
+        int[] u = new int[b.length];
+        for (int i = 0; i &lt; b.length; i++) u[i] = b[i] &amp; 0xff;
+        return Arrays.toString(u);
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> Each frame names its stream, so frames from different requests can be interleaved on one connection and still come apart cleanly. That's HTTP/2's multiplexing (RFC 9113 §5): stream 3 can finish before stream 1, and nothing waits for anything at the HTTP level. The 9-byte header is the only framing needed. HPACK-compressed headers ride inside HEADERS payloads, which this model doesn't decode, exactly like this lesson's tiny server.</p>
+<p><b>Common mistake.</b> Treating the connection as one body stream, the HTTP/1.1 way. Payloads from different streams then get glued together. With HTTP/2, the stream id, not the arrival order, decides where each byte belongs.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3 · HTTP/2 and QUIC" data-answer="2">
+  <p class="q">An HTTP/2 connection carries ten streams, and one TCP segment is lost. What happens?</p>
+  <div class="opts"><button>Only the stream owning it waits</button><button>The connection is reset and reopened</button><button>Every stream stalls until it's resent</button><button>The client switches to HTTP/1.1 connections</button></div>
+  <p class="why">TCP delivers bytes in order and knows nothing about streams, so all of them wait behind the hole: "a lost or reordered packet causes all active transactions to experience a stall" (RFC 9114 §1.1).</p>
+  <ol class="whyopts"><li>That's QUIC's behaviour. Over TCP, later bytes from every stream sit behind the gap.</li><li>A single loss is repaired by retransmission. Nobody resets the connection.</li><li>TCP's in-order delivery holds every byte after the gap, whichever stream it belongs to.</li><li>There's no such fallback. The connection just waits for the retransmission.</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3 · HTTP/2 and QUIC" data-answer="0">
+  <p class="q">Why does HTTP/2 let a client send many requests at once over one connection?</p>
+  <div class="opts"><button>Every frame names its stream</button><button>It runs over UDP datagrams</button><button>Responses always return in order</button><button>Headers are sent as text</button></div>
+  <p class="why">The 9-byte frame header carries a stream identifier (RFC 9113 §4.1), so interleaved frames can always be sorted back into their exchanges. In <code>H2</code>, stream 13 finished before stream 3.</p>
+  <ol class="whyopts"><li>The stream id in each frame header lets the receiver demultiplex interleaved frames.</li><li>HTTP/2 runs over TCP. UDP is QUIC's transport, used by HTTP/3.</li><li>They don't: <code>H2</code>'s responses came back in reverse order, which is the point.</li><li>HTTP/2 frames are binary, and its headers are HPACK-compressed, not text.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3 · HTTP/2 and QUIC" data-answer="3">
+  <div class="q"><p>Java. Reading a 24-bit frame length. What does this print?</p>
+<pre><code class="language-java">public class SignBits {
+    public static void main(String[] args) {
+        byte[] h = {0, 0, (byte) 0xC8};                              // a 24-bit frame length: 200
+        int wrong = h[0] &lt;&lt; 16 | h[1] &lt;&lt; 8 | h[2];
+        int right = (h[0] &amp; 0xff) &lt;&lt; 16 | (h[1] &amp; 0xff) &lt;&lt; 8 | (h[2] &amp; 0xff);
+        System.out.println(wrong + " " + right);
+    }
+}</code></pre></div>
+  <div class="opts"><button><code>200 200</code></button><button><code>-56 -56</code></button><button><code>200 -56</code></button><button><code>-56 200</code></button></div>
+  <p class="why">Java's <code>byte</code> is signed, so <code>(byte) 0xC8</code> is -56, and in <code>wrong</code> it's sign-extended to the int -56 (all upper bits set). Masking with <code>&amp; 0xff</code> keeps only the low 8 bits: 200. The same trap waits in Kotlin, where <code>Byte.toInt()</code> also sign-extends.</p>
+  <ol class="whyopts"><li>The unmasked version can't give 200: sign extension turns the byte <code>0xC8</code> into -56.</li><li>The masked version drops the sign bits, so it really does give 200.</li><li>That's the two results the wrong way round.</li><li>Unmasked, the byte sign-extends to -56. Masked with <code>0xff</code>, it's 200.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p4" data-title="Final exercise"><h2>Reliable transfer over a lossy channel</h2><span class="t">~20 min</span></div>
+
+<p>Build TCP's core idea yourself, in virtual time, so that a run takes milliseconds and gives the same result every time (seeded <code>java.util.Random</code>, the same in both languages, as in L57's simulations). From a blank file:</p>
+<ol>
+  <li><b>The channel.</b> One tick is 1 ms. A message takes 10 ms each way. Each data packet <em>and</em> each ACK is lost with probability <code>loss</code>. The sender may put at most one packet on the wire per tick.</li>
+  <li><b>The receiver</b> keeps <code>expected</code>, the next in-order sequence number. A packet with exactly that number is delivered and <code>expected</code> grows. Anything else is discarded. Every arriving packet is answered with a cumulative ACK carrying <code>expected</code>.</li>
+  <li><b>The sender</b> keeps <code>base</code> (oldest unacknowledged) and <code>next</code> (next to send). It sends while <code>next &lt; base + window</code>. An ACK above <code>base</code> slides <code>base</code> forward and restarts the timer. If the oldest packet stays unacknowledged for 30 ms (the RTO), it goes back to <code>base</code> and resends from there.</li>
+  <li>Stop-and-wait is the same code with <code>window = 1</code>. Transfer 1,000 packets for windows 1, 8 and 32 at 0%, 1%, 5%, 10% and 20% loss. Print packets per second, the number of sends per delivered packet for window 32, and check that every run delivered all 1,000 packets exactly once, in order.</li>
+</ol>
+<pre class="out">loss   packets/s: W=1 (stop-and-wait)   W=8      W=32    sends per packet (W=32)
+   0%                    50       399       980        1.00
+   1%                    48       341       622        1.36
+   5%                    44       222       295        2.56
+  10%                    39       146       178        4.03
+  20%                    28        84        84        8.33
+every run delivered all 1000 packets once, in order</pre>
+<p class="note">Both languages print exactly this. Check your 0% row by hand first. Stop-and-wait sends, waits 10 ms for delivery and 10 ms for the ACK: one packet per 20 ms is 50 per second. A window of 8 fills 8 of the roughly 20 slots in a round trip. A window of 32 is bigger than the path's bandwidth × delay (1 packet/ms × ~20 ms), so it reaches the link's limit of nearly 1,000 per second. That's Part 1's lesson about windows, in numbers.</p>
+<div class="rating-group">
+  <div class="rating" data-id="final-kt" data-label="Final: reliable transfer (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-jv" data-label="Final: reliable transfer (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+</div>
+<details class="solution"><summary>Reference solutions</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · Transfer.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.ArrayDeque
+import java.util.Random
+
+// Reliable transfer over a simulated lossy channel, in virtual time (1 tick = 1 ms).
+// Stop-and-wait is simply a sliding window of size 1.
+const val DELAY = 10   // one-way delay, ms
+const val RTO = 30     // retransmission timeout, ms (a little above the 21 ms round trip)
+const val N = 1000     // packets to deliver
+
+data class Msg(val seq: Int, val arrivesAt: Int)   // data: its sequence number; ACK: the next sequence expected
+
+data class Result(val ms: Int, val sent: Int, val inOrder: Boolean)
+
+fun run(window: Int, loss: Double, seed: Long): Result {
+    val rnd = Random(seed)
+    val toReceiver = ArrayDeque&lt;Msg&gt;()
+    val toSender = ArrayDeque&lt;Msg&gt;()
+    val delivered = mutableListOf&lt;Int&gt;()
+    var base = 0; var next = 0; var timerStart = 0; var sent = 0   // sender: oldest unacked, next new, timer
+    var expected = 0                                               // receiver: next in-order sequence number
+    var now = 0
+    while (base &lt; N) {
+        // 1. Receiver: accept only the next in-order packet; always answer with a cumulative ACK.
+        while (toReceiver.peek()?.arrivesAt == now) {
+            val m = toReceiver.poll()
+            if (m.seq == expected) { delivered += m.seq; expected++ }
+            if (rnd.nextDouble() &gt;= loss) toSender.add(Msg(expected, now + DELAY))  // ACKs get lost too
+        }
+        // 2. Sender: an ACK for something new slides the window and restarts the timer.
+        while (toSender.peek()?.arrivesAt == now) {
+            val ack = toSender.poll().seq
+            if (ack &gt; base) { base = ack; timerStart = now }
+        }
+        // 3. Timeout: go back to the oldest unacknowledged packet and resend from there.
+        if (base &lt; next &amp;&amp; now - timerStart &gt;= RTO) { next = base; timerStart = now }
+        // 4. Send at most one packet per ms, if the window has room.
+        if (next &lt; N &amp;&amp; next &lt; base + window) {
+            if (next == base) timerStart = now
+            if (rnd.nextDouble() &gt;= loss) toReceiver.add(Msg(next, now + DELAY))
+            next++
+            sent++
+        }
+        now++
+    }
+    return Result(now, sent, delivered == List(N) { it })
+}
+
+fun main() {
+    val windows = listOf(1, 8, 32)
+    println("loss   packets/s: W=1 (stop-and-wait)   W=8      W=32    sends per packet (W=32)")
+    var allOk = true
+    for (loss in listOf(0.0, 0.01, 0.05, 0.10, 0.20)) {
+        val results = windows.map { run(it, loss, 42) }
+        allOk = allOk &amp;&amp; results.all { it.inOrder }
+        val rates = results.mapIndexed { i, r -&gt; (if (i == 0) "%22.0f" else "%10.0f").format(N * 1000.0 / r.ms) }
+        println("%4.0f%%".format(loss * 100) + rates.joinToString("") + "%12.2f".format(results.last().sent.toDouble() / N))
+    }
+    println(if (allOk) "every run delivered all 1000 packets once, in order" else "BUG: a run lost or reordered data")
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · Transfer.java</figcaption>
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+
+// Reliable transfer over a simulated lossy channel, in virtual time (1 tick = 1 ms).
+// Stop-and-wait is simply a sliding window of size 1.
+public class Transfer {
+    static final int DELAY = 10;   // one-way delay, ms
+    static final int RTO = 30;     // retransmission timeout, ms (a little above the 21 ms round trip)
+    static final int N = 1000;     // packets to deliver
+
+    record Msg(int seq, int arrivesAt) {}   // data: its sequence number; ACK: the next sequence expected
+
+    record Result(int ms, int sent, boolean inOrder) {}
+
+    static Result run(int window, double loss, long seed) {
+        Random rnd = new Random(seed);
+        ArrayDeque&lt;Msg&gt; toReceiver = new ArrayDeque&lt;&gt;(), toSender = new ArrayDeque&lt;&gt;();
+        List&lt;Integer&gt; delivered = new ArrayList&lt;&gt;();
+        int base = 0, next = 0, timerStart = 0, sent = 0;   // sender: oldest unacked, next new, timer
+        int expected = 0;                                   // receiver: next in-order sequence number
+        int now = 0;
+        while (base &lt; N) {
+            // 1. Receiver: accept only the next in-order packet; always answer with a cumulative ACK.
+            while (!toReceiver.isEmpty() &amp;&amp; toReceiver.peek().arrivesAt() == now) {
+                Msg m = toReceiver.poll();
+                if (m.seq() == expected) { delivered.add(m.seq()); expected++; }
+                if (rnd.nextDouble() &gt;= loss) toSender.add(new Msg(expected, now + DELAY));  // ACKs get lost too
+            }
+            // 2. Sender: an ACK for something new slides the window and restarts the timer.
+            while (!toSender.isEmpty() &amp;&amp; toSender.peek().arrivesAt() == now) {
+                int ack = toSender.poll().seq();
+                if (ack &gt; base) { base = ack; timerStart = now; }
+            }
+            // 3. Timeout: go back to the oldest unacknowledged packet and resend from there.
+            if (base &lt; next &amp;&amp; now - timerStart &gt;= RTO) { next = base; timerStart = now; }
+            // 4. Send at most one packet per ms, if the window has room.
+            if (next &lt; N &amp;&amp; next &lt; base + window) {
+                if (next == base) timerStart = now;
+                if (rnd.nextDouble() &gt;= loss) toReceiver.add(new Msg(next, now + DELAY));
+                next++;
+                sent++;
+            }
+            now++;
+        }
+        boolean inOrder = delivered.size() == N;
+        for (int i = 0; i &lt; delivered.size(); i++) inOrder &amp;= delivered.get(i) == i;
+        return new Result(now, sent, inOrder);
+    }
+
+    public static void main(String[] args) {
+        int[] windows = {1, 8, 32};
+        System.out.println("loss   packets/s: W=1 (stop-and-wait)   W=8      W=32    sends per packet (W=32)");
+        boolean allOk = true;
+        for (double loss : new double[]{0.0, 0.01, 0.05, 0.10, 0.20}) {
+            StringBuilder row = new StringBuilder(String.format("%4.0f%%", loss * 100));
+            Result last = null;
+            for (int w : windows) {
+                last = run(w, loss, 42);
+                allOk &amp;= last.inOrder();
+                row.append(String.format(w == 1 ? "%22.0f" : "%10.0f", N * 1000.0 / last.ms()));
+            }
+            row.append(String.format("%12.2f", (double) last.sent() / N));
+            System.out.println(row);
+        }
+        System.out.println(allOk ? "every run delivered all 1000 packets once, in order" : "BUG: a run lost or reordered data");
+    }
+}</code></pre></figure>
+  </div>
+  <p><b>Reading the table:</b></p>
+  <ul>
+    <li><b>Windows matter most when nothing goes wrong.</b> At 0% loss, window 32 is about 20 times faster than stop-and-wait. Every big transfer on the internet depends on this, and it's why RFC 7323's window scaling exists.</li>
+    <li><b>Loss hurts big windows the most.</b> At 20% loss, windows 8 and 32 are equally slow, and window 32 sent every packet 8.33 times on average. This receiver throws away everything after a gap, so one loss makes the sender resend the whole window (this design is called <dfn>Go-Back-N</dfn>). Real TCP receivers keep out-of-order data, as your Part 1 practice did, and Selective Acknowledgements (<a href="https://www.rfc-editor.org/rfc/rfc2018">RFC 2018</a>) tell the sender exactly which blocks arrived, so only the holes are resent.</li>
+    <li><b>Stop-and-wait degrades gently</b> (50 → 28), because it never has more than one packet to lose. Gentle and slow is still slow.</li>
+    <li>There's no congestion control here: the window is fixed. Adding Part 2's rules, shrinking <code>window</code> on a timeout and growing it per round trip, is a good stretch.</li>
+  </ul>
+  <p><b>Stretch:</b> make the receiver buffer out-of-order packets and the sender resend only the packet whose timer expired (<dfn>selective repeat</dfn>). Rerun the 20% row and compare the sends per packet.</p>
+</details>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p4"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="1">
+  <p class="q">An SSE endpoint (L31) streams events to a phone that has stopped reading. What does the server thread eventually see?</p>
+  <div class="opts"><button>An exception on next write</button><button>A write call that blocks</button><button>Events silently dropped by TCP</button><button>A faster connection to compensate</button></div>
+  <p class="why">The phone's window closes, the server's send buffer fills, and the next blocking <code>write</code> waits: Part 1's backpressure. That's why each connection gets its own cheap virtual thread (L29, L30), and why the server needs a write timeout or a heartbeat to notice dead clients.</p>
+  <ol class="whyopts"><li>A closed window is not an error: TCP may keep it closed for as long as probes are answered.</li><li>Flow control stalls the writer once both buffers are full.</li><li>TCP never drops accepted data. It stops accepting more instead.</li><li>Flow control only ever slows a sender down to the reader's pace.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="3">
+  <p class="q">QUIC runs over UDP (L30), which guarantees neither delivery nor order. How is HTTP/3 still reliable?</p>
+  <div class="opts"><button>UDP is reliable on modern networks</button><button>HTTP/3 resends whole requests on errors</button><button>Browsers retry every failed page load</button><button>QUIC does acknowledgements and retransmission itself</button></div>
+  <p class="why">QUIC re-implements reliability, flow control and congestion control above UDP (RFC 9000, with loss detection in RFC 9002). UDP just carries the packets, and lets QUIC order each stream separately.</p>
+  <ol class="whyopts"><li>UDP still promises nothing (RFC 768). Packets are lost on modern networks too.</li><li>Recovery happens per lost packet inside QUIC, not by repeating HTTP requests.</li><li>Retrying pages would be slow and unsafe for non-idempotent requests (L32). The transport handles loss.</li><li>QUIC numbers its packets, acknowledges them and retransmits lost data, per stream.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="0">
+  <p class="q">Your request/response protocol writes each message as a header write plus a body write. The cleanest fix for Nagle delays?</p>
+  <div class="opts"><button>Send each message in one write</button><button>Make the receive buffer much bigger</button><button>Open a new connection per message</button><button>Lower the retransmission timeout value instead</button></div>
+  <p class="why">One write per message gives Nagle nothing to hold back, and sends fewer packets too (Ex2). <code>TCP_NODELAY</code> is the other standard fix, often used together with it.</p>
+  <ol class="whyopts"><li>Buffer the message and flush once, so no small second segment waits for an ACK.</li><li>The receive buffer controls flow control. Nagle waits for an ACK, not for buffer space.</li><li>New connections add a handshake and a fresh slow start to every message.</li><li>The RTO governs lost packets. Nagle's wait has nothing to do with loss.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>Draw the sender's four zones (acked, in flight, may send, must wait) and say which event moves each edge.</li>
+    <li>Explain the difference between rwnd and cwnd in two sentences: who sets each one, and what it protects.</li>
+    <li>Sketch Reno's sawtooth, marking slow start, a duplicate-ACK loss and a timeout.</li>
+    <li>Write down the write-write-read pattern and the two ways to stop Nagle from delaying it.</li>
+    <li>In one sentence each: what HTTP/2 fixed about HTTP/1.1, and what QUIC fixed about HTTP/2.</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary sources for this elective</b>
+  The TCP specification, <a href="https://www.rfc-editor.org/rfc/rfc9293">RFC 9293</a> (sequence numbers §3.4, windows §3.8.6, Nagle §3.7.4), and <a href="https://www.rfc-editor.org/rfc/rfc5681">RFC 5681, TCP Congestion Control</a>, which is short and readable. Then <a href="https://www.rfc-editor.org/rfc/rfc9113">RFC 9113 (HTTP/2)</a> §1–5 and <a href="https://www.rfc-editor.org/rfc/rfc9000">RFC 9000 (QUIC)</a> §1–2. For a guided tour of the same ground, read Ilya Grigorik's free <a href="https://hpbn.co/building-blocks-of-tcp/"><em>High Performance Browser Networking</em>, "Building Blocks of TCP"</a> and the chapters after it.
+</div>
+
+<p><b>Reference sheet:</b> <a href="../reference/networks-and-web.html">Networks &amp; the Web</a>.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "why does my Linux server show a 40 ms delay when my Mac doesn't?" or "should our gRPC services worry about TCP head-of-line blocking?" are exactly the right kind.</p>
+
+<div class="lesson-nav">
+  <a href="0031-http.html">← L31 · HTTP</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-bash.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

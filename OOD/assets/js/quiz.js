@@ -1,26 +1,71 @@
 /**
- * Senior OOD Quiz Engine
- * Powers interactive multiple-choice quizzes with in-depth senior architectural rationales
+ * Senior OOD Quiz Engine (2027 /teach Edition)
+ * Powers diagnostic multiple-choice quizzes with reset support, live score tracking,
+ * localStorage persistence, and full 4-option architectural rationales.
  */
 
 class QuizEngine {
   constructor(config) {
     this.containerId = config.containerId || 'quizContainer';
     this.storageKey = config.storageKey || 'ood-quiz-state';
+    this.progressKey = `ood-progress-quiz:${this.storageKey}`;
     this.questions = config.questions || [];
     this.container = document.getElementById(this.containerId);
     this.answersState = JSON.parse(localStorage.getItem(this.storageKey) || '{}');
-    
+
     this.init();
   }
 
   init() {
     if (!this.container) return;
+    this.syncProgress();
     this.render();
+  }
+
+  getStats() {
+    let answered = 0;
+    let correct = 0;
+    this.questions.forEach((q, idx) => {
+      if (this.answersState[idx] !== undefined) {
+        answered++;
+        if (this.answersState[idx] === q.correctIndex) correct++;
+      }
+    });
+    return { answered, correct, total: this.questions.length };
+  }
+
+  syncProgress() {
+    const stats = this.getStats();
+    if (stats.answered > 0) {
+      localStorage.setItem(this.progressKey, JSON.stringify(stats));
+    } else {
+      localStorage.removeItem(this.progressKey);
+    }
+    window.dispatchEvent(new CustomEvent('ood:progress-updated'));
   }
 
   render() {
     this.container.innerHTML = '';
+    const stats = this.getStats();
+
+    // Top Quiz Toolbar (Score + Reset Quiz button for spaced retrieval)
+    const toolbar = document.createElement('div');
+    toolbar.className = 'quiz-toolbar';
+    toolbar.innerHTML = `
+      <div class="quiz-score-pill ${stats.answered === stats.total && stats.total > 0 ? (stats.correct === stats.total ? 'score-perfect' : 'score-complete') : ''}">
+        ${stats.answered === 0
+          ? `0 / ${stats.total} Answered • Select an option to reveal full rationales`
+          : `Score: ${stats.correct} / ${stats.total} Correct (${stats.answered}/${stats.total} answered)`}
+      </div>
+      <button type="button" class="btn-secondary quiz-reset-btn" ${stats.answered === 0 ? 'disabled style="opacity:0.45;cursor:not-allowed;"' : ''}>
+        ↻ Reset Quiz
+      </button>
+    `;
+    const resetBtn = toolbar.querySelector('.quiz-reset-btn');
+    resetBtn.addEventListener('click', () => {
+      if (stats.answered > 0) this.reset();
+    });
+    this.container.appendChild(toolbar);
 
     this.questions.forEach((q, qIndex) => {
       const card = document.createElement('div');
@@ -52,18 +97,12 @@ class QuizEngine {
         optionLabel.id = `q${qIndex}-opt${optIndex}`;
 
         const isChecked = savedSelection === optIndex;
-        let optionClass = '';
-
         if (isAnswered) {
           if (optIndex === q.correctIndex) {
-            optionClass = 'correct';
-          } else if (isChecked && optIndex !== q.correctIndex) {
-            optionClass = 'wrong';
+            optionLabel.classList.add('correct');
+          } else if (isChecked) {
+            optionLabel.classList.add('wrong');
           }
-        }
-
-        if (optionClass) {
-          optionLabel.classList.add(optionClass);
         }
 
         optionLabel.innerHTML = `
@@ -74,7 +113,8 @@ class QuizEngine {
         `;
 
         if (!isAnswered) {
-          optionLabel.addEventListener('click', () => {
+          optionLabel.addEventListener('click', (e) => {
+            e.preventDefault();
             this.handleSelection(qIndex, optIndex);
           });
         }
@@ -84,14 +124,12 @@ class QuizEngine {
 
       card.appendChild(optionsGroup);
 
-      // Feedback block
       const feedback = document.createElement('div');
       feedback.id = `feedback-${qIndex}`;
       feedback.className = `quiz-feedback ${isAnswered ? 'show' : ''} ${isAnswered && savedSelection === q.correctIndex ? 'feedback-correct' : 'feedback-wrong'}`;
 
       if (isAnswered) {
-        const isCorrect = savedSelection === q.correctIndex;
-        feedback.innerHTML = this.buildFeedbackHTML(q, isCorrect, savedSelection);
+        feedback.innerHTML = this.buildFeedbackHTML(q, savedSelection === q.correctIndex);
       }
 
       card.appendChild(feedback);
@@ -102,28 +140,27 @@ class QuizEngine {
   handleSelection(qIndex, optIndex) {
     this.answersState[qIndex] = optIndex;
     localStorage.setItem(this.storageKey, JSON.stringify(this.answersState));
+    this.syncProgress();
     this.render();
   }
 
-  buildFeedbackHTML(q, isCorrect, userChoice) {
+  buildFeedbackHTML(q, isCorrect) {
     let breakdownHTML = '<div class="feedback-breakdown"><dl>';
-    
     q.options.forEach((opt, i) => {
       const letter = String.fromCharCode(65 + i);
       const isThisCorrect = i === q.correctIndex;
       breakdownHTML += `
         <dt style="color: ${isThisCorrect ? 'var(--accent-emerald)' : 'var(--accent-rose)'};">
-          Option ${letter}: ${isThisCorrect ? '✓ Correct Choice' : '✕ Flawed / Suboptimal'}
+          Option ${letter}: ${isThisCorrect ? '✓ Senior Choice' : '✕ Architectural Flaw'}
         </dt>
         <dd>${opt.rationale}</dd>
       `;
     });
-    
     breakdownHTML += '</dl></div>';
 
     return `
       <div>
-        <strong>${isCorrect ? '✅ Well done! Exact Senior Architectural assessment.' : '❌ Not quite. Watch out for subtle production traps.'}</strong>
+        <strong>${isCorrect ? '✅ Spot-on Senior/Staff judgment.' : '❌ Watch out — examine the trade-off breakdown below.'}</strong>
         <p style="margin-top: 6px;">${q.explanation}</p>
       </div>
       ${breakdownHTML}
@@ -133,6 +170,7 @@ class QuizEngine {
   reset() {
     this.answersState = {};
     localStorage.removeItem(this.storageKey);
+    this.syncProgress();
     this.render();
   }
 }

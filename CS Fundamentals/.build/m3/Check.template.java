@@ -219,7 +219,9 @@ public class Check {
             Profile, don't guess. Record a flight recording of one run:
               LOGREPORT_OPTS="-XX:StartFlightRecording=filename=rec.jfr,settings=profile" \\
                 build/install/logreport/bin/logreport <the large log>
-              jfr view hot-methods rec.jfr     (or open rec.jfr in IntelliJ: Run > Open Profiler Snapshot)
+              jfr view hot-methods rec.jfr
+              jfr print --stack-depth 10 --events jdk.ExecutionSample rec.jfr | head -40   (who calls it?)
+            or open rec.jfr in IntelliJ (Profiler tool window, Open Snapshot), as in L24.
             Fix the frame at the top, re-measure, and repeat. The large log is in""" + " "
             + "<java.io.tmpdir>/m3-clinic, or make it with: java tools/LogGen.java --out large.log";
 
@@ -227,7 +229,8 @@ public class Check {
             Hint: something keeps every line or every request alive: a list of all lines, a list of all
             records, or a cache that never forgets. Find it with a heap dump:
               LOGREPORT_OPTS="-XX:+HeapDumpOnOutOfMemoryError" JAVA_OPTS=-Xmx64m build/install/logreport/bin/logreport <large log>
-            then open the .hprof file in IntelliJ and sort by retained size.""";
+            then open the .hprof file in IntelliJ (Profiler tool window, Open Snapshot) or Eclipse MAT and look
+            at what retains the most memory, as in L24. Delete the .hprof afterwards: it is as big as the heap.""";
 
     // ---------------------------------------------------------------- baseline
 

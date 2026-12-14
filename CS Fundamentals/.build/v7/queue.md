@@ -62,6 +62,25 @@ STARTED X2 a35b53627ce7d416f
 STARTED X3 a8dc938070441cab9
 STARTED X4 a50b6b18d72890b4b
 STARTED X5 a2089138ebc19d13d
-PENDING: electives X6–X14
-DONE: B11 B3 B4 B2 B1 B10 B6 B8
+STARTED X6 abb1f2cca3f766969
+STARTED X7 a6e5580e45ad01264
+STARTED X8 ae21db31ced4aa29f
+STARTED X9 a4ce7ee70ed95bea3
+STARTED X10 a6380ae4406caf97c
+STARTED X11 af4977836916936b5
+STARTED X12 aa11a66391e608c85
+STARTED X13 a99e862fd96d5ff8b
+STARTED X14 a0abc989513dd23f7
+PENDING: (all builders started)
+DONE: B11 B3 B4 B2 B1 B10 B6 B8 B5 B7 B9 P1 P4 P2 N1 B12 N2 P5 P6 P3 P7 X1 X7 X3 X10 X11 X6 X4 X5 X2 X8 X9 X14 X12 X13
+ALL BUILDERS DONE 2026-12-12
 - 2026-11-21: all 18 (wave 1 + 2a) paused by weekly limit; resumed 2026-11-25 via SendMessage.
+- 2026-11-26: weekly limit hit again (18 running: B5 B7 B9 B12 N1 N2 P1–P7 X1–X5); resumed 2026-12-06.
+- 2026-12-07: weekly limit hit (18 running); resumed after reset.
+- 2026-12-08: weekly limit hit (18 running: P3 P5 P6 P3 P7 X1 X7 X3 X10 X11 X6 X4 X5 X2 X8 X9 X14 X12 X13
+ALL BUILDERS DONE 2026-12-12 P7 X1 X7 X3 X10 X11 X6 X4 X5 X2 X8 X9 X14 X12 X13
+ALL BUILDERS DONE 2026-12-12–X14); resets 2026-12-14 10:00 CT — resume all via SendMessage then.
+- 2026-12-11: USER ASKED TO SAVE CREDITS → throttle to ~3 agents at a time, nearly-done first. Running: P3 (final report), P7, X3 (E05).
+  Paused (resume one at a time as slots free): X7 (E14 left), X1 (E08 near end), X11 (E20 final done; practices/template; then E21), X10, X6, X4, X14, X9, X8, X2 (E04), X5 (E10), X12, X13.
+  After builders: integration, then check #2 reviews (keep small: one reviewer per several pages), then check #3.
+- 2026-12-12: INTEGRATION agent started: INT a7fe6c33ea6797bdd (sheets, glossary.html new, ai-and-ml.html new, roadmap parts/stats, going-deeper pointers, cleanup). X13 (E24/E25) still running.

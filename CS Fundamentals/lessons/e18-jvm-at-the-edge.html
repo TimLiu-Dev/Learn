@@ -1,0 +1,1864 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E18 · The JVM at the Edge</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .vs th code { text-transform: none; letter-spacing: 0; }
+</style>
+</head>
+<body data-lesson="e18">
+<main>
+
+<div class="kicker">Elective E18 · Operating systems &amp; runtime · take after L24 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>The JVM at the Edge</h1>
+<p class="subtitle">Three places where the JVM meets the machine underneath it: memory the garbage collector never sees, CPU instructions that work on several numbers at once, and the first few hundred milliseconds of a program's life.</p>
+
+<p class="note">This elective is optional, and no core lesson depends on it. It assumes L22 (memory and caches), L23 (bytecode, the JIT and the AOT cache) and L24 (GC, JMH, JVM memory in containers), plus L48's bit tricks.</p>
+
+<div class="lesson-meta">
+  <span><b>~85–100 min</b> · warm-up + 3 parts + final</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  You'll call a C function from Kotlin and Java with no C code of your own, build a ring buffer in memory the garbage collector never touches and free it at an exact line, make the CPU add four numbers per instruction, and cut a small service's startup roughly in half with one training run. You'll also catch a real JDK bug that runs yesterday's code.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · Foreign memory and foreign functions</a><span class="t">20 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · SIMD with the Vector API</a><span class="t">18 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · Startup: CDS, the AOT cache, Native Image</a><span class="t">17 min</span></li>
+  <li data-part="p4"><a href="#p4">Final exercise: an off-heap ring buffer</a><span class="t">20 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e18/</code>. Every output here is a real run on JDK 26.0.1 and Kotlin 2.4.20, on an Apple M5 Max (macOS, AArch64). Timings are mine; yours will differ. The in-page practices run on the Kotlin Playground, which is Java 17, so they're honest models of the real APIs. The IntelliJ exercises use the real thing.</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L22, L23, L24 and L48</h2><span class="t">~5 min</span></div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="2">
+  <p class="q">L24: a JVM in a container with a 1 GB limit is killed, yet the heap never passed 600 MB. What else counts?</p>
+  <div class="opts"><button>Nothing else; the limit is wrong</button><button>Only the class files on disk</button><button>Native memory outside the heap too</button><button>Only other processes in the container</button></div>
+  <p class="why">The container limit counts the whole process (<a href="0024-garbage-collection-and-profiling.html">L24</a>): heap plus metaspace, thread stacks, code cache, GC structures and direct buffers. Part 1 adds memory you allocate off-heap yourself.</p>
+  <ol class="whyopts"><li>The limit is real. The process uses more than the heap.</li><li>Class files on disk don't count. Loaded class metadata does, in metaspace.</li><li>Every byte the process maps counts, heap or not.</li><li>Other processes have their own memory. The JVM alone can exceed the limit.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="0">
+  <p class="q">L23: what does a Leyden AOT cache save from the training run?</p>
+  <div class="opts"><button>The classes, already loaded and linked</button><button>A native executable without the JVM</button><button>The program's output, saved for replaying</button><button>Compiled machine code for every method</button></div>
+  <p class="why">JEP 483 stores "the loaded and linked forms of all classes" seen in a training run; JEP 515 adds method profiles (<a href="0023-inside-the-jvm.html">L23</a>). The JVM still runs, and still JIT-compiles.</p>
+  <ol class="whyopts"><li>Later runs start with those classes ready, skipping the parsing and linking work.</li><li>That's GraalVM Native Image. The AOT cache keeps the normal JVM.</li><li>It caches the JVM's work, not your program's results. Output is computed fresh.</li><li>JDK 26's cache holds profiles, not compiled code, so the JIT still compiles.</li></ol>
+</div>
+<div class="quiz" data-id="w-3" data-group="Warm-up" data-answer="3">
+  <p class="q">L48: <code>align</code> is a power of two. Which expression is <code>true</code> exactly when <code>n</code> is a multiple of <code>align</code>?</p>
+  <div class="opts"><button><code>(n | (align - 1)) == 0</code></button><button><code>(n ^ align) == 0</code></button><button><code>(n &amp; align) == 0</code></button><button><code>(n &amp; (align - 1)) == 0</code></button></div>
+  <p class="why"><code>align - 1</code> is a mask of the low bits (<a href="0048-maths-for-computer-science.html">L48</a>). A multiple of a power of two has all of them clear. Part 1 uses this to place values at aligned addresses.</p>
+  <ol class="whyopts"><li>OR sets bits. It's zero only when <code>n</code> is 0 and <code>align</code> is 1.</li><li>XOR is zero only when <code>n == align</code>, not for other multiples.</li><li>That tests one bit only. With <code>align</code> 16, <code>8 &amp; 16</code> is 0, yet 8 isn't a multiple of 16.</li><li>The low bits below <code>align</code> must all be zero, and the mask selects exactly them.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>Foreign memory and foreign functions</h2><span class="t">~20 min</span></div>
+
+<p>Most of the time the JVM is a sealed room: objects live on the heap, the GC moves and frees them, and you never see an address. Sometimes you need a door. A database engine wants a 10 GB cache that the GC shouldn't scan. A game wants to call a physics library written in C. An image codec, a compression library, SQLite itself (whose JDBC driver you met in L34) are all C code. For thirty years the door was the <dfn>Java Native Interface</dfn> (JNI).</p>
+
+<h3>The old door: JNI</h3>
+<p>To call C's <code>strlen</code> with JNI you write three things: a Java <code>native</code> method, a C header generated from it, and a C function with a mangled name that converts Java's string to C's. Then you compile the C for every platform you ship to.</p>
+<figure class="java"><figcaption>JAVA · JniStrlen.java</figcaption>
+<pre><code class="language-java">public class JniStrlen {
+    static { System.loadLibrary("jnistrlen"); }   // finds libjnistrlen.dylib on java.library.path
+
+    static native long strlen(String s);          // body is in C
+
+    public static void main(String[] args) {
+        System.out.println("strlen(\"Hello\") = " + strlen("Hello"));
+    }
+}</code></pre></figure>
+<figure><figcaption>C · jnistrlen.c (the header JniStrlen.h comes from <code>javac -h</code>)</figcaption>
+<pre><code class="language-none">#include &lt;jni.h&gt;
+#include &lt;string.h&gt;
+#include "JniStrlen.h"   /* generated by javac -h */
+
+JNIEXPORT jlong JNICALL Java_JniStrlen_strlen(JNIEnv *env, jclass cls, jstring s) {
+    const char *utf = (*env)-&gt;GetStringUTFChars(env, s, NULL);   /* copy out of the heap */
+    if (utf == NULL) return -1;                                   /* OutOfMemoryError pending */
+    jlong n = (jlong) strlen(utf);
+    (*env)-&gt;ReleaseStringUTFChars(env, s, utf);                   /* forget this: a leak */
+    return n;
+}</code></pre></figure>
+<pre class="term"><span class="p">$ </span>javac -h . JniStrlen.java
+<span class="p">$ </span>clang -shared -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/darwin" -o libjnistrlen.dylib jnistrlen.c
+<span class="p">$ </span>java -Djava.library.path=. JniStrlen
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::loadLibrary has been called by JniStrlen in an unnamed module (file:/…/jni/)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+strlen("Hello") = 5</pre>
+<p>It works, and it shows why people avoided it. The JEP that replaced it lists the pain: "JNI involves several tedious artifacts: a Java API (<code>native</code> methods), a C header file derived from the Java API, and a C implementation that calls the native library of interest. Java developers must work across multiple toolchains to keep platform-dependent artifacts in sync" (<a href="https://openjdk.org/jeps/454">JEP 454</a>). And the C side can do anything: JEP 472 warns that "Calling native code can lead to arbitrary undefined behavior, including JVM crashes. Such problems cannot be prevented by the Java runtime, nor do they provoke exceptions for Java code to catch" (<a href="https://openjdk.org/jeps/472">JEP 472</a>). Ignore the four warnings for now; they're the end of this part.</p>
+
+<h3>The new door: the FFM API</h3>
+<p>The <dfn>Foreign Function &amp; Memory API</dfn> (FFM, package <code>java.lang.foreign</code>) has been final since JDK 22. Its stated aim is to let "Java programs to call native libraries and process native data without the brittleness and danger of JNI", in "a concise, readable, and pure-Java API" (<a href="https://openjdk.org/jeps/454">JEP 454</a>). It has two halves. The memory half first.</p>
+<p>Before FFM, off-heap memory meant <code>ByteBuffer.allocateDirect</code>, which JEP 454 is blunt about: a region is "limited to two gigabytes", and "the memory which backs a direct byte buffer is deallocated only when the buffer object is garbage collected, which developers cannot control." FFM replaces it with two types. A <dfn>MemorySegment</dfn> is a bounded region of memory, on or off the heap. An <dfn>Arena</dfn> owns segments and decides when their memory is freed:</p>
+<table class="vs">
+  <tr><th>Arena</th><th>Freed when</th><th>Closeable?</th><th>Threads</th></tr>
+  <tr><td><code>Arena.global()</code></td><td>never</td><td>no</td><td>any</td></tr>
+  <tr><td><code>Arena.ofAuto()</code></td><td>some time after it's unreachable (the GC decides)</td><td>no</td><td>any</td></tr>
+  <tr><td><code>Arena.ofConfined()</code></td><td>at <code>close()</code></td><td>yes</td><td>only the one that created it</td></tr>
+  <tr><td><code>Arena.ofShared()</code></td><td>at <code>close()</code></td><td>yes</td><td>any</td></tr>
+</table>
+<p>That's the table in the <a href="https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/lang/foreign/Arena.html">Arena Javadoc</a>, which puts the guarantee plainly: when a confined arena is closed, "all the memory segments allocated by the arena can no longer be accessed, and their regions of memory are deallocated". Here's 4,000 bytes of off-heap <code>int</code>s, freed at an exact line:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · OffHeap.kt</figcaption>
+<pre><code class="language-kotlin">import java.lang.foreign.Arena
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.ValueLayout.JAVA_INT
+
+fun main() {
+    val leaked: MemorySegment
+    Arena.ofConfined().use { arena -&gt;
+        // 1,000 ints = 4,000 bytes outside the Java heap
+        val ints = arena.allocate(JAVA_INT, 1_000)
+        for (i in 0 until 1_000) ints.setAtIndex(JAVA_INT, i.toLong(), i * i)
+        println("bytes: ${ints.byteSize()}")
+        println("ints[999]: ${ints.getAtIndex(JAVA_INT, 999)}")
+        try {
+            ints.getAtIndex(JAVA_INT, 1_000)                   // one past the end
+        } catch (e: IndexOutOfBoundsException) {
+            println("out of bounds: ${e.javaClass.simpleName}")
+        }
+        leaked = ints
+    }   // use { } calls close(): the 4,000 bytes are freed here
+    println("alive after close? ${leaked.scope().isAlive}")
+    try {
+        leaked.getAtIndex(JAVA_INT, 0)
+    } catch (e: IllegalStateException) {
+        println("use after free: ${e.message}")
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · OffHeap.java</figcaption>
+<pre><code class="language-java">import java.lang.foreign.*;
+
+public class OffHeap {
+    public static void main(String[] args) {
+        MemorySegment leaked;
+        try (Arena arena = Arena.ofConfined()) {
+            // 1,000 ints = 4,000 bytes outside the Java heap
+            MemorySegment ints = arena.allocate(ValueLayout.JAVA_INT, 1_000);
+            for (int i = 0; i &lt; 1_000; i++) {
+                ints.setAtIndex(ValueLayout.JAVA_INT, i, i * i);
+            }
+            System.out.println("bytes: " + ints.byteSize());
+            System.out.println("ints[999]: " + ints.getAtIndex(ValueLayout.JAVA_INT, 999));
+            try {
+                ints.getAtIndex(ValueLayout.JAVA_INT, 1_000);   // one past the end
+            } catch (IndexOutOfBoundsException e) {
+                System.out.println("out of bounds: " + e.getClass().getSimpleName());
+            }
+            leaked = ints;
+        }   // arena.close(): the 4,000 bytes are freed here, not "some time later"
+        System.out.println("alive after close? " + leaked.scope().isAlive());
+        try {
+            leaked.getAtIndex(ValueLayout.JAVA_INT, 0);
+        } catch (IllegalStateException e) {
+            System.out.println("use after free: " + e.getMessage());
+        }
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">bytes: 4000
+ints[999]: 998001
+out of bounds: IndexOutOfBoundsException
+alive after close? false
+use after free: Already closed</pre>
+<p>Look at what C would have done with the last two accesses: read four bytes of whatever lies past the end, and read freed memory that may already belong to someone else. FFM turns both into exceptions, because every access checks the segment's bounds <em>and</em> whether its arena is still alive. JEP 454's goal: "no use-after-free bugs, even when memory is allocated and deallocated across multiple threads." Memory from <code>allocate</code> is zeroed and aligned to its layout (4 bytes for <code>JAVA_INT</code>), which is Part 1's practice.</p>
+
+<h3>Calling C: strlen with no C code</h3>
+<p>The function half. A <dfn>Linker</dfn> knows the platform's calling convention (its ABI). You find a function's address with a <dfn>symbol lookup</dfn>, describe its C signature with a <code>FunctionDescriptor</code>, and get back a <code>MethodHandle</code> to call. The C standard library is already loaded into every JVM, so the linker's <code>defaultLookup()</code> finds <code>strlen</code> there. This is almost word for word the example in the <a href="https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/lang/foreign/Linker.html">Linker Javadoc</a>:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Strlen.kt</figcaption>
+<pre><code class="language-kotlin">import java.lang.foreign.Arena
+import java.lang.foreign.FunctionDescriptor
+import java.lang.foreign.Linker
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.ValueLayout.ADDRESS
+import java.lang.foreign.ValueLayout.JAVA_LONG
+
+fun main() {
+    val linker = Linker.nativeLinker()
+    // size_t strlen(const char *s);  size_t is 64 bits here, so JAVA_LONG
+    val strlen = linker.downcallHandle(
+        linker.defaultLookup().findOrThrow("strlen"),
+        FunctionDescriptor.of(JAVA_LONG, ADDRESS))
+
+    Arena.ofConfined().use { arena -&gt;
+        for (s in listOf("Hello", "naïve", "日本")) {
+            val cString: MemorySegment = arena.allocateFrom(s)   // UTF-8 bytes + '\0'
+            val n = strlen.invokeExact(cString) as Long
+            println("strlen(\"$s\") = $n   (Kotlin length ${s.length})")
+        }
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Strlen.java</figcaption>
+<pre><code class="language-java">import java.lang.foreign.*;
+import java.lang.invoke.MethodHandle;
+
+public class Strlen {
+    public static void main(String[] args) throws Throwable {
+        Linker linker = Linker.nativeLinker();
+        // size_t strlen(const char *s);  size_t is 64 bits here, so JAVA_LONG
+        MethodHandle strlen = linker.downcallHandle(
+            linker.defaultLookup().findOrThrow("strlen"),
+            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+
+        try (Arena arena = Arena.ofConfined()) {
+            for (String s : new String[] {"Hello", "naïve", "日本"}) {
+                MemorySegment cString = arena.allocateFrom(s);   // UTF-8 bytes + '\0'
+                long n = (long) strlen.invokeExact(cString);
+                System.out.println("strlen(\"" + s + "\") = " + n + "   (Java length " + s.length() + ")");
+            }
+        }
+    }
+}</code></pre></figure>
+</div>
+<pre class="err">WARNING: A restricted method in java.lang.foreign.Linker has been called
+WARNING: java.lang.foreign.Linker::downcallHandle has been called by Strlen in an unnamed module (file:/…/e18/Strlen.java)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+</pre>
+<pre class="out">strlen("Hello") = 5   (Java length 5)
+strlen("naïve") = 6   (Java length 5)
+strlen("日本") = 6   (Java length 2)</pre>
+<p>Two lessons in three lines. <code>allocateFrom(String)</code> writes the string as UTF-8 bytes plus a terminating zero, the way C expects, so <code>strlen</code> counts <em>bytes</em>: "ï" is two of them and each Japanese character three. Java's <code>length()</code> counts UTF-16 units (L2). And <code>size_t</code>, C's type for sizes, is 64 bits on this platform, so the descriptor says <code>JAVA_LONG</code>. Get a type wrong and the call misbehaves. FFM can check that your Java call matches your descriptor, but it can't check that your descriptor matches the C header. For big libraries, the <a href="https://github.com/openjdk/jextract">jextract</a> tool "mechanically generates Java bindings from native library headers" so you don't write descriptors by hand.</p>
+
+<h3>Restricted methods and the native-access warning</h3>
+<p>Both programs warned at startup. Since JDK 24, loading a native library with JNI and creating a downcall handle with FFM are both <dfn>restricted</dfn>: they work, but the JVM warns, to "prepare the Java ecosystem for a future release that disallows interoperation with native code by default" (<a href="https://openjdk.org/jeps/472">JEP 472</a>, delivered in JDK 24). The JVM won't decide for you that native code is fine; the application's owner must say so, by enabling it for the code that needs it:</p>
+<pre class="term"><span class="p">$ </span>java --enable-native-access=ALL-UNNAMED Strlen.java
+strlen("Hello") = 5   (Java length 5)
+strlen("naïve") = 6   (Java length 5)
+strlen("日本") = 6   (Java length 2)
+<span class="p">$ </span>java --illegal-native-access=deny Strlen.java       <span class="c"># the future default, today</span>
+Exception in thread "main" java.lang.IllegalCallerException: Illegal native access from an unnamed module (file:/…/e18/Strlen.java)
+	at java.base/java.lang.Module.ensureNativeAccess(Module.java:311)
+	…
+	at java.base/jdk.internal.foreign.abi.AbstractLinker.downcallHandle(AbstractLinker.java:95)</pre>
+<p><code>ALL-UNNAMED</code> means "code on the class path"; a modular app names its module instead. An executable jar can carry the <code>Enable-Native-Access</code> manifest attribute instead of the flag (JEP 454). L34's <code>sqlite-jdbc</code> needed exactly this flag, because its driver loads a C library through JNI. JEP 472 also adds <code>jnativescan</code>, a JDK tool that "statically scans code" and reports which jars use restricted methods.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> Little here; it's the same API. <code>Arena</code> is <code>AutoCloseable</code>, so Kotlin's <code>use { }</code> plays Java's try-with-resources, and the compiler even lets you assign a <code>val</code> inside it, because <code>use</code> promises to run its block exactly once. One trap: <code>MethodHandle.invokeExact</code> takes its type from the call site. Java's <code>(long)</code> cast and Kotlin's <code>as Long</code> both tell the compiler the return type. Drop the Kotlin cast and the call is typed as returning <code>Any</code>, which doesn't match the handle:
+<pre class="err">Exception in thread "main" java.lang.invoke.WrongMethodTypeException: handle's method type ()int but found ()Object</pre>
+</div>
+
+<p class="note">Bridge: on Android, JNI is still how Java and Kotlin reach C and C++: it "defines a way for the bytecode that Android compiles from managed code (written in the Java or Kotlin programming languages) to interact with native code" (<a href="https://developer.android.com/ndk/guides/jni-tips">Android NDK: JNI tips</a>), so the JNI half above is the version you'd meet there. On a Spring Boot server, FFM is how a library would call a native codec or engine without shipping C glue.</p>
+
+<div class="exercise">
+  <div class="label">Exercise: your own downcall</div>
+  <ol>
+    <li>Type <code>OffHeap</code> from a blank file in one language. Before running, predict the four lines after <code>bytes:</code>.</li>
+    <li>Call C's <code>pid_t getpid(void)</code> with FFM in both languages and print it next to <code>ProcessHandle.current().pid()</code>. <code>pid_t</code> is a 32-bit <code>int</code> on macOS and Linux.</li>
+    <li>Run it without and with <code>--enable-native-access=ALL-UNNAMED</code>, then with <code>--illegal-native-access=deny</code>. Which line of your code throws?</li>
+  </ol>
+  <details class="solution"><summary>Solution</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · GetPid.kt</figcaption>
+<pre><code class="language-kotlin">import java.lang.foreign.FunctionDescriptor
+import java.lang.foreign.Linker
+import java.lang.foreign.ValueLayout.JAVA_INT
+
+fun main() {
+    val linker = Linker.nativeLinker()
+    // pid_t getpid(void);  pid_t is a 32-bit int on macOS and Linux
+    val getpid = linker.downcallHandle(
+        linker.defaultLookup().findOrThrow("getpid"),
+        FunctionDescriptor.of(JAVA_INT))
+    val pid = getpid.invokeExact() as Int
+    println("getpid() = $pid, ProcessHandle says ${ProcessHandle.current().pid()}")
+}</code></pre></figure>
+      <figure class="java"><figcaption>JAVA · GetPid.java</figcaption>
+<pre><code class="language-java">import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+
+public class GetPid {
+    public static void main(String[] args) throws Throwable {
+        Linker linker = Linker.nativeLinker();
+        // pid_t getpid(void);  pid_t is a 32-bit int on macOS and Linux
+        MethodHandle getpid = linker.downcallHandle(
+            linker.defaultLookup().findOrThrow("getpid"),
+            FunctionDescriptor.of(ValueLayout.JAVA_INT));
+        int pid = (int) getpid.invokeExact();
+        System.out.println("getpid() = " + pid + ", ProcessHandle says " + ProcessHandle.current().pid());
+    }
+}</code></pre></figure>
+    </div>
+<pre class="out">getpid() = 97707, ProcessHandle says 97707</pre>
+    <p>A function with no parameters has a descriptor with only a return layout. With <code>deny</code>, <code>downcallHandle</code> throws <code>IllegalCallerException</code>: creating the handle is the restricted step, not calling it.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p1">
+  <div class="label">Practice · Model an arena: alignment, bounds and lifetime</div>
+<p>The Playground runs Java 17, so this is an honest in-memory model of what <code>Arena</code> and <code>MemorySegment</code> check for you. <code>ModelArena</code> hands out slices of one block, like <code>SegmentAllocator.slicingAllocator</code>.</p>
+<ul>
+  <li><code>alignUp(n, align)</code>: round <code>n</code> up to a multiple of <code>align</code>, a power of two (L48's mask trick).</li>
+  <li><code>allocate(size, align)</code>: place the slice at the next aligned offset. Refuse an alignment that isn't a power of two, and refuse to allocate once closed.</li>
+  <li><code>checkAccess(seg, offset, width)</code>: <code>IllegalStateException("Already closed")</code> after close, <code>IndexOutOfBoundsException</code> outside the slice. <code>close()</code> twice is an error too.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">class Seg(val offset: Long, val size: Long)
+
+class ModelArena {
+    var used = 0L          // bytes handed out so far, including alignment padding
+        private set
+    var alive = true
+        private set
+
+    fun alignUp(n: Long, align: Long): Long = TODO("round n up to a multiple of align (a power of two)")
+
+    fun allocate(size: Long, align: Long): Seg = TODO("check, align, slice, bump used")
+
+    fun checkAccess(seg: Seg, offset: Long, width: Long) {
+        TODO("closed? out of the slice?")
+    }
+
+    fun close() {
+        TODO("a second close is an error")
+    }
+}</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.*
+import org.junit.Test
+
+class ArenaModelTest {
+    @Test fun `alignUp rounds up to the next multiple and leaves aligned values alone`() {
+        val a = ModelArena()
+        assertEquals("alignUp(5, 8)", 8L, a.alignUp(5, 8))
+        assertEquals("alignUp(16, 8)", 16L, a.alignUp(16, 8))
+        assertEquals("alignUp(0, 4)", 0L, a.alignUp(0, 4))
+        assertEquals("alignUp(17, 16)", 32L, a.alignUp(17, 16))
+    }
+
+    @Test fun `a long after one byte is padded to offset 8`() {
+        val a = ModelArena()
+        val b = a.allocate(1, 1)
+        val l = a.allocate(8, 8)
+        assertEquals(0L, b.offset)
+        assertEquals("the long must start on an 8-byte boundary", 8L, l.offset)
+        assertEquals("1 byte + 7 padding + 8", 16L, a.used)
+    }
+
+    @Test fun `an alignment that is not a power of two is refused`() {
+        assertThrows(IllegalArgumentException::class.java) { ModelArena().allocate(4, 6) }
+    }
+
+    @Test fun `access must stay inside the slice`() {
+        val a = ModelArena()
+        val s = a.allocate(8, 4)
+        a.checkAccess(s, 4, 4)                                  // the last int: fine
+        assertThrows("4 bytes at offset 7 end at 11 &gt; 8", IndexOutOfBoundsException::class.java) { a.checkAccess(s, 7, 4) }
+        assertThrows(IndexOutOfBoundsException::class.java) { a.checkAccess(s, -1, 1) }
+    }
+
+    @Test fun `after close every access and allocation fails`() {
+        val a = ModelArena()
+        val s = a.allocate(8, 4)
+        a.close()
+        assertFalse(a.alive)
+        val e = assertThrows(IllegalStateException::class.java) { a.checkAccess(s, 0, 4) }
+        assertEquals("Already closed", e.message)
+        assertThrows(IllegalStateException::class.java) { a.allocate(4, 4) }
+    }
+
+    @Test fun `closing twice is an error`() {
+        val a = ModelArena()
+        a.close()
+        assertThrows(IllegalStateException::class.java) { a.close() }
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.Objects;
+
+public class Practice {
+    record Seg(long offset, long size) { }
+
+    static class ModelArena {
+        private long used = 0;         // bytes handed out so far, including alignment padding
+        private boolean alive = true;
+
+        long used() { return used; }
+        boolean alive() { return alive; }
+
+        long alignUp(long n, long align) {
+            throw new UnsupportedOperationException("TODO: round n up to a multiple of align (a power of two)");
+        }
+
+        Seg allocate(long size, long align) {
+            throw new UnsupportedOperationException("TODO: check, align, slice, bump used");
+        }
+
+        void checkAccess(Seg seg, long offset, long width) {
+            throw new UnsupportedOperationException("TODO: closed? out of the slice?");
+        }
+
+        void close() {
+            throw new UnsupportedOperationException("TODO: a second close is an error");
+        }
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("alignUp(5, 8)", 8L, () -&gt; new ModelArena().alignUp(5, 8));
+        check("alignUp(16, 8)", 16L, () -&gt; new ModelArena().alignUp(16, 8));
+        check("alignUp(17, 16)", 32L, () -&gt; new ModelArena().alignUp(17, 16));
+        check("a long after one byte starts at offset 8", 8L, () -&gt; {
+            var a = new ModelArena(); a.allocate(1, 1); return a.allocate(8, 8).offset();
+        });
+        check("1 byte + 7 padding + 8 = 16 used", 16L, () -&gt; {
+            var a = new ModelArena(); a.allocate(1, 1); a.allocate(8, 8); return a.used();
+        });
+        check("alignment 6 is refused", "IllegalArgumentException", () -&gt; thrown(() -&gt; new ModelArena().allocate(4, 6)));
+        check("the last int of an 8-byte segment is fine", "ok", () -&gt; {
+            var a = new ModelArena(); var s = a.allocate(8, 4); a.checkAccess(s, 4, 4); return "ok";
+        });
+        check("4 bytes at offset 7 run off the end", "IndexOutOfBoundsException", () -&gt; {
+            var a = new ModelArena(); var s = a.allocate(8, 4); return thrown(() -&gt; a.checkAccess(s, 7, 4));
+        });
+        check("access after close", "IllegalStateException: Already closed", () -&gt; {
+            var a = new ModelArena(); var s = a.allocate(8, 4); a.close();
+            return thrown(() -&gt; a.checkAccess(s, 0, 4));
+        });
+        check("closing twice", "IllegalStateException: Already closed", () -&gt; {
+            var a = new ModelArena(); a.close(); return thrown(a::close);
+        });
+    }
+
+    interface Action { void run(); }
+
+    static String thrown(Action action) {
+        try { action.run(); return "nothing thrown"; }
+        catch (IllegalStateException e) { return "IllegalStateException: " + e.getMessage(); }
+        catch (RuntimeException e) { return e.getClass().getSimpleName(); }
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>Start with <code>alignUp</code>. For a power of two, <code>align - 1</code> is a mask of the low bits: add it, then clear those bits with <code>and (align - 1).inv()</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p><code>allocate</code>: <code>require</code> a power of two (<code>countOneBits() == 1</code>), <code>check(alive)</code>, then the slice starts at <code>alignUp(used, align)</code> and <code>used</code> becomes that offset plus <code>size</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>In <code>checkAccess</code>, test the lifetime first, then <code>offset + width &gt; seg.size</code>: the access's <em>end</em> must fit, not just its start. <code>close()</code> is <code>check(alive) { "Already closed" }</code> then <code>alive = false</code>. Java: <code>Long.bitCount</code>, <code>~(align - 1)</code>, and explicit <code>throw new IllegalStateException(...)</code>.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">class Seg(val offset: Long, val size: Long)
+
+class ModelArena {
+    var used = 0L          // bytes handed out so far, including alignment padding
+        private set
+    var alive = true
+        private set
+
+    // align is a power of two, so align - 1 is a mask of the low bits (L48)
+    fun alignUp(n: Long, align: Long): Long = (n + align - 1) and (align - 1).inv()
+
+    fun allocate(size: Long, align: Long): Seg {
+        require(align &gt; 0 &amp;&amp; align.countOneBits() == 1) { "alignment must be a power of two: $align" }
+        check(alive) { "Already closed" }
+        val offset = alignUp(used, align)
+        used = offset + size
+        return Seg(offset, size)
+    }
+
+    fun checkAccess(seg: Seg, offset: Long, width: Long) {
+        check(alive) { "Already closed" }                 // lifetime first, like the real API
+        if (offset &lt; 0 || offset + width &gt; seg.size) {
+            throw IndexOutOfBoundsException("[$offset, ${offset + width}) is outside a ${seg.size}-byte segment")
+        }
+    }
+
+    fun close() {
+        check(alive) { "Already closed" }
+        alive = false
+    }
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.Objects;
+
+public class Practice {
+    record Seg(long offset, long size) { }
+
+    static class ModelArena {
+        private long used = 0;         // bytes handed out so far, including alignment padding
+        private boolean alive = true;
+
+        long used() { return used; }
+        boolean alive() { return alive; }
+
+        // align is a power of two, so align - 1 is a mask of the low bits (L48)
+        long alignUp(long n, long align) {
+            return (n + align - 1) &amp; ~(align - 1);
+        }
+
+        Seg allocate(long size, long align) {
+            if (align &lt;= 0 || Long.bitCount(align) != 1) {
+                throw new IllegalArgumentException("alignment must be a power of two: " + align);
+            }
+            ensureAlive();
+            long offset = alignUp(used, align);
+            used = offset + size;
+            return new Seg(offset, size);
+        }
+
+        void checkAccess(Seg seg, long offset, long width) {
+            ensureAlive();                                   // lifetime first, like the real API
+            if (offset &lt; 0 || offset + width &gt; seg.size()) {
+                throw new IndexOutOfBoundsException("[" + offset + ", " + (offset + width) + ") is outside a " + seg.size() + "-byte segment");
+            }
+        }
+
+        void close() {
+            ensureAlive();
+            alive = false;
+        }
+
+        private void ensureAlive() {
+            if (!alive) throw new IllegalStateException("Already closed");
+        }
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("alignUp(5, 8)", 8L, () -&gt; new ModelArena().alignUp(5, 8));
+        check("alignUp(16, 8)", 16L, () -&gt; new ModelArena().alignUp(16, 8));
+        check("alignUp(17, 16)", 32L, () -&gt; new ModelArena().alignUp(17, 16));
+        check("a long after one byte starts at offset 8", 8L, () -&gt; {
+            var a = new ModelArena(); a.allocate(1, 1); return a.allocate(8, 8).offset();
+        });
+        check("1 byte + 7 padding + 8 = 16 used", 16L, () -&gt; {
+            var a = new ModelArena(); a.allocate(1, 1); a.allocate(8, 8); return a.used();
+        });
+        check("alignment 6 is refused", "IllegalArgumentException", () -&gt; thrown(() -&gt; new ModelArena().allocate(4, 6)));
+        check("the last int of an 8-byte segment is fine", "ok", () -&gt; {
+            var a = new ModelArena(); var s = a.allocate(8, 4); a.checkAccess(s, 4, 4); return "ok";
+        });
+        check("4 bytes at offset 7 run off the end", "IndexOutOfBoundsException", () -&gt; {
+            var a = new ModelArena(); var s = a.allocate(8, 4); return thrown(() -&gt; a.checkAccess(s, 7, 4));
+        });
+        check("access after close", "IllegalStateException: Already closed", () -&gt; {
+            var a = new ModelArena(); var s = a.allocate(8, 4); a.close();
+            return thrown(() -&gt; a.checkAccess(s, 0, 4));
+        });
+        check("closing twice", "IllegalStateException: Already closed", () -&gt; {
+            var a = new ModelArena(); a.close(); return thrown(a::close);
+        });
+    }
+
+    interface Action { void run(); }
+
+    static String thrown(Action action) {
+        try { action.run(); return "nothing thrown"; }
+        catch (IllegalStateException e) { return "IllegalStateException: " + e.getMessage(); }
+        catch (RuntimeException e) { return e.getClass().getSimpleName(); }
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> Alignment is bit arithmetic on a power of two, which is why the real API rejects any other alignment. Every access checks the arena's lifetime and then the whole range <code>[offset, offset + width)</code>, the two checks that turn C's use-after-free and buffer overrun into Java exceptions. A real arena asks the system allocator for each segment rather than slicing one block, but it makes exactly these checks.</p>
+<p><b>Common mistake.</b> Checking only that the <em>start</em> offset is inside. An <code>int</code> read at offset 7 of an 8-byte segment starts inside and ends three bytes past the end. That's a classic C overrun, and it's what bounds checks on the full width prevent.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1 · FFM" data-answer="1">
+  <p class="q">Why use <code>Arena.ofConfined()</code> rather than <code>ByteBuffer.allocateDirect</code> for a large off-heap cache?</p>
+  <div class="opts"><button>Direct buffers are stored on the heap</button><button>You decide exactly when memory is freed</button><button>Confined arenas never check any array bounds</button><button>Direct buffers cannot ever be written to</button></div>
+  <p class="why">A direct buffer's memory "is deallocated only when the buffer object is garbage collected, which developers cannot control" (<a href="https://openjdk.org/jeps/454">JEP 454</a>), and it's capped at 2 GB. Closing an arena frees its segments at that line.</p>
+  <ol class="whyopts"><li>Direct buffers are off-heap too. Only the small <code>ByteBuffer</code> object is on the heap.</li><li><code>close()</code> frees the memory deterministically, and later access throws instead of reading freed memory.</li><li>They do check bounds, on every access. That's the safety FFM adds over raw pointers.</li><li>Direct buffers are writable. Their problems are size and when they're freed.</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1 · FFM" data-answer="3">
+  <p class="q">Your app calls a C library through FFM. In a future JDK, what must the person launching it do?</p>
+  <div class="opts"><button>Nothing; FFM calls are always allowed</button><button>Rewrite all the calls using JNI</button><button>Recompile the C library for Java</button><button>Enable native access for that code</button></div>
+  <p class="why">JEP 472 prepares for a release that "disallows interoperation with native code by default". Today it's a warning; <code>--enable-native-access</code> (or the jar's <code>Enable-Native-Access</code> attribute) is the approval.</p>
+  <ol class="whyopts"><li>Creating a downcall handle is already restricted. Today it warns; later it will throw.</li><li>JNI's <code>loadLibrary</code> is restricted the same way, so switching gains nothing.</li><li>The C library stays as it is. The approval is a JVM option, not a rebuild.</li><li>The application's owner grants native access to the module or the class path, explicitly.</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1 · FFM" data-answer="2">
+  <div class="q"><p>Java, real FFM on JDK 26. What prints?</p>
+<pre><code class="language-java">import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import static java.lang.foreign.ValueLayout.JAVA_INT;
+
+public class Closed {
+    public static void main(String[] args) {
+        MemorySegment s;
+        try (Arena arena = Arena.ofConfined()) {
+            s = arena.allocate(JAVA_INT, 4);
+            s.setAtIndex(JAVA_INT, 3, 7);
+            System.out.print(s.byteSize() + " ");
+        }
+        try {
+            System.out.println(s.getAtIndex(JAVA_INT, 3));
+        } catch (IllegalStateException e) {
+            System.out.println("closed");
+        }
+    }
+}</code></pre></div>
+  <div class="opts"><button><code>16 7</code></button><button><code>4 closed</code></button><button><code>16 closed</code></button><button><code>4 7</code></button></div>
+  <p class="why">Four <code>JAVA_INT</code>s are 16 bytes, and <code>byteSize()</code> counts bytes. After the try block the arena is closed, so reading the segment throws <code>IllegalStateException</code>, even though the variable still refers to it.</p>
+  <ol class="whyopts"><li>The 7 was written, but its memory was freed at the end of the try block.</li><li><code>byteSize()</code> is in bytes, not elements: 4 × 4.</li><li>16 bytes, and the read after close throws <code>IllegalStateException</code>.</li><li>Wrong twice: the size is in bytes, and the memory is gone.</li></ol>
+</div>
+<div class="quiz" data-id="p1-4" data-group="Part 1 · FFM" data-answer="0">
+  <div class="q"><p>Kotlin: the practice's rounding helper. What prints?</p>
+<pre><code class="language-kotlin">fun alignUp(n: Long, align: Long) = (n + align - 1) and (align - 1).inv()
+
+fun main() {
+    println(listOf(0L, 1L, 8L, 9L).map { alignUp(it, 8) })
+}</code></pre></div>
+  <div class="opts"><button><code>[0, 8, 8, 16]</code></button><button><code>[8, 8, 16, 16]</code></button><button><code>[0, 8, 16, 16]</code></button><button><code>[0, 0, 8, 8]</code></button></div>
+  <p class="why">Adding 7 then clearing the low three bits rounds <em>up</em> to a multiple of 8 and leaves multiples alone: 0 → 0, 1 → 8, 8 → 8, 9 → 16.</p>
+  <ol class="whyopts"><li>Already-aligned values stay put, and everything else goes up to the next multiple.</li><li>0 is already a multiple of 8. <code>(0 + 7) and -8</code> is 0.</li><li>8 is already aligned: <code>15 and -8</code> is 8, not 16.</li><li>That rounds down. Rounding down would put a value <em>before</em> the space already used.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>SIMD with the Vector API</h2><span class="t">~18 min</span></div>
+
+<p>L52's toy CPU added two numbers per instruction. Real CPUs also have wide <dfn>vector registers</dfn> and instructions that add, multiply or compare several numbers at once: <dfn>SIMD</dfn>, single instruction, multiple data. Each slot in a vector register is a <dfn>lane</dfn>. On this Mac, ARM's NEON registers are 128 bits, so one holds four 32-bit <code>float</code>s or <code>int</code>s. AVX-512 on some x64 servers holds sixteen.</p>
+<p>The <dfn>Vector API</dfn> (module <code>jdk.incubator.vector</code>) lets Java code say "do this to every lane" and have C2 compile it to those instructions. It's still an <em>incubator</em> module: JDK 26 ships <a href="https://openjdk.org/jeps/529">JEP 529, the Eleventh Incubator</a>, and JDK 27 has <a href="https://openjdk.org/jeps/537">JEP 537, the Twelfth</a>, "with no change to the API". Why so long? "The Vector API will incubate until necessary features of Project Valhalla become available as preview features", so vectors can become value objects without identity. As of late 2026, expect a startup warning and an API that may still change.</p>
+
+<h3>A dot product, scalar and vector</h3>
+<p>The dot product <code>a[0]*b[0] + a[1]*b[1] + …</code> is the core of graphics, statistics and every neural network (E10). The vector version keeps four running sums, one per lane, and uses <code>fma</code> (fused multiply-add: <code>acc + va × vb</code> in one instruction). <code>loopBound</code> "returns the largest multiple of VLENGTH that is less than or equal to the given length" (<a href="https://docs.oracle.com/en/java/javase/26/docs/api/jdk.incubator.vector/jdk/incubator/vector/VectorSpecies.html">VectorSpecies</a>), and a scalar loop finishes the tail. The timing loop is L16's recipe: warm up, keep results alive, take a median.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Dot.kt</figcaption>
+<pre><code class="language-kotlin">import jdk.incubator.vector.FloatVector
+import jdk.incubator.vector.IntVector
+import jdk.incubator.vector.VectorOperators.ADD
+import kotlin.random.Random
+
+val F = FloatVector.SPECIES_PREFERRED
+val I = IntVector.SPECIES_PREFERRED
+
+fun dotScalar(a: FloatArray, b: FloatArray): Float {
+    var sum = 0f
+    for (i in a.indices) sum += a[i] * b[i]
+    return sum
+}
+
+fun dotVector(a: FloatArray, b: FloatArray): Float {
+    var acc = FloatVector.zero(F)
+    var i = 0
+    val bound = F.loopBound(a.size)
+    while (i &lt; bound) {
+        acc = FloatVector.fromArray(F, a, i).fma(FloatVector.fromArray(F, b, i), acc)
+        i += F.length()
+    }
+    var sum = acc.reduceLanes(ADD)
+    while (i &lt; a.size) { sum += a[i] * b[i]; i++ }       // the tail
+    return sum
+}
+
+fun sumScalar(a: IntArray): Int {
+    var sum = 0
+    for (x in a) sum += x
+    return sum
+}
+
+fun sumVector(a: IntArray): Int {
+    var acc = IntVector.zero(I)
+    var i = 0
+    val bound = I.loopBound(a.size)
+    while (i &lt; bound) { acc = acc.add(IntVector.fromArray(I, a, i)); i += I.length() }
+    var sum = acc.reduceLanes(ADD)
+    while (i &lt; a.size) { sum += a[i]; i++ }
+    return sum
+}
+
+// median of 15 timed rounds after 15 warm-up rounds; each round = 200 calls
+fun microsPerCall(work: () -&gt; Double): Double {
+    var sink = 0.0
+    val t = DoubleArray(15)
+    for (round in 0 until 30) {
+        val start = System.nanoTime()
+        repeat(200) { sink += work() }
+        if (round &gt;= 15) t[round - 15] = (System.nanoTime() - start) / 200 / 1000.0
+    }
+    if (sink == 42.0) println()                          // keep the results alive
+    t.sort()
+    return t[7]
+}
+
+fun main() {
+    println("float lanes: ${F.length()} (${F.vectorBitSize()}-bit), int lanes: ${I.length()}")
+    val n = 1_000_003                                    // not a multiple of the lane count
+    val rnd = Random(42)
+    val a = FloatArray(n) { rnd.nextFloat() }
+    val b = FloatArray(n) { rnd.nextFloat() }
+    val xs = IntArray(n) { rnd.nextInt(100) }
+    val exact = a.indices.sumOf { a[it].toDouble() * b[it] }
+
+    println("dot  scalar = ${dotScalar(a, b)}, vector = ${dotVector(a, b)}, double = $exact")
+    println("sum  scalar = ${sumScalar(xs)}, vector = ${sumVector(xs)}")
+    println("dot  scalar %6.1f µs   vector %6.1f µs".format(
+        microsPerCall { dotScalar(a, b).toDouble() }, microsPerCall { dotVector(a, b).toDouble() }))
+    println("sum  scalar %6.1f µs   vector %6.1f µs".format(
+        microsPerCall { sumScalar(xs).toDouble() }, microsPerCall { sumVector(xs).toDouble() }))
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Dot.java</figcaption>
+<pre><code class="language-java">import jdk.incubator.vector.FloatVector;
+import jdk.incubator.vector.IntVector;
+import jdk.incubator.vector.VectorOperators;
+import jdk.incubator.vector.VectorSpecies;
+import java.util.Arrays;
+import java.util.Random;
+
+public class Dot {
+    static final VectorSpecies&lt;Float&gt; F = FloatVector.SPECIES_PREFERRED;
+    static final VectorSpecies&lt;Integer&gt; I = IntVector.SPECIES_PREFERRED;
+
+    static float dotScalar(float[] a, float[] b) {
+        float sum = 0f;
+        for (int i = 0; i &lt; a.length; i++) sum += a[i] * b[i];
+        return sum;
+    }
+
+    static float dotVector(float[] a, float[] b) {
+        var acc = FloatVector.zero(F);
+        int i = 0;
+        for (int bound = F.loopBound(a.length); i &lt; bound; i += F.length()) {
+            var va = FloatVector.fromArray(F, a, i);
+            var vb = FloatVector.fromArray(F, b, i);
+            acc = va.fma(vb, acc);                       // acc += va * vb, lane by lane
+        }
+        float sum = acc.reduceLanes(VectorOperators.ADD);
+        for (; i &lt; a.length; i++) sum += a[i] * b[i];   // the tail that doesn't fill a vector
+        return sum;
+    }
+
+    static int sumScalar(int[] a) {
+        int sum = 0;
+        for (int x : a) sum += x;
+        return sum;
+    }
+
+    static int sumVector(int[] a) {
+        var acc = IntVector.zero(I);
+        int i = 0;
+        for (int bound = I.loopBound(a.length); i &lt; bound; i += I.length()) {
+            acc = acc.add(IntVector.fromArray(I, a, i));
+        }
+        int sum = acc.reduceLanes(VectorOperators.ADD);
+        for (; i &lt; a.length; i++) sum += a[i];
+        return sum;
+    }
+
+    interface Work { double run(); }
+
+    // median of 15 timed rounds after 15 warm-up rounds; each round = 200 calls
+    static double microsPerCall(Work w) {
+        double sink = 0;
+        double[] t = new double[15];
+        for (int round = 0; round &lt; 30; round++) {
+            long start = System.nanoTime();
+            for (int k = 0; k &lt; 200; k++) sink += w.run();
+            if (round &gt;= 15) t[round - 15] = (System.nanoTime() - start) / 200 / 1000.0;
+        }
+        if (sink == 42) System.out.println();          // keep the results alive
+        Arrays.sort(t);
+        return t[7];
+    }
+
+    public static void main(String[] args) {
+        System.out.println("float lanes: " + F.length() + " (" + F.vectorBitSize() + "-bit), int lanes: " + I.length());
+        int n = 1_000_003;                               // not a multiple of the lane count
+        var rnd = new Random(42);
+        float[] a = new float[n], b = new float[n];
+        int[] xs = new int[n];
+        for (int i = 0; i &lt; n; i++) { a[i] = rnd.nextFloat(); b[i] = rnd.nextFloat(); xs[i] = rnd.nextInt(100); }
+
+        double exact = 0;
+        for (int i = 0; i &lt; n; i++) exact += (double) a[i] * b[i];
+        System.out.println("dot  scalar = " + dotScalar(a, b) + ", vector = " + dotVector(a, b) + ", double = " + exact);
+        System.out.println("sum  scalar = " + sumScalar(xs) + ", vector = " + sumVector(xs));
+        System.out.printf("dot  scalar %6.1f µs   vector %6.1f µs%n",
+            microsPerCall(() -&gt; dotScalar(a, b)), microsPerCall(() -&gt; dotVector(a, b)));
+        System.out.printf("sum  scalar %6.1f µs   vector %6.1f µs%n",
+            microsPerCall(() -&gt; sumScalar(xs)), microsPerCall(() -&gt; sumVector(xs)));
+    }
+}</code></pre></figure>
+</div>
+<pre class="term"><span class="p">$ </span>javac --add-modules jdk.incubator.vector Dot.java      <span class="c"># Kotlin: kotlinc -Xadd-modules=jdk.incubator.vector</span>
+<span class="p">$ </span>java --add-modules jdk.incubator.vector Dot
+WARNING: Using incubator modules: jdk.incubator.vector
+float lanes: 4 (128-bit), int lanes: 4
+dot  scalar = 250158.33, vector = 250191.31, double = 250193.0436828597
+sum  scalar = 49539228, vector = 49539228
+dot  scalar  549.0 µs   vector  187.8 µs
+sum  scalar  118.5 µs   vector  117.9 µs</pre>
+<p>The Kotlin run is the same shape (541.6 vs 189.4 µs, and 118.3 vs 118.2 µs). Its sums differ only because <code>kotlin.random.Random(42)</code> isn't <code>java.util.Random(42)</code>. Three things to see:</p>
+<ul>
+  <li><b>The float dot product got 2.9× faster</b>, close to the four lanes' ideal.</li>
+  <li><b>The float answers differ</b>, and the vector one is closer to the <code>double</code> reference. Four partial sums each stay smaller, so less precision is lost when a tiny product is added to a huge total. That's luck of this data, not a promise.</li>
+  <li><b>The int sum didn't get faster at all.</b> The scalar loop was already vectorized.</li>
+</ul>
+
+<h3>When the JIT vectorizes for you, and when it can't</h3>
+<p>C2 has an <dfn>auto-vectorizer</dfn> (the "SuperWord" pass) that turns simple scalar loops into vector instructions by itself. Turn it off and the int loop's secret shows:</p>
+<pre class="term"><span class="p">$ </span>java --add-modules jdk.incubator.vector -XX:-UseSuperWord Dot
+…
+dot  scalar  536.9 µs   vector  192.0 µs
+sum  scalar  238.3 µs   vector  118.2 µs</pre>
+<p>The scalar int sum doubles to 238 µs; the hand-written vector loop doesn't care. So why didn't C2 do the same to the float loop? Because it isn't allowed to. A vector sum adds in a different order, and floating-point addition isn't associative. The JLS forbids rewriting "expressions into a more convenient computational order unless it can be proven that the replacement expression is equivalent in value" (<a href="https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.7.3">JLS §15.7.3</a>). Integer addition wraps the same in any order, so reordering it is safe. When you write <code>reduceLanes(ADD)</code> on floats, you accept the reordering yourself: "the precise result will reflect the choice of an arbitrary order of operations, which may even vary over time" (<a href="https://docs.oracle.com/en/java/javase/26/docs/api/jdk.incubator.vector/jdk/incubator/vector/FloatVector.html">FloatVector</a>).</p>
+<p>JEP 529 explains why the API exists despite the auto-vectorizer: auto-vectorization is "limited, and also fragile with respect to changes in code shape". The practical rules:</p>
+<ul>
+  <li>Write the plain loop first, and measure with JMH (L24). Simple <code>int</code>/<code>long</code> loops over arrays are often vectorized already.</li>
+  <li>Reach for the Vector API for float reductions, branches turned into masks (this part's exercise), and kernels you need to stay fast after a refactor.</li>
+  <li>It's an incubator. In a library, put it behind a flag with a scalar fallback.</li>
+</ul>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> Nothing special: the code is the same calls. Kotlin's compiler needs <code>-Xadd-modules=jdk.incubator.vector</code> to see the module, as <code>javac</code> needs <code>--add-modules</code>. Kotlin's top-level <code>val F = FloatVector.SPECIES_PREFERRED</code> compiles to a <code>static final</code> field, which matters: C2 needs the species to be a constant to pick the instructions. Kotlin could add <code>operator fun FloatVector.plus</code> extensions so <code>va + vb</code> reads naturally; Java can't.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: count with masks</div>
+  <ol>
+    <li>Run <code>Dot</code> on your machine. How many lanes do you get? (An x64 laptop with AVX2 will say 8.)</li>
+    <li>Write <code>countAbove(a: IntArray, threshold: Int)</code> both ways. In the vector version, <code>compare(VectorOperators.GT, threshold)</code> gives a <code>VectorMask</code>, one true/false per lane, and <code>trueCount()</code> counts them. Check both agree on a million random ints.</li>
+  </ol>
+  <details class="solution"><summary>Solution</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · CountAbove.kt</figcaption>
+<pre><code class="language-kotlin">import jdk.incubator.vector.IntVector
+import jdk.incubator.vector.VectorOperators.GT
+
+val INTS = IntVector.SPECIES_PREFERRED
+
+fun countScalar(a: IntArray, threshold: Int) = a.count { it &gt; threshold }
+
+fun countVector(a: IntArray, threshold: Int): Int {
+    var n = 0
+    var i = 0
+    val bound = INTS.loopBound(a.size)
+    while (i &lt; bound) {
+        n += IntVector.fromArray(INTS, a, i).compare(GT, threshold).trueCount()   // lanes that said yes
+        i += INTS.length()
+    }
+    while (i &lt; a.size) { if (a[i] &gt; threshold) n++; i++ }
+    return n
+}
+
+fun main() {
+    val rnd = java.util.Random(7)
+    val a = IntArray(1_000_003) { rnd.nextInt(1000) }
+    println("${countScalar(a, 900)} ${countVector(a, 900)}")
+}</code></pre></figure>
+      <figure class="java"><figcaption>JAVA · CountAbove.java</figcaption>
+<pre><code class="language-java">import jdk.incubator.vector.IntVector;
+import jdk.incubator.vector.VectorOperators;
+import jdk.incubator.vector.VectorSpecies;
+
+public class CountAbove {
+    static final VectorSpecies&lt;Integer&gt; I = IntVector.SPECIES_PREFERRED;
+
+    static int countScalar(int[] a, int threshold) {
+        int n = 0;
+        for (int x : a) if (x &gt; threshold) n++;
+        return n;
+    }
+
+    static int countVector(int[] a, int threshold) {
+        int n = 0, i = 0;
+        for (int bound = I.loopBound(a.length); i &lt; bound; i += I.length()) {
+            var mask = IntVector.fromArray(I, a, i).compare(VectorOperators.GT, threshold);
+            n += mask.trueCount();                     // how many lanes said yes
+        }
+        for (; i &lt; a.length; i++) if (a[i] &gt; threshold) n++;
+        return n;
+    }
+
+    public static void main(String[] args) {
+        int[] a = new int[1_000_003];
+        var rnd = new java.util.Random(7);
+        for (int i = 0; i &lt; a.length; i++) a[i] = rnd.nextInt(1000);
+        System.out.println(countScalar(a, 900) + " " + countVector(a, 900));
+    }
+}</code></pre></figure>
+    </div>
+<pre class="out">98849 98849</pre>
+    <p>No <code>if</code> runs per element in the vector loop: the comparison produces a mask, and the branch becomes arithmetic. That's how SIMD handles conditions.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p2">
+  <div class="label">Practice · Model a vector loop: lanes, loop bound, tail</div>
+<p>The Playground has no <code>jdk.incubator.vector</code>, so model what a vector loop does with plain arrays.</p>
+<ul>
+  <li><code>laneCount(vectorBits, elementBits)</code>: how many elements fit in one vector.</li>
+  <li><code>loopBound(length, lanes)</code>: the largest multiple of <code>lanes</code> that is ≤ <code>length</code>, like <code>VectorSpecies.loopBound</code>.</li>
+  <li><code>vectorSum(a, lanes)</code>: keep one running sum per lane for the vector part (element <code>i</code> goes to lane <code>i % lanes</code>), add the lanes up in lane order, then add the tail one by one.</li>
+</ul>
+<p>One check shows why the JIT may not do this to a <code>float</code> loop by itself.</p>
+  <pre class="pg-src"><code class="language-kotlin">fun laneCount(vectorBits: Int, elementBits: Int): Int = TODO("elements per vector")
+
+fun loopBound(length: Int, lanes: Int): Int = TODO("largest multiple of lanes &lt;= length")
+
+fun sequentialSum(a: FloatArray): Float {
+    var sum = 0f
+    for (x in a) sum += x
+    return sum
+}
+
+fun vectorSum(a: FloatArray, lanes: Int): Float {
+    val acc = FloatArray(lanes)            // one running sum per lane
+    TODO("vector part into acc, reduce the lanes in order, then the tail")
+}</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.*
+import org.junit.Test
+
+class VectorModelTest {
+    @Test fun `lane counts follow from the bit widths`() {
+        assertEquals("128-bit NEON, float", 4, laneCount(128, 32))
+        assertEquals("256-bit AVX2, int", 8, laneCount(256, 32))
+        assertEquals("512-bit AVX-512, byte", 64, laneCount(512, 8))
+    }
+
+    @Test fun `loopBound leaves a tail smaller than one vector`() {
+        assertEquals(8, loopBound(10, 4))
+        assertEquals(8, loopBound(8, 4))
+        assertEquals("fewer elements than lanes: no vector steps at all", 0, loopBound(3, 4))
+    }
+
+    @Test fun `the vector sum of 1 to 10 is 55, tail included`() {
+        val a = FloatArray(10) { (it + 1).toFloat() }
+        assertEquals(55f, vectorSum(a, 4), 0f)
+    }
+
+    @Test fun `an array shorter than a vector is all tail`() {
+        assertEquals(6f, vectorSum(floatArrayOf(1f, 2f, 3f), 4), 0f)
+    }
+
+    @Test fun `float addition is not associative, so lanes change the answer`() {
+        val a = floatArrayOf(1e8f, 1f, -1e8f, 1f)
+        assertEquals("sequential: 1e8 + 1 rounds back to 1e8", 1f, sequentialSum(a), 0f)
+        assertEquals("two lanes: (1e8 + -1e8) + (1 + 1)", 2f, vectorSum(a, 2), 0f)
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.Objects;
+
+public class Practice {
+    static int laneCount(int vectorBits, int elementBits) {
+        throw new UnsupportedOperationException("TODO: elements per vector");
+    }
+
+    static int loopBound(int length, int lanes) {
+        throw new UnsupportedOperationException("TODO: largest multiple of lanes &lt;= length");
+    }
+
+    static float sequentialSum(float[] a) {
+        float sum = 0f;
+        for (float x : a) sum += x;
+        return sum;
+    }
+
+    static float vectorSum(float[] a, int lanes) {
+        float[] acc = new float[lanes];      // one running sum per lane
+        throw new UnsupportedOperationException("TODO: vector part into acc, reduce the lanes in order, then the tail");
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("128-bit NEON holds 4 floats", 4, () -&gt; laneCount(128, 32));
+        check("512-bit AVX-512 holds 64 bytes", 64, () -&gt; laneCount(512, 8));
+        check("loopBound(10, 4)", 8, () -&gt; loopBound(10, 4));
+        check("loopBound(3, 4): no vector steps", 0, () -&gt; loopBound(3, 4));
+        check("vector sum of 1..10 with 4 lanes", 55f, () -&gt; {
+            float[] a = new float[10];
+            for (int i = 0; i &lt; 10; i++) a[i] = i + 1;
+            return vectorSum(a, 4);
+        });
+        check("all tail", 6f, () -&gt; vectorSum(new float[] {1f, 2f, 3f}, 4));
+        check("sequential float sum rounds", 1f, () -&gt; sequentialSum(new float[] {1e8f, 1f, -1e8f, 1f}));
+        check("two lanes give a different float answer", 2f, () -&gt; vectorSum(new float[] {1e8f, 1f, -1e8f, 1f}, 2));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p><code>laneCount</code> is one division. <code>loopBound</code> drops the remainder: <code>length - length % lanes</code> (for a power-of-two lane count, <code>length and -lanes</code> does the same, L48).</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>In <code>vectorSum</code>, step <code>i</code> by <code>lanes</code> while <code>i &lt; loopBound(...)</code>, and inside add <code>a[i + lane]</code> to <code>acc[lane]</code> for every lane. That inner loop is what one SIMD add does in a single instruction.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>Then sum <code>acc</code> from lane 0 up, and finish with <code>while (i &lt; a.size) sum += a[i++]</code>. Forget the tail and <code>1..10</code> gives 36. Java: the same loops over <code>float[]</code>.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">fun laneCount(vectorBits: Int, elementBits: Int): Int = vectorBits / elementBits
+
+fun loopBound(length: Int, lanes: Int): Int = length - length % lanes
+
+fun sequentialSum(a: FloatArray): Float {
+    var sum = 0f
+    for (x in a) sum += x
+    return sum
+}
+
+fun vectorSum(a: FloatArray, lanes: Int): Float {
+    val acc = FloatArray(lanes)            // one running sum per lane
+    val bound = loopBound(a.size, lanes)
+    var i = 0
+    while (i &lt; bound) {                    // one "vector add" per step: every lane at once
+        for (lane in 0 until lanes) acc[lane] += a[i + lane]
+        i += lanes
+    }
+    var sum = 0f
+    for (lane in 0 until lanes) sum += acc[lane]   // reduceLanes(ADD)
+    while (i &lt; a.size) sum += a[i++]               // the tail
+    return sum
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.Objects;
+
+public class Practice {
+    static int laneCount(int vectorBits, int elementBits) {
+        return vectorBits / elementBits;
+    }
+
+    static int loopBound(int length, int lanes) {
+        return length - length % lanes;
+    }
+
+    static float sequentialSum(float[] a) {
+        float sum = 0f;
+        for (float x : a) sum += x;
+        return sum;
+    }
+
+    static float vectorSum(float[] a, int lanes) {
+        float[] acc = new float[lanes];      // one running sum per lane
+        int bound = loopBound(a.length, lanes);
+        int i = 0;
+        for (; i &lt; bound; i += lanes) {      // one "vector add" per step: every lane at once
+            for (int lane = 0; lane &lt; lanes; lane++) acc[lane] += a[i + lane];
+        }
+        float sum = 0f;
+        for (int lane = 0; lane &lt; lanes; lane++) sum += acc[lane];   // reduceLanes(ADD)
+        for (; i &lt; a.length; i++) sum += a[i];                       // the tail
+        return sum;
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("128-bit NEON holds 4 floats", 4, () -&gt; laneCount(128, 32));
+        check("512-bit AVX-512 holds 64 bytes", 64, () -&gt; laneCount(512, 8));
+        check("loopBound(10, 4)", 8, () -&gt; loopBound(10, 4));
+        check("loopBound(3, 4): no vector steps", 0, () -&gt; loopBound(3, 4));
+        check("vector sum of 1..10 with 4 lanes", 55f, () -&gt; {
+            float[] a = new float[10];
+            for (int i = 0; i &lt; 10; i++) a[i] = i + 1;
+            return vectorSum(a, 4);
+        });
+        check("all tail", 6f, () -&gt; vectorSum(new float[] {1f, 2f, 3f}, 4));
+        check("sequential float sum rounds", 1f, () -&gt; sequentialSum(new float[] {1e8f, 1f, -1e8f, 1f}));
+        check("two lanes give a different float answer", 2f, () -&gt; vectorSum(new float[] {1e8f, 1f, -1e8f, 1f}, 2));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> A vector loop is a scalar loop unrolled by the lane count, with one partial sum per lane. That changes the <em>order</em> of the additions. For <code>int</code> the order doesn't matter, because wrapping addition is associative. For <code>float</code> it does, which is why the JIT won't reassociate a <code>float</code> sum on its own (JLS §15.7.3) and why <code>reduceLanes(ADD)</code> on floats promises no particular order.</p>
+<p><b>Common mistake.</b> Forgetting the tail. <code>loopBound</code> exists because array lengths are rarely multiples of the lane count. Without the last loop, the final <code>length % lanes</code> elements vanish.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2 · Vector API" data-answer="2">
+  <p class="q">A scalar loop sums an <code>int[]</code>. The Vector API version is no faster. Most likely reason?</p>
+  <div class="opts"><button>The Vector API only supports floats</button><button>The machine has no SIMD registers</button><button>C2 already auto-vectorized the scalar loop</button><button>Integer addition cannot run in parallel</button></div>
+  <p class="why">With <code>-XX:-UseSuperWord</code> the scalar loop slowed from 118 to 238 µs: C2's auto-vectorizer had already made it SIMD.</p>
+  <ol class="whyopts"><li><code>IntVector</code> exists, and the vector int sum ran at full speed.</li><li>Every AArch64 and x64 CPU has SIMD registers. The float loop proved it here.</li><li>Simple int loops are what the auto-vectorizer handles best.</li><li>Integer addition is associative, which is exactly why it can be reordered into lanes.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2 · Vector API" data-answer="1">
+  <div class="q"><p>Kotlin: the same nine floats summed in two orders. What prints?</p>
+<pre><code class="language-kotlin">fun main() {
+    val xs = FloatArray(9) { if (it == 0) 1e8f else 1f }   // 1e8, then eight 1s
+    var forward = 0f
+    for (x in xs) forward += x
+    var backward = 0f
+    for (x in xs.reversed()) backward += x
+    println("${forward.toLong()} ${backward.toLong()}")
+}</code></pre></div>
+  <div class="opts"><button><code>100000008 100000008</code></button><button><code>100000000 100000008</code></button><button><code>100000008 100000000</code></button><button><code>100000000 100000000</code></button></div>
+  <p class="why">Near 10⁸, floats are 8 apart. Forward, each <code>+1</code> on 10⁸ rounds straight back to 10⁸. Backward, the eight 1s make 8 first, and 10⁸ + 8 is exact. Order changes a float sum, so C2 won't reorder one for you.</p>
+  <ol class="whyopts"><li>The forward sum loses every 1: 10⁸ + 1 rounds to 10⁸ each time.</li><li>Forward loses the small values; backward adds them first, while they're still representable.</li><li>That's the two results swapped. The big value first is the lossy order.</li><li>The backward order keeps the 8, because 8 is a representable step at 10⁸.</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2 · Vector API" data-answer="0">
+  <div class="q"><p>Java: does reordering an overflowing <code>int</code> sum change it?</p>
+<pre><code class="language-java">public class Wrap {
+    public static void main(String[] args) {
+        int a = Integer.MAX_VALUE, b = 1, c = -1;
+        int left = (a + b) + c;     // overflows in the middle
+        int right = a + (b + c);
+        System.out.println(left == right);
+    }
+}</code></pre></div>
+  <div class="opts"><button>Prints true</button><button>Prints false</button><button>Throws exception</button><button>Compile error</button></div>
+  <p class="why"><code>int</code> arithmetic wraps modulo 2³² (L2), and modular addition is associative, so overflowing in the middle doesn't matter. That's why C2 can split an int sum into lanes and a float sum not.</p>
+  <ol class="whyopts"><li>Both are <code>Integer.MAX_VALUE</code>: the wrap to <code>MIN_VALUE</code> and back cancels out.</li><li>The intermediate overflow is undone by the <code>-1</code>. Wrapping is exact arithmetic modulo 2³².</li><li>Java's <code>+</code> on <code>int</code> never throws. Only <code>Math.addExact</code> would.</li><li>All three are valid <code>int</code> expressions.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>Startup: CDS, the AOT cache, Native Image</h2><span class="t">~17 min</span></div>
+
+<p>L23 showed the AOT cache shaving a few milliseconds off a tiny program. Here you'll measure it on something closer to a service, see what it stores, and break it, twice. First, the older layer it builds on. <dfn>Class-data sharing</dfn> (CDS) stores parsed class metadata in an archive that the JVM maps into memory instead of parsing class files, and "builds of JDK 12 and later include a built-in CDS archive containing the metadata of over a thousand commonly-used JDK classes" (<a href="https://openjdk.org/jeps/483">JEP 483</a>). So you've used CDS on every run without knowing. "The AOT cache builds upon CDS by not only reading and parsing class files ahead-of-time but also loading and linking them", for <em>your</em> classes too. JDK 25 added method profiles (<a href="https://openjdk.org/jeps/515">JEP 515</a>), and JDK 26 made cached objects work "with any garbage collector, including the low-latency Z Garbage Collector" (<a href="https://openjdk.org/jeps/516">JEP 516</a>).</p>
+
+<h3>Measured: a tiny HTTP service</h3>
+<p>The program starts L31's <code>HttpServer</code>, calls it once with <code>HttpClient</code>, prints the answer and stops. The networking classes make it load about 2,500 classes, a small version of what a framework does:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Service.kt</figcaption>
+<pre><code class="language-kotlin">import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+
+// A tiny "service": start an HTTP server, call it once, print the answer, stop.
+fun main() {
+    val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+    server.createContext("/price") { exchange -&gt;
+        val qty = exchange.requestURI.query.substringAfter('=').toInt()      // qty=3
+        val body = "{\"qty\":$qty,\"total\":${"%.2f".format(qty * 4.99)}}".toByteArray()
+        exchange.sendResponseHeaders(200, body.size.toLong())
+        exchange.responseBody.use { it.write(body) }
+    }
+    server.start()
+    try {
+        HttpClient.newHttpClient().use { client -&gt;
+            val uri = URI.create("http://127.0.0.1:${server.address.port}/price?qty=3")
+            val response = client.send(HttpRequest.newBuilder(uri).build(), HttpResponse.BodyHandlers.ofString())
+            println("${response.statusCode()} ${response.body()}")
+        }
+    } finally {
+        server.stop(0)
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Service.java</figcaption>
+<pre><code class="language-java">import com.sun.net.httpserver.HttpServer;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+
+// A tiny "service": start an HTTP server, call it once, print the answer, stop.
+public class Service {
+    public static void main(String[] args) throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/price", exchange -&gt; {
+            String query = exchange.getRequestURI().getQuery();          // qty=3
+            int qty = Integer.parseInt(query.substring(query.indexOf('=') + 1));
+            byte[] body = String.format("{\"qty\":%d,\"total\":%.2f}", qty, qty * 4.99)
+                                .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            try (var out = exchange.getResponseBody()) { out.write(body); }
+        });
+        server.start();
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            URI uri = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/price?qty=3");
+            HttpResponse&lt;String&gt; response =
+                client.send(HttpRequest.newBuilder(uri).build(), HttpResponse.BodyHandlers.ofString());
+            System.out.println(response.statusCode() + " " + response.body());
+        } finally {
+            server.stop(0);
+        }
+    }
+}</code></pre></figure>
+</div>
+<pre class="term"><span class="p">$ </span>java -XX:AOTCacheOutput=service.aot -cp service.jar Service       <span class="c"># training run (JEP 514's one step)</span>
+200 {"qty":3,"total":14.97}
+Temporary AOTConfiguration recorded: service.aot.config
+Launching child process …/bin/java to assemble AOT cache service.aot using configuration service.aot.config
+…
+AOTCache creation is complete: service.aot 28262400 bytes</pre>
+<p>Then each setup ran 21 times (after 3 untimed runs), with a small harness that starts the process and stops the clock at the <code>200</code> line. Why not time the whole process? On my machine, a process that had used the network took a further ~300 ms to <em>exit</em>, the same with <code>Runtime.halt</code>. That's the operating system, not the JVM, and it would have hidden the difference. Check what you're actually timing.</p>
+<details class="solution"><summary>The harness: Bench.java</summary>
+<figure class="java"><figcaption>JAVA · Bench.java (run as <code>java Bench.java 21 200 java … Service</code>)</figcaption>
+<pre><code class="language-java">import java.io.*;
+import java.util.*;
+
+// java Bench.java &lt;runs&gt; &lt;marker&gt; &lt;command...&gt;
+// Runs the command &lt;runs&gt; times; prints the median time from launch until a line containing &lt;marker&gt;.
+public class Bench {
+    public static void main(String[] args) throws Exception {
+        int runs = Integer.parseInt(args[0]);
+        String marker = args[1];
+        List&lt;String&gt; cmd = List.of(args).subList(2, args.length);
+        long[] ms = new long[runs];
+        for (int i = -3; i &lt; runs; i++) {                  // 3 untimed runs warm the disk cache
+            long start = System.nanoTime();
+            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            try (var out = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = out.readLine()) != null &amp;&amp; !line.contains(marker)) { }
+                if (line == null) throw new IllegalStateException("no line contains " + marker);
+                if (i &gt;= 0) ms[i] = (System.nanoTime() - start) / 1_000_000;
+                out.transferTo(Writer.nullWriter());
+            }
+            if (p.waitFor() != 0) throw new IllegalStateException("exit " + p.exitValue());
+        }
+        Arrays.sort(ms);
+        System.out.println("median " + ms[runs / 2] + " ms  (min " + ms[0] + ", max " + ms[runs - 1] + ")");
+    }
+}</code></pre></figure>
+</details>
+<table class="vs">
+  <tr><th>launch to answer, median of 21</th><th><code>-Xshare:off</code> (no CDS)</th><th>default (JDK's CDS archive)</th><th><code>-XX:AOTCache=service.aot</code></th></tr>
+  <tr><td>Java <code>Service</code></td><td>221 ms</td><td>209 ms</td><td><b>102 ms</b></td></tr>
+  <tr><td>Kotlin <code>ServiceKt</code> (fat jar, 5.7 MB)</td><td>217 ms</td><td>180 ms</td><td><b>91 ms</b></td></tr>
+  <tr><td>Where classes came from (Java, <code>-Xlog:class+load</code>)</td><td>2,546 from the JDK's modules file</td><td>1,356 from the archive, 1,207 from the modules file</td><td>2,921 from the cache, 7 from the modules file</td></tr>
+</table>
+<p>Half the startup gone, with no code change. A second full run gave 205/173/106 ms (Java) and 209/183/110 ms (Kotlin), so treat the numbers as ±10%. The price is a 28 MB file next to a 2 KB jar. JEP 483 reports the same 42% saving for Spring PetClinic (4.486 s to 2.604 s), with a 130 MB cache.</p>
+
+<h3>A cache is a promise about the setup</h3>
+<p>The cache records work done for one exact setup. JEP 483's rules: "All runs must use the same JDK release and be on the same hardware architecture (e.g., x64 or aarch64) and operating system. All runs must have consistent class paths. A subsequent run may specify extra class-path entries, appended to the training class path", and "Class paths must contain only JAR files". Some JVM flags must match too. L24's compact object headers change every object's layout, so a cache built without them is useless with them:</p>
+<pre class="term"><span class="p">$ </span>java -XX:AOTCache=service.aot -XX:+UseCompactObjectHeaders -cp service.jar Service
+[0.004s][warning][aot] Unable to use AOT cache.
+[                    ] The AOT cache's UseCompactObjectHeaders setting (disabled) does not equal the current UseCompactObjectHeaders setting (enabled).
+[0.004s][error  ][aot] An error has occurred while processing the AOT cache. Run with -Xlog:aot for details.
+[0.004s][error  ][aot] Loading static archive failed.
+[0.004s][error  ][aot] Unable to map shared spaces
+200 {"qty":3,"total":14.97}
+<span class="p">$ </span>java -XX:AOTCache=service.aot -XX:AOTMode=on -XX:+UseCompactObjectHeaders -cp service.jar Service
+…
+Error occurred during initialization of VM
+Unable to use AOT cache.</pre>
+<p>By default a bad cache is ignored with a warning, and the program runs slowly but correctly. <code>-XX:AOTMode=on</code> makes it fatal, which is what you want in CI: a silently ignored cache is a performance regression nobody notices. (JDK 27 turns compact headers on by default, <a href="https://openjdk.org/jeps/534">JEP 534</a>. Caches are tied to one JDK release anyway, so retrain when you upgrade.)</p>
+
+<h3>The day the cache ran yesterday's code</h3>
+<p>Now change the code. Raise the price from 4.99 to 5.99, rebuild <code>service.jar</code>, and forget to retrain:</p>
+<pre class="term"><span class="p">$ </span>java -XX:AOTCache=service.aot -cp service.jar Service      <span class="c"># the cache was trained on this jar</span>
+200 {"qty":3,"total":14.97}
+<span class="p">$ </span><span class="c"># edit Service: price 4.99 -> 5.99, rebuild service.jar, keep the old cache</span>
+<span class="p">$ </span>java -cp service.jar Service                               <span class="c"># no cache: the new code</span>
+200 {"qty":3,"total":17.97}
+<span class="p">$ </span>java -XX:AOTCache=service.aot -cp service.jar Service      <span class="c"># stale cache: the OLD code, no warning</span>
+200 {"qty":3,"total":14.97}</pre>
+<p>That's wrong, and it isn't the design: it's a JDK bug, <a href="https://bugs.openjdk.org/browse/JDK-8377932">JDK-8377932</a>, "AOT cache is not rejected when JAR file has changed". The JVM should refuse a cache whose jar changed, and the expected error is "This file is not the one used while building the AOT cache: … timestamp has changed". It affects JDK 25, 26 and 27, and the bug tracker lists the fix for 26.0.2 (<a href="https://bugs.openjdk.org/browse/JDK-8379281">JDK-8379281</a>). If <code>java -version</code> says 26.0.1, as mine does, you have it. The practical rule holds either way: <b>build the cache in the same pipeline step that builds the jar</b>, never by hand, and ship the two together.</p>
+
+<h3>The other road: GraalVM Native Image</h3>
+<p>L23 compared the two approaches: the AOT cache keeps the JVM and starts it warm, while <dfn>Native Image</dfn> compiles everything ahead of time under a closed-world assumption. Native Image isn't part of the JDK, and this course doesn't install it. If you install a GraalVM distribution yourself (as of late 2026, its <a href="https://www.graalvm.org/release-notes/">release notes</a> list the GraalVM 25.x line), the documented workflow is short (<a href="https://www.graalvm.org/latest/reference-manual/native-image/guides/build-native-executable-from-jar/">Build a Native Executable from a JAR File</a>):</p>
+<pre class="term"><span class="p">$ </span>java -agentlib:native-image-agent=config-output-dir=META-INF/native-image -jar App.jar   <span class="c"># record reflection etc.</span>
+<span class="p">$ </span>native-image -jar App.jar                                                              <span class="c"># minutes, not seconds</span>
+<span class="p">$ </span>./App</pre>
+<p>The first line is the <a href="https://www.graalvm.org/latest/reference-manual/native-image/metadata/AutomaticMetadataCollection/">tracing agent</a>: it watches a normal JVM run and writes down the reflection, resources and proxies the closed world must be told about. Today's Part 1 meets the closed world too. FFM works in Native Image, "enabled by default starting with GraalVM 25", but "the native-image builder must generate supporting code at build time. You need to provide the builder with descriptors that describe the functions for downcalls" (<a href="https://www.graalvm.org/latest/reference-manual/native-image/native-code-interoperability/ffm-api/">FFM API in Native Image</a>). Your <code>strlen</code> descriptor would have to be registered before the build.</p>
+<table class="vs">
+  <tr><th>You want…</th><th>Try first</th></tr>
+  <tr><td>a faster-starting server, no code changes</td><td>the AOT cache, trained in CI</td></tr>
+  <tr><td>a CLI tool or scale-to-zero function that starts in milliseconds</td><td>Native Image, accepting the closed world</td></tr>
+  <tr><td>peak throughput after warm-up</td><td>the plain JVM, plus the AOT cache's profiles</td></tr>
+</table>
+
+<div class="auto">
+  <strong>What Kotlin does for you</strong> (and costs you). The Kotlin jar bundles the Kotlin standard library, 5.7 MB against Java's 2 KB, and its <code>main</code> class is <code>ServiceKt</code>. Without a cache, Kotlin's startup sits in the same range as Java's: the JVM only loads the stdlib classes it touches. With the cache, both land within about 10 ms of each other, because those classes are cached too. Kotlin's <code>use { }</code> on <code>HttpClient</code> (closeable since JDK 21) and <code>exchange.responseBody.use</code> replace Java's try-with-resources.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: train, measure, break</div>
+  <ol>
+    <li>Build <code>Service</code> into a jar in one language and train a cache. Copy <code>Bench.java</code> and fill in the three-column table for your machine.</li>
+    <li>Run with <code>-Xlog:class+load</code> and count classes per <code>source:</code> with <code>grep -o 'source: [a-z]*' | sort | uniq -c</code> (L53).</li>
+    <li>Repeat the stale-jar experiment. Then run <code>java -version</code>: does your JDK have the fix?</li>
+  </ol>
+  <details class="solution"><summary>What to check</summary>
+    <p>Expect the cache to roughly halve the time, and the "shared objects file" count to jump from about 1,350 to about 2,900. On 26.0.1 the stale cache runs the old price silently. On a JDK with the fix, the run should print the "not the one used while building the AOT cache" error, and fall back to the jar.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p3">
+  <div class="label">Practice · Will the JVM use this AOT cache?</div>
+<p>Write the check the JVM should make before trusting a cache, using the rules from <a href="https://openjdk.org/jeps/483">JEP 483</a> plus the flag mismatch you saw in this part. Return <code>"use"</code> or <code>"reject: "</code> plus the <em>first</em> failing reason, checked in this order:</p>
+<ol>
+  <li><code>different JDK</code>: the release strings differ.</li>
+  <li><code>different platform</code>: the OS or the architecture differs.</li>
+  <li><code>directory on class path</code>: any entry of the production class path doesn't end in <code>.jar</code>.</li>
+  <li><code>class path mismatch</code>: the production class path doesn't <em>start with</em> the whole training class path (extra jars may only be appended).</li>
+  <li><code>jar changed: NAME</code>: a training jar's size or timestamp differs now.</li>
+  <li><code>flag mismatch</code>: <code>UseCompactObjectHeaders</code> differs.</li>
+</ol>
+  <pre class="pg-src"><code class="language-kotlin">data class Jar(val path: String, val size: Long, val modified: Long)
+
+data class Run(
+    val jdk: String,
+    val os: String,
+    val arch: String,
+    val classPath: List&lt;Jar&gt;,
+    val compactHeaders: Boolean = false,
+)
+
+fun verdict(training: Run, production: Run): String {
+    TODO("check the six rules in order; return \"use\" or \"reject: &lt;reason&gt;\"")
+}</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class AotVerdictTest {
+    private val app = Jar("app.jar", 2444, 1000)
+    private val lib = Jar("lib.jar", 90_000, 900)
+    private val trained = Run("26.0.1", "macos", "aarch64", listOf(app, lib))
+
+    @Test fun `the same setup uses the cache`() {
+        assertEquals("use", verdict(trained, trained.copy()))
+    }
+
+    @Test fun `a JDK update invalidates the cache`() {
+        assertEquals("reject: different JDK", verdict(trained, trained.copy(jdk = "26.0.2")))
+    }
+
+    @Test fun `a cache built on a Mac is useless on Linux x64`() {
+        assertEquals("reject: different platform", verdict(trained, trained.copy(os = "linux", arch = "x64")))
+    }
+
+    @Test fun `extra jars may be appended but not prepended`() {
+        val extra = Jar("metrics.jar", 5000, 1200)
+        assertEquals("appended", "use", verdict(trained, trained.copy(classPath = listOf(app, lib, extra))))
+        assertEquals("prepended", "reject: class path mismatch", verdict(trained, trained.copy(classPath = listOf(extra, app, lib))))
+        assertEquals("dropped", "reject: class path mismatch", verdict(trained, trained.copy(classPath = listOf(app))))
+    }
+
+    @Test fun `a directory on the class path is refused`() {
+        assertEquals("reject: directory on class path",
+            verdict(trained, trained.copy(classPath = listOf(app, lib, Jar("build/classes", 0, 0)))))
+    }
+
+    @Test fun `a rebuilt jar is caught even at the same size`() {
+        val rebuilt = app.copy(modified = 2000)
+        assertEquals("reject: jar changed: app.jar", verdict(trained, trained.copy(classPath = listOf(rebuilt, lib))))
+    }
+
+    @Test fun `a different object header layout is refused`() {
+        assertEquals("reject: flag mismatch", verdict(trained, trained.copy(compactHeaders = true)))
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.List;
+import java.util.Objects;
+
+public class Practice {
+    record Jar(String path, long size, long modified) { }
+
+    record Run(String jdk, String os, String arch, List&lt;Jar&gt; classPath, boolean compactHeaders) { }
+
+    static String verdict(Run training, Run production) {
+        throw new UnsupportedOperationException("TODO: check the six rules in order; return \"use\" or \"reject: &lt;reason&gt;\"");
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        Jar app = new Jar("app.jar", 2444, 1000), lib = new Jar("lib.jar", 90_000, 900), extra = new Jar("metrics.jar", 5000, 1200);
+        Run trained = new Run("26.0.1", "macos", "aarch64", List.of(app, lib), false);
+        check("same setup", "use", () -&gt; verdict(trained, trained));
+        check("JDK update", "reject: different JDK", () -&gt; verdict(trained, new Run("26.0.2", "macos", "aarch64", List.of(app, lib), false)));
+        check("Linux x64", "reject: different platform", () -&gt; verdict(trained, new Run("26.0.1", "linux", "x64", List.of(app, lib), false)));
+        check("appended jar", "use", () -&gt; verdict(trained, new Run("26.0.1", "macos", "aarch64", List.of(app, lib, extra), false)));
+        check("prepended jar", "reject: class path mismatch", () -&gt; verdict(trained, new Run("26.0.1", "macos", "aarch64", List.of(extra, app, lib), false)));
+        check("dropped jar", "reject: class path mismatch", () -&gt; verdict(trained, new Run("26.0.1", "macos", "aarch64", List.of(app), false)));
+        check("directory", "reject: directory on class path", () -&gt; verdict(trained, new Run("26.0.1", "macos", "aarch64", List.of(app, lib, new Jar("build/classes", 0, 0)), false)));
+        check("rebuilt jar, same size", "reject: jar changed: app.jar", () -&gt; verdict(trained, new Run("26.0.1", "macos", "aarch64", List.of(new Jar("app.jar", 2444, 2000), lib), false)));
+        check("compact headers", "reject: flag mismatch", () -&gt; verdict(trained, new Run("26.0.1", "macos", "aarch64", List.of(app, lib), true)));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>Write the six checks as early <code>return</code>s, in the order given. The first three are one-liners; for the third, <code>any { !it.path.endsWith(".jar") }</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>"Starts with" means: take the first <code>training.classPath.size</code> entries of production and compare their paths with the training paths. If production is shorter, <code>take</code> returns fewer entries and the comparison fails, as it should.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>For "jar changed", <code>zip</code> the training jars with that prefix and compare whole <code>Jar</code> values: data class equality covers size and timestamp at once. Java: records give the same <code>equals</code>, and <code>subList(0, n)</code> plays <code>take</code> (check the size first).</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">data class Jar(val path: String, val size: Long, val modified: Long)
+
+data class Run(
+    val jdk: String,
+    val os: String,
+    val arch: String,
+    val classPath: List&lt;Jar&gt;,
+    val compactHeaders: Boolean = false,
+)
+
+fun verdict(training: Run, production: Run): String {
+    if (training.jdk != production.jdk) return "reject: different JDK"
+    if (training.os != production.os || training.arch != production.arch) return "reject: different platform"
+    if (production.classPath.any { !it.path.endsWith(".jar") }) return "reject: directory on class path"
+    val prefix = production.classPath.take(training.classPath.size)
+    if (prefix.map { it.path } != training.classPath.map { it.path }) return "reject: class path mismatch"
+    for ((then, now) in training.classPath.zip(prefix)) {
+        if (then != now) return "reject: jar changed: ${then.path}"     // size or timestamp differs
+    }
+    if (training.compactHeaders != production.compactHeaders) return "reject: flag mismatch"
+    return "use"
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.List;
+import java.util.Objects;
+
+public class Practice {
+    record Jar(String path, long size, long modified) { }
+
+    record Run(String jdk, String os, String arch, List&lt;Jar&gt; classPath, boolean compactHeaders) { }
+
+    static String verdict(Run training, Run production) {
+        if (!training.jdk().equals(production.jdk())) return "reject: different JDK";
+        if (!training.os().equals(production.os()) || !training.arch().equals(production.arch())) return "reject: different platform";
+        for (Jar j : production.classPath()) {
+            if (!j.path().endsWith(".jar")) return "reject: directory on class path";
+        }
+        List&lt;Jar&gt; trained = training.classPath(), now = production.classPath();
+        if (now.size() &lt; trained.size()) return "reject: class path mismatch";
+        for (int i = 0; i &lt; trained.size(); i++) {
+            if (!trained.get(i).path().equals(now.get(i).path())) return "reject: class path mismatch";
+        }
+        for (int i = 0; i &lt; trained.size(); i++) {
+            if (!trained.get(i).equals(now.get(i))) return "reject: jar changed: " + trained.get(i).path();
+        }
+        if (training.compactHeaders() != production.compactHeaders()) return "reject: flag mismatch";
+        return "use";
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        Jar app = new Jar("app.jar", 2444, 1000), lib = new Jar("lib.jar", 90_000, 900), extra = new Jar("metrics.jar", 5000, 1200);
+        Run trained = new Run("26.0.1", "macos", "aarch64", List.of(app, lib), false);
+        check("same setup", "use", () -&gt; verdict(trained, trained));
+        check("JDK update", "reject: different JDK", () -&gt; verdict(trained, new Run("26.0.2", "macos", "aarch64", List.of(app, lib), false)));
+        check("Linux x64", "reject: different platform", () -&gt; verdict(trained, new Run("26.0.1", "linux", "x64", List.of(app, lib), false)));
+        check("appended jar", "use", () -&gt; verdict(trained, new Run("26.0.1", "macos", "aarch64", List.of(app, lib, extra), false)));
+        check("prepended jar", "reject: class path mismatch", () -&gt; verdict(trained, new Run("26.0.1", "macos", "aarch64", List.of(extra, app, lib), false)));
+        check("dropped jar", "reject: class path mismatch", () -&gt; verdict(trained, new Run("26.0.1", "macos", "aarch64", List.of(app), false)));
+        check("directory", "reject: directory on class path", () -&gt; verdict(trained, new Run("26.0.1", "macos", "aarch64", List.of(app, lib, new Jar("build/classes", 0, 0)), false)));
+        check("rebuilt jar, same size", "reject: jar changed: app.jar", () -&gt; verdict(trained, new Run("26.0.1", "macos", "aarch64", List.of(new Jar("app.jar", 2444, 2000), lib), false)));
+        check("compact headers", "reject: flag mismatch", () -&gt; verdict(trained, new Run("26.0.1", "macos", "aarch64", List.of(app, lib), true)));
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> A cache is a snapshot of work done for one exact setup: the same JDK build, platform, class path and object layout. Anything else means the cached classes or objects may not match what would be loaded now, so the safe answer is to ignore the cache (or, with <code>-XX:AOTMode=on</code>, refuse to start). Appending jars is allowed because classes already found earlier on the path still win.</p>
+<p><b>Common mistake.</b> Checking the class path by <em>name</em> only. A rebuilt <code>app.jar</code> keeps its name, so a name-only check trusts a stale cache and runs yesterday's code. That's exactly the JDK bug you saw in this part, JDK-8377932.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3 · Startup" data-answer="3">
+  <p class="q">What does <code>-XX:AOTMode=on</code> change when the cache can't be used?</p>
+  <div class="opts"><button>The JVM rebuilds the cache automatically</button><button>The JVM silently ignores the cache</button><button>The program runs stale cached classes</button><button>The JVM refuses to start up</button></div>
+  <p class="why">The default mode warns and runs without the cache; <code>on</code> turns that into "Error occurred during initialization of VM", so CI notices.</p>
+  <ol class="whyopts"><li>Only a training run with <code>-XX:AOTCacheOutput</code> writes a cache.</li><li>That's close to the default (it warns), which <code>on</code> is there to prevent.</li><li>A rejected cache is never used. The stale-jar run was a bug, not a mode.</li><li>Startup fails with "Unable to use AOT cache."</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3 · Startup" data-answer="0">
+  <p class="q">With <code>-Xshare:off</code>, the service loaded 2,546 classes from the JDK. Why did the default run load only 1,207 that way?</p>
+  <div class="opts"><button>The built-in CDS archive provided the rest</button><button>The default run skipped loading unused classes</button><button>The JIT compiled those classes into one</button><button>The garbage collector unloaded them very early</button></div>
+  <p class="why">Since JDK 12 the JDK ships a CDS archive of commonly used classes, mapped at startup. The AOT cache extends the same mechanism to everything your app loads.</p>
+  <ol class="whyopts"><li>1,356 classes came from the shared archive, already parsed.</li><li>Both runs loaded the same classes. Only where they came from differed.</li><li>The JIT compiles methods, and never merges classes.</li><li>Unloading happens much later, if ever, and doesn't change the load log.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3 · Startup" data-answer="2">
+  <p class="q">Your app calls <code>strlen</code> through FFM. What extra step does a GraalVM native build need?</p>
+  <div class="opts"><button>None; FFM calls work unchanged everywhere</button><button>Rewriting the call with JNI first</button><button>Registering each downcall descriptor before building</button><button>Switching off the closed-world assumption entirely</button></div>
+  <p class="why">The builder generates the downcall code ahead of time, so it must be given the function descriptors: the closed world again.</p>
+  <ol class="whyopts"><li>The JVM builds downcall stubs at run time; a native image can't, so it needs them ahead of time.</li><li>FFM is supported in Native Image. JNI would need its own metadata anyway.</li><li>The builder needs each descriptor so it can generate the stub before shipping.</li><li>The closed world is what makes a native image possible. You declare things; you don't switch it off.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p4" data-title="Final exercise"><h2>An off-heap ring buffer</h2><span class="t">~20 min</span></div>
+
+<div class="exercise">
+  <div class="label">Final: a ring buffer outside the heap, checksummed two ways</div>
+  <p>A <dfn>ring buffer</dfn> is a fixed array used as a queue: writes go in at <code>tail</code>, reads come out at <code>head</code>, and both wrap around. Logging libraries and network stacks keep them off-heap so the GC never scans or moves them.</p>
+  <ol>
+    <li><b><code>OffHeapRing(arena, capacity)</code>:</b> refuse a capacity that isn't a power of two; allocate <code>capacity</code> <code>JAVA_INT</code>s from the arena.</li>
+    <li><b><code>offer(int)</code> / <code>poll()</code>:</b> keep <code>head</code> and <code>tail</code> as ever-growing <code>long</code> counters, and find the slot with <code>counter &amp; (capacity - 1)</code> (L48). <code>offer</code> returns <code>false</code> when full; <code>poll</code> throws when empty.</li>
+    <li><b><code>checksumScalar()</code> and <code>checksumVector()</code>:</b> the wrapping <code>int</code> sum of every slot. The vector one reads straight from the segment with <code>IntVector.fromMemorySegment(I, slots, offset, ByteOrder.nativeOrder())</code>. They must agree, and you know from Part 2 why it's safe for <code>int</code>.</li>
+    <li><b><code>main</code>:</b> a 2²⁰-slot ring (4 MiB) in a confined arena: offer 0, 1, 2, poll twice, then offer until full, which wraps. Print both checksums and their median time, then prove that touching the segment after the arena closes throws.</li>
+    <li><b>Startup:</b> jar it, train an AOT cache, and fill in the table below with <code>Bench.java</code>, stopping the clock at the <code>equal</code> line. Predict first: will the cache help this program as much as it helped <code>Service</code>?</li>
+  </ol>
+  <p>Your output (Kotlin and Java print the same):</p>
+<pre class="out">int lanes: 4
+poll: 0, 1; size 1
+full after 1048575 more offers; size 1048576
+checksum scalar -1572861, vector -1572861, equal true
+checksum scalar 124 µs, vector 124 µs (median of 21 after warm-up)
+after close: Already closed</pre>
+
+  <div class="rating-group">
+    <div class="rating" data-id="final-kt" data-label="Final: off-heap ring buffer (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+    <div class="rating" data-id="final-jv" data-label="Final: off-heap ring buffer (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  </div>
+
+  <details class="solution"><summary>Reference solution</summary>
+    <div class="pair">
+      <figure class="kotlin"><figcaption>KOTLIN · RingFinal.kt</figcaption>
+<pre><code class="language-kotlin">import java.lang.foreign.Arena
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.ValueLayout.JAVA_INT
+import java.nio.ByteOrder
+import jdk.incubator.vector.IntVector
+import jdk.incubator.vector.VectorOperators.ADD
+
+val I = IntVector.SPECIES_PREFERRED
+
+/** A ring of ints that lives outside the Java heap. Single-threaded. */
+class OffHeapRing(arena: Arena, capacity: Int) {
+    init { require(capacity.countOneBits() == 1) { "capacity must be a power of two" } }
+
+    val slots: MemorySegment = arena.allocate(JAVA_INT, capacity.toLong())   // zeroed, 4-byte aligned
+    private val mask = capacity - 1L
+    private var head = 0L                 // ever-growing counters; slot = counter and mask
+    private var tail = 0L
+
+    val capacity get() = mask + 1
+    val size get() = tail - head
+
+    fun offer(value: Int): Boolean {
+        if (size == capacity) return false
+        slots.setAtIndex(JAVA_INT, tail++ and mask, value)
+        return true
+    }
+
+    fun poll(): Int {
+        check(size &gt; 0) { "empty" }
+        return slots.getAtIndex(JAVA_INT, head++ and mask)
+    }
+
+    /** Sum of every slot, wrapping on overflow: the same in any order, because Int + is associative. */
+    fun checksumScalar(): Int {
+        var sum = 0
+        for (i in 0 until capacity) sum += slots.getAtIndex(JAVA_INT, i)
+        return sum
+    }
+
+    fun checksumVector(): Int {
+        var acc = IntVector.zero(I)
+        val bytes = slots.byteSize()
+        val step = I.vectorByteSize().toLong()
+        var offset = 0L
+        while (offset + step &lt;= bytes) {
+            acc = acc.add(IntVector.fromMemorySegment(I, slots, offset, ByteOrder.nativeOrder()))
+            offset += step
+        }
+        var sum = acc.reduceLanes(ADD)
+        while (offset &lt; bytes) { sum += slots.get(JAVA_INT, offset); offset += 4 }
+        return sum
+    }
+}
+
+fun medianMicros(work: () -&gt; Int): Double {
+    val t = LongArray(21)
+    var sink = 0
+    for (round in -20 until 21) {                            // 20 warm-up rounds
+        val start = System.nanoTime()
+        sink += work()
+        if (round &gt;= 0) t[round] = System.nanoTime() - start
+    }
+    if (sink == 42) println()
+    t.sort()
+    return t[10] / 1000.0
+}
+
+fun main() {
+    println("int lanes: ${I.length()}")
+    val escaped: MemorySegment
+    Arena.ofConfined().use { arena -&gt;
+        val ring = OffHeapRing(arena, 1 shl 20)              // 4 MiB off-heap
+        repeat(3) { ring.offer(it) }
+        println("poll: ${ring.poll()}, ${ring.poll()}; size ${ring.size}")
+        var written = 0
+        while (ring.offer(written)) written++                // fill, wrapping past the end
+        println("full after $written more offers; size ${ring.size}")
+        val s = ring.checksumScalar()
+        val v = ring.checksumVector()
+        println("checksum scalar $s, vector $v, equal ${s == v}")
+        println("checksum scalar %.0f µs, vector %.0f µs (median of 21 after warm-up)".format(
+            medianMicros(ring::checksumScalar), medianMicros(ring::checksumVector)))
+        escaped = ring.slots
+    }
+    try {
+        escaped.get(JAVA_INT, 0)
+    } catch (e: IllegalStateException) {
+        println("after close: ${e.message}")
+    }
+}</code></pre></figure>
+      <figure class="java"><figcaption>JAVA · RingFinal.java</figcaption>
+<pre><code class="language-java">import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.nio.ByteOrder;
+import java.util.Arrays;
+import jdk.incubator.vector.IntVector;
+import jdk.incubator.vector.VectorOperators;
+import jdk.incubator.vector.VectorSpecies;
+
+public class RingFinal {
+    static final VectorSpecies&lt;Integer&gt; I = IntVector.SPECIES_PREFERRED;
+
+    /** A ring of ints that lives outside the Java heap. Single-threaded. */
+    static final class OffHeapRing {
+        private final MemorySegment slots;
+        private final long mask;
+        private long head, tail;                    // ever-growing counters; slot = counter &amp; mask
+
+        OffHeapRing(Arena arena, int capacity) {
+            if (Integer.bitCount(capacity) != 1) throw new IllegalArgumentException("capacity must be a power of two");
+            slots = arena.allocate(ValueLayout.JAVA_INT, capacity);   // zeroed, 4-byte aligned
+            mask = capacity - 1;
+        }
+
+        long capacity() { return mask + 1; }
+        long size()     { return tail - head; }
+
+        boolean offer(int value) {
+            if (size() == capacity()) return false;
+            slots.setAtIndex(ValueLayout.JAVA_INT, tail++ &amp; mask, value);
+            return true;
+        }
+
+        int poll() {
+            if (size() == 0) throw new IllegalStateException("empty");
+            return slots.getAtIndex(ValueLayout.JAVA_INT, head++ &amp; mask);
+        }
+
+        /** Sum of every slot, wrapping on overflow: the same in any order, because int + is associative. */
+        int checksumScalar() {
+            int sum = 0;
+            for (long i = 0; i &lt; capacity(); i++) sum += slots.getAtIndex(ValueLayout.JAVA_INT, i);
+            return sum;
+        }
+
+        int checksumVector() {
+            var acc = IntVector.zero(I);
+            long bytes = slots.byteSize(), step = I.vectorByteSize(), offset = 0;
+            for (; offset + step &lt;= bytes; offset += step) {
+                acc = acc.add(IntVector.fromMemorySegment(I, slots, offset, ByteOrder.nativeOrder()));
+            }
+            int sum = acc.reduceLanes(VectorOperators.ADD);
+            for (; offset &lt; bytes; offset += 4) sum += slots.get(ValueLayout.JAVA_INT, offset);
+            return sum;
+        }
+    }
+
+    interface IntWork { int run(); }
+
+    static double medianMicros(IntWork w) {
+        long[] t = new long[21];
+        int sink = 0;
+        for (int round = -20; round &lt; 21; round++) {           // 20 warm-up rounds
+            long start = System.nanoTime();
+            sink += w.run();
+            if (round &gt;= 0) t[round] = System.nanoTime() - start;
+        }
+        if (sink == 42) System.out.println();
+        Arrays.sort(t);
+        return t[10] / 1000.0;
+    }
+
+    public static void main(String[] args) {
+        System.out.println("int lanes: " + I.length());
+        MemorySegment escaped;
+        try (Arena arena = Arena.ofConfined()) {
+            var ring = new OffHeapRing(arena, 1 &lt;&lt; 20);           // 4 MiB off-heap
+            for (int i = 0; i &lt; 3; i++) ring.offer(i);
+            System.out.println("poll: " + ring.poll() + ", " + ring.poll() + "; size " + ring.size());
+            int written = 0;
+            while (ring.offer(written)) written++;                // fill, wrapping past the end
+            System.out.println("full after " + written + " more offers; size " + ring.size());
+            int s = ring.checksumScalar(), v = ring.checksumVector();
+            System.out.println("checksum scalar " + s + ", vector " + v + ", equal " + (s == v));
+            System.out.printf("checksum scalar %.0f µs, vector %.0f µs (median of 21 after warm-up)%n",
+                medianMicros(ring::checksumScalar), medianMicros(ring::checksumVector));
+            escaped = ring.slots;
+        }
+        try {
+            escaped.get(ValueLayout.JAVA_INT, 0);
+        } catch (IllegalStateException e) {
+            System.out.println("after close: " + e.getMessage());
+        }
+    }
+}</code></pre></figure>
+    </div>
+    <p><b>Equal speeds?</b> Yes, and that's Part 2 again: C2 auto-vectorized the scalar loop over the segment. With <code>-XX:-UseSuperWord</code> the scalar checksum took 248 µs (Kotlin 249) and the vector one stayed at 123–124. Both read 4 MiB in about 124 µs, roughly 34 GB/s, so memory bandwidth, not arithmetic, is now the limit (L22).</p>
+    <p><b>The startup table, and a surprise.</b> Median of 31 runs, launch to the <code>equal</code> line:</p>
+    <table class="vs">
+      <tr><th></th><th><code>-Xshare:off</code></th><th>default CDS</th><th><code>-XX:AOTCache</code></th></tr>
+      <tr><td>Java</td><td>139 ms</td><td>117 ms</td><td>129 ms</td></tr>
+      <tr><td>Kotlin</td><td>126 ms</td><td>91 ms</td><td>119 ms</td></tr>
+    </table>
+    <p>The cache didn't help; within the noise it was slightly worse. (The machine was busy: the spread was 80–200 ms, so only big differences count.) Two reasons. The training run said why it cached less: with <code>--add-modules</code> it printed <code>archivedBootLayer not available, disabling full module graph</code>, so the module setup isn't cached and 78 classes still came from elsewhere. And this program's first 100 ms are spent running the fill loop and JIT-compiling it, not loading classes. JEP 515's profiles help the JIT start earlier, but the code still has to be compiled. The lesson: the AOT cache speeds up class loading and linking, so measure whether your startup is actually spent there.</p>
+  </details>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p4"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="1">
+  <p class="q">L24: your service allocates 2 GB in a shared arena. Which tool's heap view shows it?</p>
+  <div class="opts"><button>A heap dump's biggest-objects list</button><button>None; it's not heap memory</button><button>The young generation's GC log</button><button>The old generation's GC log</button></div>
+  <p class="why">Arena memory is native, so the heap tools of <a href="0024-garbage-collection-and-profiling.html">L24</a> show only the tiny segment objects. It still counts against a container's limit, so size the heap with it in mind.</p>
+  <ol class="whyopts"><li>The dump holds the <code>MemorySegment</code> object, a few bytes. The 2 GB is elsewhere.</li><li>Off-heap memory is outside the GC's world, which is the point, and the risk.</li><li>The GC never allocated it, so it never logs it.</li><li>Promotion moves heap objects. Native memory never enters a generation.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="3">
+  <p class="q">L22: the vector checksum hit about 34 GB/s and stopped getting faster. What limits it now?</p>
+  <div class="opts"><button>The number of SIMD lanes</button><button>Pauses from the garbage collector</button><button>Bounds checks on every access</button><button>How fast memory delivers data</button></div>
+  <p class="why">Four megabytes stream through the cache hierarchy (<a href="0022-the-os-and-the-memory-hierarchy.html">L22</a>). Once the arithmetic is fast enough, waiting for memory dominates, and both versions wait equally.</p>
+  <ol class="whyopts"><li>More lanes would do the adds faster, but the adds were already waiting on memory.</li><li>Off-heap memory isn't scanned or moved, and nothing was allocated in the loop.</li><li>C2 hoists most bounds checks out of the loop. They're not the bottleneck here.</li><li>Memory bandwidth, not computation, is the limit once the loop is vectorized.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="0">
+  <p class="q">L23: why can the AOT cache store JIT profiles but still not skip warm-up entirely?</p>
+  <div class="opts"><button>Methods must still be compiled each run</button><button>Profiles are deleted after the first run</button><button>The interpreter is disabled by the cache</button><button>Profiles only work with the ZGC collector</button></div>
+  <p class="why">JEP 515 lets the JIT "generate native code immediately upon application startup", but generating it still takes time on every run. That's the gap Native Image closes by compiling before shipping.</p>
+  <ol class="whyopts"><li>Profiles tell C2 what to compile sooner. The compiling still happens in each run.</li><li>The cache is read-only and reused by every run with the same setup.</li><li>The interpreter still runs code until it's compiled, cache or not.</li><li>JEP 516 made cached objects work with any GC. Profiles never needed a particular one.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>Name the four kinds of arena, and say when each frees its memory.</li>
+    <li>Write the four FFM steps to call <code>strlen</code> from memory: linker, lookup, descriptor, call.</li>
+    <li>Why can C2 auto-vectorize an <code>int</code> sum but not a <code>float</code> sum? Give the two-line example that proves it.</li>
+    <li>Write <code>loopBound</code>, and say what the tail loop is for.</li>
+    <li>List four things that must match between an AOT training run and production, and what <code>-XX:AOTMode=on</code> adds.</li>
+    <li>When would you pick Native Image over the AOT cache, and what does the closed world cost an FFM user?</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary sources for this elective</b>
+  <a href="https://openjdk.org/jeps/454">JEP 454: Foreign Function &amp; Memory API</a>, especially its Motivation section on JNI and direct buffers, with the <a href="https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/lang/foreign/Arena.html">Arena</a> and <a href="https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/lang/foreign/Linker.html">Linker</a> Javadoc; <a href="https://openjdk.org/jeps/529">JEP 529: Vector API (Eleventh Incubator)</a>, whose Description walks through a vector loop step by step; and <a href="https://openjdk.org/jeps/483">JEP 483: Ahead-of-Time Class Loading &amp; Linking</a> for the AOT cache's rules, with <a href="https://openjdk.org/projects/leyden/">Project Leyden</a> for where it's going.
+</div>
+
+<p><b>Reference sheet:</b> <a href="../reference/runtime-and-os.html">Runtime &amp; OS</a>.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "would FFM help my Android app?" or "how would I train an AOT cache for a Spring Boot app in CI?" are exactly the right kind.</p>
+
+<div class="lesson-nav">
+  <a href="0024-garbage-collection-and-profiling.html">← L24 · Garbage Collection &amp; Profiling</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

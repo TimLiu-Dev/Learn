@@ -1,0 +1,1954 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E26 · Stream Processing</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body data-lesson="e26">
+<main>
+
+<div class="kicker">Elective E26 · Distributed systems · take after L57 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>Stream Processing</h1>
+<p class="subtitle">L42 handed jobs to a queue and threw each one away once it was done. A stream processor keeps the log and computes over it forever. This lesson builds the log, makes "exactly once" honest, and counts clicks per minute correctly when events arrive late, twice, or out of order.</p>
+
+<div class="lesson-meta">
+  <span><b>~90–105 min</b> · warm-up + 3 parts + final</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<p class="note"><b>Optional elective.</b> No core lesson or project depends on it. It assumes <a href="0042-scaling-out.html#p3">L42</a> (queues, at-least-once delivery, idempotent consumers, backpressure, dead letters), <a href="0043-trade-offs-and-resilience.html#p2">L43</a> (retries and idempotency keys), <a href="0056-storage-engines-and-other-data-models.html#p1">L56</a> (append-only logs and offsets), <a href="0057-time-order-and-agreement.html">L57</a> (why clocks lie, 2PC, the outbox) and <a href="0058-software-architecture.html#p4">L58</a> (domain events). You don't need Kafka installed: everything runs in one JVM.</p>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  A click-stream pipeline of your own: a keyed producer that sometimes sends twice, a three-partition log, a consumer group whose members crash at random and restart from their checkpoints, and per-minute event-time windows with a watermark. Over 200 seeded runs it produces exactly the right counts, and three deliberately broken versions get them wrong every time.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · The log as a data structure</a><span class="t">20 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · Exactly-once in practice</a><span class="t">18 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · Time, windows and watermarks</a><span class="t">22 min</span></li>
+  <li data-part="p4"><a href="#p4">Final exercise: a click-stream pipeline</a><span class="t">20 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e26/</code>. Every output on this page comes from a real run: JDK 26.0.1 and Kotlin 2.4.20 on an Apple M5 Max. As in L57, the "cluster" is objects in one JVM and every random choice comes from a seeded <code>java.util.Random</code>, so Kotlin and Java print identical output and every failure can be replayed. Kafka facts are quoted from the <a href="https://kafka.apache.org/44/design/design/">Apache Kafka 4.4 documentation</a>, the current release as of late 2026.</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L42, L57 and L58</h2><span class="t">~5 min</span></div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="2">
+  <p class="q">L42's worker sends an email, then crashes before it acks the message. The queue delivers at least once. What happens next?</p>
+  <div class="opts"><button>The job is lost forever</button><button>The queue blocks every worker</button><button>The email is sent twice</button><button>The broker cancels the email</button></div>
+  <p class="why">The message becomes visible again after its timeout and another worker repeats the job. At-least-once means "never lost, sometimes repeated", which is why L42 made the consumer idempotent (<a href="0042-scaling-out.html#p3">L42 Part 3</a>).</p>
+  <ol class="whyopts"><li>That's at-most-once. Acking after the work is exactly what keeps the job from being lost.</li><li>Other messages keep flowing; only this one waits out its visibility timeout.</li><li>The queue can't tell "crashed before the work" from "after", so it redelivers, and the email goes out again.</li><li>A queue can't undo an email that has left the building. Only an idempotent consumer avoids the repeat.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="0">
+  <p class="q">Two phones stamp each click with their own wall clock. Why can't you sort by those stamps to get the true order?</p>
+  <div class="opts"><button>Clocks drift, skew and jump</button><button>Timestamps are stored as strings</button><button>Sorting long values loses precision</button><button>Phones never share time zones</button></div>
+  <p class="why">L57 Part 1: each device's clock drifts, NTP corrects it in jumps, and two clocks never agree exactly. Today you'll still use those stamps (as <em>event time</em>), but you'll never assume they arrive in order.</p>
+  <ol class="whyopts"><li>Skewed clocks can put a later event before an earlier one, as L57's last-writer-wins demo showed.</li><li>Epoch millis are numbers. The problem is the clocks, not the format.</li><li>Sorting <code>Long</code>s is exact. The stamps themselves are wrong.</li><li>Epoch time is the same instant in every zone; zones only affect display.</li></ol>
+</div>
+<div class="quiz" data-id="w-3" data-group="Warm-up" data-answer="3">
+  <p class="q">With a transactional outbox (L57, L58), the event is saved in the same transaction as the order. What must its consumers still handle?</p>
+  <div class="opts"><button>Events lost before the commit</button><button>Rows locked by the relay</button><button>Events from a different database</button><button>Duplicate deliveries of one event</button></div>
+  <p class="why">microservices.io's caveat, quoted in L57: "The Message relay might publish a message more than once." The outbox fixes loss, not duplicates; consumers stay idempotent.</p>
+  <ol class="whyopts"><li>That's the problem the outbox solves: the event commits with the order or not at all.</li><li>The relay reads committed rows; it doesn't hold the business transaction's locks.</li><li>Each service has its own outbox in its own database. That's not the risk.</li><li>A relay that crashes after publishing, before marking the row sent, publishes it again.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>The log as a data structure</h2><span class="t">~20 min</span></div>
+
+<p>L42 ended with a one-line contrast: queues delete a message once it's acked, while a <em>log</em> keeps everything and lets each reader remember where it is. Kafka's introduction puts it this way: "Events in a topic can be read as often as needed-unlike traditional messaging systems, events are not deleted after consumption. Instead, you define for how long Kafka should retain your events through a per-topic configuration setting, after which old events will be discarded" (<a href="https://kafka.apache.org/44/getting-started/introduction/">Kafka: Introduction</a>). That's L56's append-only log, turned into a shared service. Five ideas make it work:</p>
+<ul>
+  <li><b>Topic and partitions.</b> A <dfn>topic</dfn> is a named stream, split into <dfn>partitions</dfn> so that many machines can share it. "Events with the same event key (e.g., a customer or vehicle ID) are written to the same partition, and Kafka guarantees that any consumer of a given topic-partition will always read that partition's events in exactly the same order as they were written" (same page). Order is promised <em>per partition</em>, never across the topic.</li>
+  <li><b>Keys pick partitions by hash.</b> "We expose the interface for semantic partitioning by allowing the user to specify a key to partition by and using this to hash to a partition" (<a href="https://kafka.apache.org/44/design/design/#the-producer">Kafka design: the producer</a>). This is L19's hashing and L42's sharding, once more.</li>
+  <li><b>Offsets.</b> Each record gets the next number in its partition, its <dfn>offset</dfn>. A reader's whole progress is one number per partition: "the position of a consumer in each partition is just a single integer, the offset of the next message to consume" (<a href="https://kafka.apache.org/44/design/design/#the-consumer">Kafka design: consumer position</a>).</li>
+  <li><b>Consumer groups.</b> A topic's partitions are shared among the members of a <dfn>consumer group</dfn>: each partition "is consumed by exactly one consumer within each subscribing consumer group at any given time" (same section). Two groups reading one topic each see every record; inside a group, members split the work. When a member joins or leaves, the group <dfn>rebalances</dfn>.</li>
+  <li><b>Retention.</b> Old records are deleted by age or size, not by being read. A reader whose saved offset was deleted must start somewhere else; Kafka's <code>auto.offset.reset</code> says where: "earliest: automatically reset the offset to the earliest offset", "latest: automatically reset the offset to the latest offset", or "none: throw exception to the consumer" (<a href="https://kafka.apache.org/44/configuration/consumer-configs/">consumer configs</a>).</li>
+</ul>
+<p>Here are all five in one file, with no Kafka, then the most important experiment of the lesson: when to save your offset.</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Log.kt</figcaption>
+<pre><code class="language-kotlin">// An append-only, partitioned log in one JVM: topics, partitions chosen by key hash,
+// offsets, retention, and a consumer group that commits its offsets.
+
+data class Record(val offset: Long, val key: String, val value: String)
+
+class Partition(private val retain: Int) {
+    private val records = ArrayList&lt;Record&gt;()   // records[i] has offset startOffset + i
+    var startOffset = 0L                         // oldest offset still kept
+        private set
+    val endOffset get() = startOffset + records.size   // the offset the next append gets
+
+    fun append(key: String, value: String): Long {
+        val r = Record(endOffset, key, value)
+        records.add(r)
+        while (records.size &gt; retain) { records.removeAt(0); startOffset++ }   // retention
+        return r.offset
+    }
+
+    fun read(from: Long, max: Int): List&lt;Record&gt; {
+        if (from &lt; startOffset) throw IndexOutOfBoundsException("offset $from was deleted; log starts at $startOffset")
+        val i = (from - startOffset).toInt()
+        return records.subList(i, minOf(records.size, i + max)).toList()
+    }
+}
+
+class Topic(val name: String, partitions: Int, retain: Int = 1_000) {
+    val partitions = List(partitions) { Partition(retain) }
+    fun partitionFor(key: String) = Math.floorMod(key.hashCode(), partitions.size)
+    fun send(key: String, value: String): Pair&lt;Int, Long&gt; {
+        val p = partitionFor(key)
+        return p to partitions[p].append(key, value)
+    }
+}
+
+class Group(val topic: Topic) {
+    val committed = HashMap&lt;Int, Long&gt;()        // partition -&gt; next offset to read
+    val members = sortedSetOf&lt;String&gt;()
+
+    // Round-robin: partition i goes to the (i mod n)-th member in sorted order.
+    fun assignment(): Map&lt;String, List&lt;Int&gt;&gt; {
+        val ms = members.toList()
+        return ms.associateWith { m -&gt; topic.partitions.indices.filter { ms[it % ms.size] == m } }
+    }
+}
+
+// Reads one partition in batches of 3 and "crashes" while handling crashAt.
+fun consume(log: Partition, group: Group, commitFirst: Boolean, crashAt: String?): List&lt;String&gt; {
+    val handled = mutableListOf&lt;String&gt;()
+    while (true) {
+        val from = group.committed[0] ?: log.startOffset
+        val batch = log.read(from, 3)
+        if (batch.isEmpty()) return handled
+        if (commitFirst) group.committed[0] = batch.last().offset + 1      // at-most-once
+        for (r in batch) {
+            if (r.value == crashAt) return handled                           // crash mid-batch
+            handled += r.value
+        }
+        if (!commitFirst) group.committed[0] = batch.last().offset + 1     // at-least-once
+    }
+}
+
+fun main() {
+    val clicks = Topic("clicks", partitions = 3)
+    for ((user, page) in listOf("ana" to "/home", "ben" to "/home", "cy" to "/cart", "ana" to "/cart",
+                                "dee" to "/home", "ben" to "/pay", "ana" to "/pay")) {
+        val (p, off) = clicks.send(user, page)
+        println("send $user $page -&gt; partition $p offset $off")
+    }
+    clicks.partitions.forEachIndexed { i, p -&gt;
+        println("partition $i: " + p.read(0, 10).joinToString { "${it.offset}:${it.key}${it.value}" })
+    }
+
+    val g = Group(clicks)
+    g.members += listOf("c1", "c2"); println("members c1,c2    -&gt; ${g.assignment()}")
+    g.members += "c3";               println("c3 joins         -&gt; ${g.assignment()}")
+    g.members -= "c1";               println("c1 leaves        -&gt; ${g.assignment()}")
+
+    val log = Partition(retain = 100)
+    for (i in 0..5) log.append("k", "e$i")
+    for (commitFirst in listOf(true, false)) {
+        val grp = Group(Topic("t", 1))
+        val run1 = consume(log, grp, commitFirst, crashAt = "e4")
+        val run2 = consume(log, grp, commitFirst, crashAt = null)     // the restarted consumer
+        println((if (commitFirst) "commit, then process: " else "process, then commit: ") +
+                "before crash $run1, after restart $run2")
+    }
+
+    val short = Partition(retain = 4)
+    for (i in 0..5) short.append("k", "r$i")
+    val stale = 1L
+    try { short.read(stale, 10) } catch (e: IndexOutOfBoundsException) {
+        println("retention: ${e.message}; reset to earliest -&gt; " + short.read(short.startOffset, 10).map { it.value })
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Log.java</figcaption>
+<pre><code class="language-java">// An append-only, partitioned log in one JVM: topics, partitions chosen by key hash,
+// offsets, retention, and a consumer group that commits its offsets.
+import java.util.*;
+
+public class Log {
+    record Record(long offset, String key, String value) {}
+
+    static class Partition {
+        private final int retain;
+        private final ArrayList&lt;Record&gt; records = new ArrayList&lt;&gt;();   // records[i] has offset startOffset + i
+        private long startOffset = 0;                                  // oldest offset still kept
+        Partition(int retain) { this.retain = retain; }
+        long startOffset() { return startOffset; }
+        long endOffset() { return startOffset + records.size(); }      // the offset the next append gets
+
+        long append(String key, String value) {
+            Record r = new Record(endOffset(), key, value);
+            records.add(r);
+            while (records.size() &gt; retain) { records.remove(0); startOffset++; }   // retention
+            return r.offset();
+        }
+
+        List&lt;Record&gt; read(long from, int max) {
+            if (from &lt; startOffset) throw new IndexOutOfBoundsException("offset " + from + " was deleted; log starts at " + startOffset);
+            int i = (int) (from - startOffset);
+            return List.copyOf(records.subList(i, Math.min(records.size(), i + max)));
+        }
+    }
+
+    static class Topic {
+        final String name;
+        final List&lt;Partition&gt; partitions = new ArrayList&lt;&gt;();
+        Topic(String name, int partitions, int retain) {
+            this.name = name;
+            for (int i = 0; i &lt; partitions; i++) this.partitions.add(new Partition(retain));
+        }
+        int partitionFor(String key) { return Math.floorMod(key.hashCode(), partitions.size()); }
+        long[] send(String key, String value) {
+            int p = partitionFor(key);
+            return new long[] { p, partitions.get(p).append(key, value) };
+        }
+    }
+
+    static class Group {
+        final Topic topic;
+        final Map&lt;Integer, Long&gt; committed = new HashMap&lt;&gt;();   // partition -&gt; next offset to read
+        final TreeSet&lt;String&gt; members = new TreeSet&lt;&gt;();
+        Group(Topic topic) { this.topic = topic; }
+
+        // Round-robin: partition i goes to the (i mod n)-th member in sorted order.
+        Map&lt;String, List&lt;Integer&gt;&gt; assignment() {
+            List&lt;String&gt; ms = new ArrayList&lt;&gt;(members);
+            Map&lt;String, List&lt;Integer&gt;&gt; out = new LinkedHashMap&lt;&gt;();
+            for (String m : ms) out.put(m, new ArrayList&lt;&gt;());
+            for (int p = 0; p &lt; topic.partitions.size(); p++) out.get(ms.get(p % ms.size())).add(p);
+            return out;
+        }
+    }
+
+    // Reads one partition in batches of 3 and "crashes" while handling crashAt.
+    static List&lt;String&gt; consume(Partition log, Group group, boolean commitFirst, String crashAt) {
+        List&lt;String&gt; handled = new ArrayList&lt;&gt;();
+        while (true) {
+            long from = group.committed.getOrDefault(0, log.startOffset());
+            List&lt;Record&gt; batch = log.read(from, 3);
+            if (batch.isEmpty()) return handled;
+            long next = batch.get(batch.size() - 1).offset() + 1;
+            if (commitFirst) group.committed.put(0, next);                  // at-most-once
+            for (Record r : batch) {
+                if (r.value().equals(crashAt)) return handled;               // crash mid-batch
+                handled.add(r.value());
+            }
+            if (!commitFirst) group.committed.put(0, next);                 // at-least-once
+        }
+    }
+
+    public static void main(String[] args) {
+        Topic clicks = new Topic("clicks", 3, 1_000);
+        String[][] sends = { {"ana", "/home"}, {"ben", "/home"}, {"cy", "/cart"}, {"ana", "/cart"},
+                             {"dee", "/home"}, {"ben", "/pay"}, {"ana", "/pay"} };
+        for (String[] s : sends) {
+            long[] po = clicks.send(s[0], s[1]);
+            System.out.println("send " + s[0] + " " + s[1] + " -&gt; partition " + po[0] + " offset " + po[1]);
+        }
+        for (int i = 0; i &lt; clicks.partitions.size(); i++) {
+            StringJoiner j = new StringJoiner(", ");
+            for (Record r : clicks.partitions.get(i).read(0, 10)) j.add(r.offset() + ":" + r.key() + r.value());
+            System.out.println("partition " + i + ": " + j);
+        }
+
+        Group g = new Group(clicks);
+        g.members.addAll(List.of("c1", "c2")); System.out.println("members c1,c2    -&gt; " + g.assignment());
+        g.members.add("c3");                   System.out.println("c3 joins         -&gt; " + g.assignment());
+        g.members.remove("c1");                System.out.println("c1 leaves        -&gt; " + g.assignment());
+
+        Partition log = new Partition(100);
+        for (int i = 0; i &lt;= 5; i++) log.append("k", "e" + i);
+        for (boolean commitFirst : new boolean[] { true, false }) {
+            Group grp = new Group(new Topic("t", 1, 100));
+            List&lt;String&gt; run1 = consume(log, grp, commitFirst, "e4");
+            List&lt;String&gt; run2 = consume(log, grp, commitFirst, null);     // the restarted consumer
+            System.out.println((commitFirst ? "commit, then process: " : "process, then commit: ")
+                    + "before crash " + run1 + ", after restart " + run2);
+        }
+
+        Partition shortLog = new Partition(4);
+        for (int i = 0; i &lt;= 5; i++) shortLog.append("k", "r" + i);
+        long stale = 1;
+        try { shortLog.read(stale, 10); } catch (IndexOutOfBoundsException e) {
+            List&lt;String&gt; vals = new ArrayList&lt;&gt;();
+            for (Record r : shortLog.read(shortLog.startOffset(), 10)) vals.add(r.value());
+            System.out.println("retention: " + e.getMessage() + "; reset to earliest -&gt; " + vals);
+        }
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">send ana /home -&gt; partition 1 offset 0
+send ben /home -&gt; partition 0 offset 0
+send cy /cart -&gt; partition 1 offset 1
+send ana /cart -&gt; partition 1 offset 2
+send dee /home -&gt; partition 2 offset 0
+send ben /pay -&gt; partition 0 offset 1
+send ana /pay -&gt; partition 1 offset 3
+partition 0: 0:ben/home, 1:ben/pay
+partition 1: 0:ana/home, 1:cy/cart, 2:ana/cart, 3:ana/pay
+partition 2: 0:dee/home
+members c1,c2    -&gt; {c1=[0, 2], c2=[1]}
+c3 joins         -&gt; {c1=[0], c2=[1], c3=[2]}
+c1 leaves        -&gt; {c2=[0, 2], c3=[1]}
+commit, then process: before crash [e0, e1, e2, e3], after restart []
+process, then commit: before crash [e0, e1, e2, e3], after restart [e3, e4, e5]
+retention: offset 1 was deleted; log starts at 2; reset to earliest -&gt; [r2, r3, r4, r5]</pre>
+<ul>
+  <li><b>All of ana's clicks are in partition 1</b>, in the order she made them: <code>/home</code>, <code>/cart</code>, <code>/pay</code>. Anyone reading partition 1 sees her funnel in order. Nobody can say whether ben's <code>/pay</code> (partition 0) came before cy's <code>/cart</code> (partition 1), and the log doesn't pretend to know.</li>
+  <li><b>Rebalancing</b> deals partitions out again. With three partitions, a fourth member would sit idle: partitions are the unit of parallelism, so choose their number for the most consumers you'll ever want.</li>
+  <li><b>The last two lines are the delivery semantics.</b> Both consumers crashed while handling <code>e4</code>. The one that committed first had already saved offset 6, so its restart found nothing: <code>e4</code> and <code>e5</code> were never processed. The one that processed first restarted from offset 3 and handled <code>e3</code> twice.</li>
+</ul>
+
+<h3>At most, at least, exactly once</h3>
+<p>Kafka's documentation names the same three guarantees L42 did: "At most once—Messages may be lost but are never redelivered. At least once—Messages are never lost but may be redelivered. Exactly once—Each message is processed once and only once" (<a href="https://kafka.apache.org/44/design/design/#message-delivery-semantics">Kafka design: Message Delivery Semantics</a>). And it traces each one to the order of two steps, just as the run above did. Save the position, then process: "there is a possibility that the consumer process crashes after saving its position but before saving the output of its message processing … This corresponds to 'at-most-once' semantics". Process, then save: "there is a possibility that the consumer process crashes after processing messages but before saving its position … This corresponds to the 'at-least-once' semantics in the case of consumer failure." The default is the safe one: "Kafka guarantees at-least-once delivery by default" (same section).</p>
+<p>The same section warns about the third: "Many systems claim to provide 'exactly-once' delivery semantics, but it is important to read the fine print, because sometimes these claims are misleading (i.e. they don't translate to the case where consumers or producers can fail, cases where there are multiple consumer processes, or cases where data written to disk can be lost)." Part 2 reads that fine print.</p>
+<p class="note"><b>Simplifications, honestly.</b> Real partitions are files of segments, and retention deletes whole segment files; <code>removeAt(0)</code> is the toy version. Kafka's producer chooses "a partition based on a hash of the key" with its own hash function (<code>partitioner.class</code>, producer configs), and its default assignor isn't this round-robin: "The default assignor is [RangeAssignor, CooperativeStickyAssignor], which will use the RangeAssignor by default" (<code>partition.assignment.strategy</code>, consumer configs). The ideas carry over unchanged.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> <code>data class Record</code> and a Java <code>record</code> are now equivalent. <code>val endOffset get() = …</code> is a computed property; Java writes a method. <code>var startOffset … private set</code> gives a public getter with a private setter in two lines. <code>clicks.send(user, page)</code> returns a <code>Pair</code> that destructures as <code>val (p, off)</code>; Java returns a <code>long[]</code> or declares a record. <code>ms.associateWith { … }</code> builds the assignment map in one expression, where Java fills a <code>LinkedHashMap</code> in two loops. And <code>sortedSetOf</code> is <code>TreeSet</code>.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: a consumer that survives a rebalance</div>
+  <ol>
+    <li>From a blank file, write <code>Partition</code> (append, read, retention by count) and <code>Topic</code> with key-hash partitioning.</li>
+    <li>Add a <code>Group</code> with committed offsets per partition. Run two members over a 3-partition topic of 30 records, each processing batches of 4 and committing after each batch. Halfway through, remove one member and rebalance. Count how many records were processed twice, and explain which ones.</li>
+    <li>Set retention to 5 records per partition, and make one member pause long enough for its committed offset to be deleted. Implement <code>earliest</code> and <code>latest</code> resets and print what each one skips or repeats.</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>With commit-after-batch, the only duplicates are records from the departing member's last uncommitted batch: the new owner starts at the last committed offset, so up to 3 records repeat. Nothing is lost. With retention, <code>earliest</code> skips only what was deleted (data you can never get back), and <code>latest</code> also skips everything written while the reader was paused. That's why <code>earliest</code> is the usual choice for pipelines that must count everything, and why a consumer that falls behind retention is an alert, not a log line.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p1">
+  <div class="label">Practice · Route keys and share partitions</div>
+<p>Two small functions every partitioned log needs.</p>
+<ul><li><code>partitionFor(key, partitions)</code>: the same key always goes to the same partition, in <code>0 until partitions</code>, even when <code>hashCode()</code> is negative.</li>
+<li><code>assign(partitions, members)</code>: sort the member names, then give partition <code>i</code> to the <code>(i mod n)</code>-th member. Every member appears in the map, even with no partitions.</li></ul>
+  <pre class="pg-src"><code class="language-kotlin">fun partitionFor(key: String, partitions: Int): Int =
+    TODO("hash the key into 0 until partitions, negative hash codes included")
+
+fun assign(partitions: Int, members: List&lt;String&gt;): Map&lt;String, List&lt;Int&gt;&gt; =
+    TODO("round-robin over the members in sorted order")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PartitionTest {
+    @Test fun `the same key always lands in the same partition`() {
+        assertEquals(partitionFor("ana", 3), partitionFor("ana", 3))
+        assertEquals("ana has hashCode ${"ana".hashCode()}", Math.floorMod("ana".hashCode(), 3), partitionFor("ana", 3))
+    }
+
+    @Test fun `negative hash codes still give a valid partition`() {
+        for (key in listOf("polygenelubricants", "zzzzzzzz", "ana", "")) {
+            val p = partitionFor(key, 3)
+            assertTrue("\"$key\" (hashCode ${key.hashCode()}) went to partition $p", p in 0 until 3)
+        }
+    }
+
+    @Test fun `partitions go round-robin over sorted members`() {
+        assertEquals(mapOf("c1" to listOf(0, 2), "c2" to listOf(1)), assign(3, listOf("c2", "c1")))
+    }
+
+    @Test fun `a member with nothing to do still appears`() {
+        assertEquals(mapOf("a" to listOf(0), "b" to listOf(1), "c" to emptyList&lt;Int&gt;()), assign(2, listOf("c", "b", "a")))
+    }
+
+    @Test fun `every partition has exactly one owner`() {
+        val owned = assign(7, listOf("x", "y", "z")).values.flatten().sorted()
+        assertEquals((0 until 7).toList(), owned)
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    static int partitionFor(String key, int partitions) {
+        throw new UnsupportedOperationException("TODO: hash the key into 0..partitions-1, negative hash codes included");
+    }
+
+    static Map&lt;String, List&lt;Integer&gt;&gt; assign(int partitions, List&lt;String&gt; members) {
+        throw new UnsupportedOperationException("TODO: round-robin over the members in sorted order");
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("the same key always lands in the same partition", Math.floorMod("ana".hashCode(), 3), () -&gt; partitionFor("ana", 3));
+        check("negative hash codes still give a valid partition", true, () -&gt; {
+            for (String key : List.of("polygenelubricants", "zzzzzzzz", "ana", "")) {
+                int p = partitionFor(key, 3);
+                if (p &lt; 0 || p &gt;= 3) return false;
+            }
+            return true;
+        });
+        check("partitions go round-robin over sorted members", Map.of("c1", List.of(0, 2), "c2", List.of(1)), () -&gt; assign(3, List.of("c2", "c1")));
+        check("a member with nothing to do still appears", Map.of("a", List.of(0), "b", List.of(1), "c", List.of()), () -&gt; assign(2, List.of("c", "b", "a")));
+        check("every partition has exactly one owner", List.of(0, 1, 2, 3, 4, 5, 6), () -&gt; {
+            List&lt;Integer&gt; owned = new ArrayList&lt;&gt;();
+            assign(7, List.of("x", "y", "z")).values().forEach(owned::addAll);
+            Collections.sort(owned);
+            return owned;
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p><code>hashCode()</code> can be negative, and <code>%</code> keeps the sign of the left side. Which function from <a href="0048-maths-for-computer-science.html">L48</a> always returns a value in <code>0 until n</code>?</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p><code>Math.floorMod(key.hashCode(), partitions)</code>. Don't reach for <code>Math.abs</code>: <code>"polygenelubricants".hashCode()</code> is <code>Int.MIN_VALUE</code>, and its absolute value doesn't fit in an <code>Int</code>. For <code>assign</code>, sort first, then for each member keep the partitions <code>p</code> with <code>sorted[p % n] == member</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p><code>val ms = members.sorted(); return ms.associateWith { m -&gt; (0 until partitions).filter { ms[it % ms.size] == m } }</code>. In Java, build a <code>LinkedHashMap</code> with an empty list per member first, then loop over the partitions.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">// floorMod is never negative for a positive divisor, unlike % (and unlike Math.abs(Int.MIN_VALUE)).
+fun partitionFor(key: String, partitions: Int): Int = Math.floorMod(key.hashCode(), partitions)
+
+fun assign(partitions: Int, members: List&lt;String&gt;): Map&lt;String, List&lt;Int&gt;&gt; {
+    val ms = members.sorted()
+    return ms.associateWith { m -&gt; (0 until partitions).filter { ms[it % ms.size] == m } }
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    static int partitionFor(String key, int partitions) {
+        return Math.floorMod(key.hashCode(), partitions);   // floorMod is never negative for a positive divisor
+    }
+
+    static Map&lt;String, List&lt;Integer&gt;&gt; assign(int partitions, List&lt;String&gt; members) {
+        List&lt;String&gt; ms = new ArrayList&lt;&gt;(members);
+        Collections.sort(ms);
+        Map&lt;String, List&lt;Integer&gt;&gt; out = new LinkedHashMap&lt;&gt;();
+        for (String m : ms) out.put(m, new ArrayList&lt;&gt;());
+        for (int p = 0; p &lt; partitions; p++) out.get(ms.get(p % ms.size())).add(p);
+        return out;
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("the same key always lands in the same partition", Math.floorMod("ana".hashCode(), 3), () -&gt; partitionFor("ana", 3));
+        check("negative hash codes still give a valid partition", true, () -&gt; {
+            for (String key : List.of("polygenelubricants", "zzzzzzzz", "ana", "")) {
+                int p = partitionFor(key, 3);
+                if (p &lt; 0 || p &gt;= 3) return false;
+            }
+            return true;
+        });
+        check("partitions go round-robin over sorted members", Map.of("c1", List.of(0, 2), "c2", List.of(1)), () -&gt; assign(3, List.of("c2", "c1")));
+        check("a member with nothing to do still appears", Map.of("a", List.of(0), "b", List.of(1), "c", List.of()), () -&gt; assign(2, List.of("c", "b", "a")));
+        check("every partition has exactly one owner", List.of(0, 1, 2, 3, 4, 5, 6), () -&gt; {
+            List&lt;Integer&gt; owned = new ArrayList&lt;&gt;();
+            assign(7, List.of("x", "y", "z")).values().forEach(owned::addAll);
+            Collections.sort(owned);
+            return owned;
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> <code>floorMod</code> with a positive divisor always returns <code>0 ≤ r &lt; n</code>, so every key has a valid home, and the same key always gets the same one. That's what lets Kafka promise order per key: all of a user's clicks sit in one partition. Sorting the members before dealing out partitions means every member computes the same assignment from the same list.</p>
+<p><b>Common mistake.</b> <code>Math.abs(key.hashCode()) % n</code>. It works for almost every key, then fails for the one whose hash is <code>Int.MIN_VALUE</code>: <code>Math.abs</code> returns it unchanged (still negative), and the producer crashes with an index out of range, or worse, writes nowhere.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1 · The log" data-answer="1">
+  <p class="q">For each partition it reads, what does a consumer group need to remember?</p>
+  <div class="opts"><button>An ack flag per record</button><button>One offset: the next record</button><button>A copy of every record</button><button>The producer's latest sequence number</button></div>
+  <p class="why">Partitions are read in order by one member at a time, so progress is a single number per partition. Kafka calls this the reason acknowledgements are "very cheap" (<a href="https://kafka.apache.org/44/design/design/#the-consumer">Kafka design</a>).</p>
+  <ol class="whyopts"><li>That's what queues like L42's keep per message. A log needs no per-record state.</li><li>Everything before the offset is done and everything after isn't, so one number says it all.</li><li>The records stay in the log; the reader only needs its position.</li><li>Sequence numbers belong to producers and the broker (Part 2), not to readers.</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1 · The log" data-answer="0">
+  <p class="q">A consumer saves its offset, then processes the batch, and crashes halfway through it. Which guarantee does it give?</p>
+  <div class="opts"><button>At-most-once: records can be lost</button><button>At-least-once: records can be repeated</button><button>Exactly-once: every record exactly once</button><button>None: the order becomes random</button></div>
+  <p class="why">The restart begins after the saved offset, so the unprocessed rest of the batch is skipped. That's Kafka's own description of at-most-once.</p>
+  <ol class="whyopts"><li>The saved offset already points past records nobody processed.</li><li>Repeats come from processing first and saving after, the opposite order.</li><li>A crash between the two steps always breaks one of them; Part 2 shows how to remove the gap.</li><li>Order within a partition never changes; the question is only lost or repeated records.</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1 · The log" data-answer="2">
+  <div class="q"><p>A partitioner written with <code>Math.abs</code>. What does this print?</p>
+<pre><code class="language-kotlin">fun main() {
+    val h = "polygenelubricants".hashCode()     // happens to be Int.MIN_VALUE
+    println("${Math.abs(h) % 3} ${Math.floorMod(h, 3)}")
+}</code></pre></div>
+  <div class="opts"><button><code>2 1</code></button><button><code>1 1</code></button><button><code>-2 1</code></button><button><code>-2 -2</code></button></div>
+  <p class="why"><code>Math.abs(Int.MIN_VALUE)</code> is <code>Int.MIN_VALUE</code>, because +2,147,483,648 doesn't fit in an <code>Int</code> (<a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Math.html#abs(int)"><code>Math.abs</code></a>: "if the argument is equal to the value of <code>Integer.MIN_VALUE</code>, the most negative representable int value, the result is that same value, which is negative"). Then <code>%</code> keeps the sign: −2. <code>floorMod</code> gives 1.</p>
+  <ol class="whyopts"><li>That assumes <code>abs</code> made the hash positive. For this one value it can't.</li><li>Only <code>floorMod</code> lands in 0..2. The <code>abs</code> route stays negative.</li><li>A negative "partition" from <code>abs</code>, and a valid one from <code>floorMod</code>.</li><li><code>floorMod</code> with a positive divisor is never negative (<a href="0048-maths-for-computer-science.html">L48</a>).</li></ol>
+</div>
+<div class="quiz" data-id="p1-4" data-group="Part 1 · The log" data-answer="1">
+  <div class="q"><p>Committing every two records, with a crash on <code>d</code> the first time. What does this print?</p>
+<pre><code class="language-kotlin">fun main() {
+    val log = listOf("a", "b", "c", "d")
+    var committed = 0
+    val done = mutableListOf&lt;String&gt;()
+    for (attempt in 1..2) {
+        var pos = committed                              // a restart resumes here
+        while (pos &lt; log.size) {
+            if (attempt == 1 &amp;&amp; log[pos] == "d") break   // crash
+            done += log[pos]
+            pos++
+            if (pos % 2 == 0) committed = pos            // commit every 2 records
+        }
+    }
+    println(done)
+}</code></pre></div>
+  <div class="opts"><button><code>[a, b, c, d]</code></button><button><code>[a, b, c, c, d]</code></button><button><code>[a, b, d]</code></button><button><code>[a, b, a, b, c, d]</code></button></div>
+  <p class="why">The first attempt handles a, b (commit 2) and c, then crashes on d before committing. The restart resumes at offset 2, so c is handled again. At-least-once: nothing lost, c repeated.</p>
+  <ol class="whyopts"><li>That would need a commit after c, but commits happen only at even positions.</li><li>c was processed but not committed, so the restart repeats it.</li><li>Nothing is lost: the crash happened before d was processed, and the restart reaches it.</li><li>Offset 2 was committed after b, so a and b aren't repeated.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>Exactly-once in practice</h2><span class="t">~18 min</span></div>
+
+<p>L42 said "exactly-once delivery" over an unreliable network isn't possible, and that systems give you an exactly-once <em>effect</em>: at-least-once delivery plus something that makes repeats harmless. Kafka's design does the same thing at two places in the pipeline. Duplicates can enter <b>when a producer writes</b>, and <b>when a consumer reads</b>.</p>
+
+<h3>Writing: the idempotent producer</h3>
+<p>"If a producer attempts to publish a message and experiences a network error, it cannot be sure if this error happened before or after the message was committed." Resending is at-least-once again. Kafka's fix, since version 0.11: "the Kafka producer also supports an idempotent delivery option which guarantees that resending will not result in duplicate entries in the log. To achieve this, the broker assigns each producer an ID and deduplicates messages using a sequence number that is sent by the producer along with every message" (<a href="https://kafka.apache.org/44/design/design/#message-delivery-semantics">Message Delivery Semantics</a>). It's now on by default: "Idempotence is enabled by default if no conflicting configurations are set" (<code>enable.idempotence</code>, <a href="https://kafka.apache.org/44/configuration/producer-configs/">producer configs</a>).</p>
+<p>That's L43's idempotency key, with a twist: the key is a <em>counter</em>, so the broker needs only the last number per producer, not a set of every key ever seen. A gap in the numbers also tells the broker something was lost.</p>
+
+<h3>Reading: keep the offset with the output</h3>
+<p>Now the consumer. For output to another Kafka topic, Kafka has transactions (below). For anything else, the documentation gives a simpler rule: "The classic way of achieving this would be to introduce a two-phase commit between the storage of the consumer position and the storage of the consumers output. This can be handled more simply and generally by letting the consumer store its offset in the same place as its output" (same section). If your counts live in PostgreSQL, store the offset in PostgreSQL too, in the same transaction (<a href="0036-transactions-and-jdbc.html">L36</a>). On restart, read the offset from there. Here's both halves, and a crash at <em>every</em> possible step:</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Exactly.kt</figcaption>
+<pre><code class="language-kotlin">// Two halves of exactly-once: a broker that drops retried duplicates (idempotent producer),
+// and a consumer that stores its offset in the same place as its output.
+
+class Broker(private val idempotent: Boolean) {
+    val log = mutableListOf&lt;String&gt;()
+    private val lastSeq = HashMap&lt;Long, Int&gt;()          // producer id -&gt; last sequence number written
+
+    fun append(producerId: Long, seq: Int, value: String): String {
+        if (idempotent) {
+            val last = lastSeq[producerId] ?: -1
+            if (seq &lt;= last) return "DUPLICATE"           // already written: ack again, write nothing
+            if (seq != last + 1) return "OUT_OF_ORDER (expected ${last + 1})"
+            lastSeq[producerId] = seq
+        }
+        log += value
+        return "OK"
+    }
+}
+
+// The producer resends until it gets an answer. The network loses the first answer for "b".
+fun produce(broker: Broker): List&lt;String&gt; {
+    var lostAcks = 1
+    for ((seq, v) in listOf("a", "b", "c").withIndex()) {
+        while (true) {
+            val reply = broker.append(producerId = 7, seq = seq, value = v)
+            if (v == "b" &amp;&amp; lostAcks &gt; 0) { lostAcks--; continue }   // reply lost: retry
+            check(reply == "OK" || reply == "DUPLICATE")
+            break
+        }
+    }
+    return broker.log
+}
+
+val clicks = listOf("/home", "/cart", "/home", "/pay", "/home", "/cart")
+
+// A "database" whose single write method is atomic, like one SQL transaction.
+class Db { var counts = mapOf&lt;String, Int&gt;(); var offset = 0 }
+
+class Crash : RuntimeException()
+
+// Counts clicks per page. Every state change is a step; the run dies just before step crashAt.
+fun countClicks(db: Db, committed: IntArray, offsetInDb: Boolean, crashAt: Int) {
+    var steps = 0
+    fun step() { if (steps++ == crashAt) throw Crash() }
+    var pos = if (offsetInDb) db.offset else committed[0]          // where a restarted consumer resumes
+    while (pos &lt; clicks.size) {
+        val page = clicks[pos]
+        val newCounts = db.counts + (page to (db.counts[page] ?: 0) + 1)
+        step()
+        if (offsetInDb) { db.counts = newCounts; db.offset = pos + 1 }   // one transaction
+        else {
+            db.counts = newCounts
+            step()
+            committed[0] = pos + 1                                        // separate offset commit
+        }
+        pos++
+    }
+}
+
+fun main() {
+    println("idempotence off: log = ${produce(Broker(idempotent = false))}")
+    println("idempotence on:  log = ${produce(Broker(idempotent = true))}")
+    val b = Broker(idempotent = true)
+    println("seq 0 -&gt; ${b.append(9, 0, "x")}, seq 2 -&gt; ${b.append(9, 2, "z")}")
+
+    val truth = clicks.groupingBy { it }.eachCount()
+    println("truth: $truth")
+    for (offsetInDb in listOf(false, true)) {
+        var wrong = 0; var points = 0; var example = ""
+        for (crashAt in 0..20) {
+            val db = Db(); val committed = intArrayOf(0)
+            try { countClicks(db, committed, offsetInDb, crashAt) } catch (e: Crash) {
+                points++
+                countClicks(db, committed, offsetInDb, crashAt = -1)      // restart, no crash this time
+                if (db.counts != truth) { wrong++; if (example == "") example = " e.g. ${db.counts}" }
+            }
+        }
+        println((if (offsetInDb) "offset in the same transaction: " else "offset committed separately:    ") +
+                "$points crash points, $wrong wrong$example")
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Exactly.java</figcaption>
+<pre><code class="language-java">// Two halves of exactly-once: a broker that drops retried duplicates (idempotent producer),
+// and a consumer that stores its offset in the same place as its output.
+import java.util.*;
+
+public class Exactly {
+    static class Broker {
+        final List&lt;String&gt; log = new ArrayList&lt;&gt;();
+        private final boolean idempotent;
+        private final Map&lt;Long, Integer&gt; lastSeq = new HashMap&lt;&gt;();   // producer id -&gt; last sequence number written
+        Broker(boolean idempotent) { this.idempotent = idempotent; }
+
+        String append(long producerId, int seq, String value) {
+            if (idempotent) {
+                int last = lastSeq.getOrDefault(producerId, -1);
+                if (seq &lt;= last) return "DUPLICATE";                  // already written: ack again, write nothing
+                if (seq != last + 1) return "OUT_OF_ORDER (expected " + (last + 1) + ")";
+                lastSeq.put(producerId, seq);
+            }
+            log.add(value);
+            return "OK";
+        }
+    }
+
+    // The producer resends until it gets an answer. The network loses the first answer for "b".
+    static List&lt;String&gt; produce(Broker broker) {
+        int lostAcks = 1;
+        List&lt;String&gt; values = List.of("a", "b", "c");
+        for (int seq = 0; seq &lt; values.size(); seq++) {
+            String v = values.get(seq);
+            while (true) {
+                String reply = broker.append(7, seq, v);
+                if (v.equals("b") &amp;&amp; lostAcks &gt; 0) { lostAcks--; continue; }   // reply lost: retry
+                if (!reply.equals("OK") &amp;&amp; !reply.equals("DUPLICATE")) throw new IllegalStateException(reply);
+                break;
+            }
+        }
+        return broker.log;
+    }
+
+    static final List&lt;String&gt; CLICKS = List.of("/home", "/cart", "/home", "/pay", "/home", "/cart");
+
+    // A "database" whose single write method is atomic, like one SQL transaction.
+    static class Db { Map&lt;String, Integer&gt; counts = new LinkedHashMap&lt;&gt;(); int offset = 0; }
+
+    static class Crash extends RuntimeException {}
+
+    // Counts clicks per page. Every state change is a step; the run dies just before step crashAt.
+    static void countClicks(Db db, int[] committed, boolean offsetInDb, int crashAt) {
+        int[] steps = {0};
+        Runnable step = () -&gt; { if (steps[0]++ == crashAt) throw new Crash(); };
+        int pos = offsetInDb ? db.offset : committed[0];                     // where a restarted consumer resumes
+        while (pos &lt; CLICKS.size()) {
+            String page = CLICKS.get(pos);
+            Map&lt;String, Integer&gt; newCounts = new LinkedHashMap&lt;&gt;(db.counts);
+            newCounts.merge(page, 1, Integer::sum);
+            step.run();
+            if (offsetInDb) { db.counts = newCounts; db.offset = pos + 1; }   // one transaction
+            else {
+                db.counts = newCounts;
+                step.run();
+                committed[0] = pos + 1;                                       // separate offset commit
+            }
+            pos++;
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println("idempotence off: log = " + produce(new Broker(false)));
+        System.out.println("idempotence on:  log = " + produce(new Broker(true)));
+        Broker b = new Broker(true);
+        System.out.println("seq 0 -&gt; " + b.append(9, 0, "x") + ", seq 2 -&gt; " + b.append(9, 2, "z"));
+
+        Map&lt;String, Integer&gt; truth = new LinkedHashMap&lt;&gt;();
+        for (String c : CLICKS) truth.merge(c, 1, Integer::sum);
+        System.out.println("truth: " + truth);
+        for (boolean offsetInDb : new boolean[] { false, true }) {
+            int wrong = 0, points = 0; String example = "";
+            for (int crashAt = 0; crashAt &lt;= 20; crashAt++) {
+                Db db = new Db(); int[] committed = {0};
+                try { countClicks(db, committed, offsetInDb, crashAt); } catch (Crash e) {
+                    points++;
+                    countClicks(db, committed, offsetInDb, -1);              // restart, no crash this time
+                    if (!db.counts.equals(truth)) { wrong++; if (example.isEmpty()) example = " e.g. " + db.counts; }
+                }
+            }
+            System.out.println((offsetInDb ? "offset in the same transaction: " : "offset committed separately:    ")
+                    + points + " crash points, " + wrong + " wrong" + example);
+        }
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">idempotence off: log = [a, b, b, c]
+idempotence on:  log = [a, b, c]
+seq 0 -&gt; OK, seq 2 -&gt; OUT_OF_ORDER (expected 1)
+truth: {/home=3, /cart=2, /pay=1}
+offset committed separately:    12 crash points, 6 wrong e.g. {/home=4, /cart=2, /pay=1}
+offset in the same transaction: 6 crash points, 0 wrong</pre>
+<ul>
+  <li><b>Lines 1–2:</b> the answer to <code>b</code> was lost, the producer resent it, and without idempotence the log holds <code>b</code> twice. With it, the broker answered <code>DUPLICATE</code> to the retry and wrote nothing.</li>
+  <li><b>Line 3:</b> sequence 2 after 0 means 1 went missing, and the broker refuses rather than silently accept a hole. Real Kafka allows several batches in flight per connection, and the broker "only retains at most 5 batches for each producer" (<code>max.in.flight.requests.per.connection</code>, producer configs); the idea is the same.</li>
+  <li><b>The last two lines try every crash point.</b> With the offset committed separately, a crash between "counts written" and "offset saved" double-counts a click: 6 wrong totals out of 12 crash points. With the offset in the same atomic write, there's nowhere to crash in between: 0 wrong. That isn't luck, it's an exhaustive check of every step, the idea <a href="e27-fuzzing-and-formal-methods.html">E27</a> turns into model checking.</li>
+</ul>
+
+<h3>Read-process-write inside Kafka: transactions</h3>
+<p>When a job reads one topic and writes another, its "output storage" is Kafka itself, so Kafka can do the atomic write: "The consumer's position is stored as a message in an internal topic, so we can write the offset to Kafka in the same transaction as the output topics receiving the processed data. If the transaction is aborted, the consumer's stored position will revert to its old value … and the produced data on the output topics will not be visible to other consumers, depending on their 'isolation level'" (Message Delivery Semantics). Readers opt in with <code>isolation.level=read_committed</code>: "consumer.poll() will only return transactional messages which have been committed" (consumer configs). The three ingredients, in the docs' own words (<a href="https://kafka.apache.org/44/design/design/#using-transactions">Using Transactions</a>):</p>
+<ol>
+  <li>"The consumer uses partition assignment to ensure that it is the only consumer in the consumer group currently processing each partition."</li>
+  <li>"The producer uses transactions so that all the records it produces, and any offsets it updates on behalf of the consumer, are performed atomically."</li>
+  <li>"it is advisable to use one producer instance for each consumer instance."</li>
+</ol>
+<p>It's the same rule as above, offset and output in one atomic write, and the scope is just as precise: "Exactly-once delivery for other destination systems generally requires cooperation with such systems". Sending an email or calling a payment API is outside every transaction; those still need L43's idempotency keys.</p>
+
+<h3>The outbox, revisited</h3>
+<p>L57's outbox relay "might publish a message more than once". Now you can see the cleanest fix. The outbox row's id is already a per-source, increasing number, so a consumer can do exactly what the broker did with sequence numbers: keep the highest outbox id applied per source, <em>in the same transaction as its own update</em>, and skip anything at or below it. Duplicates from the relay become harmless, and a gap tells you the relay skipped something. When ids aren't ordered (several relays, say), fall back to L42's table of processed event ids with a unique key.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> The local function <code>fun step()</code> inside <code>countClicks</code> can change the enclosing <code>var steps</code>; Java's lambda can't assign a local, hence <code>int[] steps = {0}</code> (<a href="0014-lambdas-and-higher-order-functions.html">L14</a>). <code>db.counts + (page to n)</code> builds a new read-only map in one expression; Java copies a <code>LinkedHashMap</code> and calls <code>merge</code>. <code>check(…)</code> throws <code>IllegalStateException</code>; Java writes the <code>if</code> and <code>throw</code>. Named arguments make <code>broker.append(producerId = 7, seq = seq, value = v)</code> self-explaining.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: exactly-once into SQLite</div>
+  <ol>
+    <li>Using sqlite-jdbc as in L36, create <code>page_counts(page PRIMARY KEY, n)</code> and <code>offsets(topic, partition, next_offset)</code>.</li>
+    <li>Consume Part 1's log in batches of 3. In <em>one</em> transaction per batch, upsert the counts and update <code>next_offset</code>. On start, read <code>next_offset</code> from the table, not from memory.</li>
+    <li>Kill the program with <code>kill -9</code> (L53) at random moments while it runs in a loop over a large log, restart it each time, and compare the final counts with a single clean run.</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>The counts always match. A crash before <code>COMMIT</code> rolls back both the counts and the offset, so the batch is redone; a crash after it keeps both, so the batch is skipped. Now move the offset update into a second transaction and repeat: within a few kills you'll see counts too high, exactly the "offset committed separately" line above. SQLite makes the single transaction durable with its journal (<a href="0056-storage-engines-and-other-data-models.html#p2">L56</a>).</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p2">
+  <div class="label">Practice · A broker that ignores retries</div>
+<p>Make <code>IdempotentLog.append(producerId, seq, value)</code> safe to retry, the way an idempotent producer's broker is. Each producer numbers its messages 0, 1, 2, … on its own.</p>
+<ul><li>The next expected number: write the value, return <code>"OK"</code>.</li>
+<li>A number already written (a retry): write nothing, return <code>"DUPLICATE"</code>.</li>
+<li>A number that skips ahead: throw <code>IllegalStateException</code>, because a message went missing.</li></ul>
+  <pre class="pg-src"><code class="language-kotlin">class IdempotentLog {
+    val records = mutableListOf&lt;String&gt;()
+
+    fun append(producerId: Long, seq: Int, value: String): String =
+        TODO("compare seq with the last sequence number written for this producer")
+}</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Test
+
+class IdempotentLogTest {
+    @Test fun `messages in order are written`() {
+        val log = IdempotentLog()
+        assertEquals("OK", log.append(1, 0, "a"))
+        assertEquals("OK", log.append(1, 1, "b"))
+        assertEquals(listOf("a", "b"), log.records)
+    }
+
+    @Test fun `a retry is acknowledged but not written again`() {
+        val log = IdempotentLog()
+        log.append(1, 0, "a"); log.append(1, 1, "b")
+        assertEquals("DUPLICATE", log.append(1, 1, "b"))
+        assertEquals("DUPLICATE", log.append(1, 0, "a"))
+        assertEquals(listOf("a", "b"), log.records)
+    }
+
+    @Test fun `the same value twice is two real messages`() {
+        val log = IdempotentLog()
+        assertEquals("OK", log.append(1, 0, "+1"))
+        assertEquals("OK", log.append(1, 1, "+1"))
+        assertEquals("two clicks, both counted", listOf("+1", "+1"), log.records)
+    }
+
+    @Test fun `each producer has its own sequence`() {
+        val log = IdempotentLog()
+        assertEquals("OK", log.append(1, 0, "a"))
+        assertEquals("OK", log.append(2, 0, "x"))
+        assertEquals("OK", log.append(2, 1, "y"))
+        assertEquals("OK", log.append(1, 1, "b"))
+        assertEquals(listOf("a", "x", "y", "b"), log.records)
+    }
+
+    @Test fun `a gap in the sequence is an error`() {
+        val log = IdempotentLog()
+        log.append(1, 0, "a")
+        assertThrows(IllegalStateException::class.java) { log.append(1, 2, "c") }
+        assertThrows(IllegalStateException::class.java) { log.append(5, 1, "first message must be 0") }
+        assertEquals(listOf("a"), log.records)
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    static class IdempotentLog {
+        final List&lt;String&gt; records = new ArrayList&lt;&gt;();
+
+        String append(long producerId, int seq, String value) {
+            throw new UnsupportedOperationException("TODO: compare seq with the last sequence number written for this producer");
+        }
+    }
+
+    // CHECKS
+    static Object gap(IdempotentLog log, long producer, int seq) {
+        try { log.append(producer, seq, "?"); return "accepted seq " + seq; }
+        catch (IllegalStateException e) { return "rejected"; }
+    }
+
+    public static void main(String[] args) {
+        check("messages in order are written", List.of("OK", "OK", List.of("a", "b")), () -&gt; {
+            IdempotentLog log = new IdempotentLog();
+            return List.of(log.append(1, 0, "a"), log.append(1, 1, "b"), log.records);
+        });
+        check("a retry is acknowledged but not written again", List.of("DUPLICATE", "DUPLICATE", List.of("a", "b")), () -&gt; {
+            IdempotentLog log = new IdempotentLog();
+            log.append(1, 0, "a"); log.append(1, 1, "b");
+            return List.of(log.append(1, 1, "b"), log.append(1, 0, "a"), log.records);
+        });
+        check("the same value twice is two real messages", List.of("+1", "+1"), () -&gt; {
+            IdempotentLog log = new IdempotentLog();
+            log.append(1, 0, "+1"); log.append(1, 1, "+1");
+            return log.records;
+        });
+        check("each producer has its own sequence", List.of("a", "x", "y", "b"), () -&gt; {
+            IdempotentLog log = new IdempotentLog();
+            log.append(1, 0, "a"); log.append(2, 0, "x"); log.append(2, 1, "y"); log.append(1, 1, "b");
+            return log.records;
+        });
+        check("a gap in the sequence is an error", List.of("rejected", "rejected", List.of("a")), () -&gt; {
+            IdempotentLog log = new IdempotentLog();
+            log.append(1, 0, "a");
+            return List.of(gap(log, 1, 2), gap(log, 5, 1), log.records);
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>Keep a map from producer id to the <em>last</em> sequence number you wrote for it. A producer you've never seen has "last = −1", so its first message must be 0.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>Three cases, in this order: <code>seq &lt;= last</code> is a retry; <code>seq == last + 1</code> is the next message; anything else is a gap. Kotlin's <code>check(condition) { message }</code> throws <code>IllegalStateException</code> for you.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p><code>val last = lastSeq[producerId] ?: -1</code>, then <code>if (seq &lt;= last) return "DUPLICATE"</code>, <code>check(seq == last + 1)</code>, record the new last, append, return <code>"OK"</code>. In Java: <code>lastSeq.getOrDefault(producerId, -1)</code> and an explicit <code>throw new IllegalStateException(...)</code>.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">class IdempotentLog {
+    val records = mutableListOf&lt;String&gt;()
+    private val lastSeq = HashMap&lt;Long, Int&gt;()      // producer id -&gt; last sequence number written
+
+    fun append(producerId: Long, seq: Int, value: String): String {
+        val last = lastSeq[producerId] ?: -1
+        if (seq &lt;= last) return "DUPLICATE"
+        check(seq == last + 1) { "producer $producerId sent $seq, expected ${last + 1}" }
+        lastSeq[producerId] = seq
+        records += value
+        return "OK"
+    }
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    static class IdempotentLog {
+        final List&lt;String&gt; records = new ArrayList&lt;&gt;();
+        private final Map&lt;Long, Integer&gt; lastSeq = new HashMap&lt;&gt;();   // producer id -&gt; last sequence number written
+
+        String append(long producerId, int seq, String value) {
+            int last = lastSeq.getOrDefault(producerId, -1);
+            if (seq &lt;= last) return "DUPLICATE";
+            if (seq != last + 1) throw new IllegalStateException("producer " + producerId + " sent " + seq + ", expected " + (last + 1));
+            lastSeq.put(producerId, seq);
+            records.add(value);
+            return "OK";
+        }
+    }
+
+    // CHECKS
+    static Object gap(IdempotentLog log, long producer, int seq) {
+        try { log.append(producer, seq, "?"); return "accepted seq " + seq; }
+        catch (IllegalStateException e) { return "rejected"; }
+    }
+
+    public static void main(String[] args) {
+        check("messages in order are written", List.of("OK", "OK", List.of("a", "b")), () -&gt; {
+            IdempotentLog log = new IdempotentLog();
+            return List.of(log.append(1, 0, "a"), log.append(1, 1, "b"), log.records);
+        });
+        check("a retry is acknowledged but not written again", List.of("DUPLICATE", "DUPLICATE", List.of("a", "b")), () -&gt; {
+            IdempotentLog log = new IdempotentLog();
+            log.append(1, 0, "a"); log.append(1, 1, "b");
+            return List.of(log.append(1, 1, "b"), log.append(1, 0, "a"), log.records);
+        });
+        check("the same value twice is two real messages", List.of("+1", "+1"), () -&gt; {
+            IdempotentLog log = new IdempotentLog();
+            log.append(1, 0, "+1"); log.append(1, 1, "+1");
+            return log.records;
+        });
+        check("each producer has its own sequence", List.of("a", "x", "y", "b"), () -&gt; {
+            IdempotentLog log = new IdempotentLog();
+            log.append(1, 0, "a"); log.append(2, 0, "x"); log.append(2, 1, "y"); log.append(1, 1, "b");
+            return log.records;
+        });
+        check("a gap in the sequence is an error", List.of("rejected", "rejected", List.of("a")), () -&gt; {
+            IdempotentLog log = new IdempotentLog();
+            log.append(1, 0, "a");
+            return List.of(gap(log, 1, 2), gap(log, 5, 1), log.records);
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> A sequence number names a message by <em>who sent it and when</em>, not by what it says. The broker only needs one number per producer to tell "I already have this" from "this is new", which is why Kafka's broker "assigns each producer an ID and deduplicates messages using a sequence number". The gap check matters too: if message 1 is lost and 2 arrives, writing 2 would silently reorder or lose data.</p>
+<p><b>Common mistake.</b> Deduplicating by <em>value</em>. Two clicks that both say <code>"+1"</code> are two real events, and a value-based check drops the second one. Retries and genuine repeats look identical by content; only an identity (a sequence number, or an event id) tells them apart.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2 · Exactly-once" data-answer="0">
+  <p class="q">Why does an idempotent producer's broker dedupe by producer id and sequence number, rather than by message content?</p>
+  <div class="opts"><button>Equal contents can be different events</button><button>Comparing message contents is too slow</button><button>Content is encrypted inside the broker</button><button>Sequence numbers also compress the log</button></div>
+  <p class="why">Two clicks that both say "+1 /home" are two real events, and a retry looks identical to them. Only an identity tells a retry from a repeat, which is this part's practice.</p>
+  <ol class="whyopts"><li>A retry and a genuine repeat have the same bytes; only the sequence number differs.</li><li>Speed isn't the issue: content-based dedup gives wrong answers, however fast.</li><li>Brokers store the bytes producers send. Encryption has nothing to do with it.</li><li>Sequence numbers add a few bytes. Compression is a separate feature.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2 · Exactly-once" data-answer="3">
+  <p class="q">A consumer writes page counts to PostgreSQL. What gives exactly-once effect when it crashes?</p>
+  <div class="opts"><button>Commit offsets to Kafka more often</button><button>Enable idempotence on the producer only</button><button>Process each record on two consumers</button><button>Store offsets in the same transaction</button></div>
+  <p class="why">Kafka's own advice: "letting the consumer store its offset in the same place as its output". Then counts and position can't disagree, whatever moment the crash comes.</p>
+  <ol class="whyopts"><li>Committing more often shrinks the window for duplicates but never closes it.</li><li>That stops duplicates on the write side. The consumer can still double-count after a crash.</li><li>Two consumers would count every record twice, and a group allows one owner per partition.</li><li>One atomic write covers both, so a crash leaves both old or both new.</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2 · Exactly-once" data-answer="2">
+  <div class="q"><p>Java: a broker keeps the last sequence number per producer. What does this print?</p>
+<pre><code class="language-java">import java.util.*;
+
+public class Seq {
+    public static void main(String[] args) {
+        Map&lt;String, Integer&gt; last = new HashMap&lt;&gt;();
+        List&lt;String&gt; log = new ArrayList&lt;&gt;();
+        String[][] sends = { {"p1", "0", "a"}, {"p2", "0", "x"}, {"p1", "1", "b"},
+                             {"p1", "1", "b"}, {"p2", "0", "x"}, {"p1", "0", "a"} };
+        for (String[] s : sends) {
+            int seq = Integer.parseInt(s[1]);
+            if (seq &gt; last.getOrDefault(s[0], -1)) { last.put(s[0], seq); log.add(s[2]); }
+        }
+        System.out.println(log);
+    }
+}</code></pre></div>
+  <div class="opts"><button><code>[a, x, b, b, x, a]</code></button><button><code>[a, b]</code></button><button><code>[a, x, b]</code></button><button><code>[a, x, b, a]</code></button></div>
+  <p class="why">p1 writes 0 and 1, p2 writes 0. The last three sends have sequence numbers already written for their producer, so they're dropped.</p>
+  <ol class="whyopts"><li>That's the log with no deduplication at all.</li><li>p2 has its own sequence, so its first message <code>x</code> is new.</li><li>Each producer's numbers are checked separately, and every retry is at or below the last.</li><li>p1's sequence 0 is below its last (1), so the late <code>a</code> is a duplicate.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>Time, windows and watermarks</h2><span class="t">~22 min</span></div>
+
+<p>You can't count "all clicks" in a stream that never ends. You count them per <dfn>window</dfn>: per minute, per hour. But which minute does a click belong to? The 2015 Dataflow paper (Akidau et al., <a href="https://www.vldb.org/pvldb/vol8/p1792-Akidau.pdf"><em>The Dataflow Model</em></a>, VLDB), whose ideas Apache Flink says it "implements many techniques from", separates two clocks:</p>
+<ul>
+  <li><b>Event time</b>, "the time at which the event itself actually occurred, i.e. a record of system clock time (for whatever system generated the event) at the time of occurrence";</li>
+  <li><b>Processing time</b>, "the time at which an event is observed at any given point during processing within the pipeline, i.e. the current time according to the system clock" (§1.3).</li>
+</ul>
+<p>Phones go offline, networks queue, consumers restart and replay. So the two drift apart, and processing-time results depend on all of that. Flink's docs: "in distributed and asynchronous environments processing time does not provide determinism", while "an hourly event time window will contain all records that carry an event timestamp that falls into that hour, regardless of the order in which they arrive, or when they are processed" (<a href="https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/">Flink 2.3: Timely Stream Processing</a>).</p>
+
+<h3>Windows</h3>
+<p>"Fixed windows (sometimes called tumbling windows) are defined by a static window size, e.g. hourly windows or daily windows." "Sliding windows are defined by a window size and slide period, e.g. hourly windows starting every minute. The period may be less than the size, which means the windows may overlap", and "Fixed windows are really a special case of sliding windows where size equals period" (Dataflow §1.2). In code, a tumbling window's start is <code>t − floorMod(t, size)</code>, the same <code>floorMod</code> as the partitioner; a sliding window event belongs to <code>size / slide</code> windows.</p>
+
+<h3>Watermarks: when is a window done?</h3>
+<p>If events can arrive out of order, when do you emit the count for 12:00–12:01? You need a signal that event time has moved on. That's a <dfn>watermark</dfn>. Flink: "A Watermark(t) declares that event time has reached time t in that stream, meaning that there should be no more elements from the stream with a timestamp t' &lt;= t". The simplest way to make one is to trail the largest event time seen by a fixed delay: you bet that nothing arrives more than <em>delay</em> seconds out of order. The Dataflow paper is frank that this is a bet, a "lower bound (often heuristically established)", with two failure modes: watermarks are "sometimes too fast, meaning there may be late data that arrives behind the watermark", and "sometimes too slow", because "the watermark can be held back for the entire pipeline by a single slow datum" (§1.3 and §2.3).</p>
+<p>So you decide what happens to <dfn>late events</dfn>. Flink drops them by default, or keeps a window's state a little longer: "Allowed lateness specifies by how much time elements can be late before they are dropped, and its default value is 0", and a late but allowed element "may cause the window to fire again" (<a href="https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/operators/windows/">Flink: Windows, Allowed Lateness</a>). Re-firing means the sink sees a second, corrected result for the same window, so the sink must be an upsert keyed by window, not an append.</p>
+
+<h3>State, and checkpoints</h3>
+<p>A window count is <em>state</em>. If the consumer crashes, restarting from the committed offset isn't enough: the counts of open windows were in memory. Flink's answer is Part 2's rule again, one level up: "A checkpoint marks a specific point in each of the input streams along with the corresponding state for each of the operators. A streaming dataflow can be resumed from a checkpoint while maintaining consistency (exactly-once processing semantics) by restoring the state of the operators and replaying the records from the point of the checkpoint", which needs a source that can "rewind the stream to a defined recent point. Apache Kafka has this ability" (<a href="https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/stateful-stream-processing/">Flink: Stateful Stream Processing</a>). Here's all of it, on eleven hand-picked clicks:</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Windows.kt</figcaption>
+<pre><code class="language-kotlin">// Event-time tumbling windows with a watermark and allowed lateness, compared with
+// processing-time windows; then a checkpoint, a crash and a replay.
+import java.util.TreeMap
+
+data class Event(val time: Int, val arrival: Int)       // seconds: when it happened, when it reached us
+
+fun mmss(t: Int) = "%02d:%02d".format(t / 60, t % 60)
+
+// Everything the operator must not lose, plus the input position it belongs to.
+data class Snapshot(val position: Int, val counts: Map&lt;Int, Int&gt;, val maxSeen: Int, val fired: Set&lt;Int&gt;)
+
+class WindowCounter(val size: Int, val delay: Int, val lateness: Int,
+                    val sink: MutableMap&lt;Int, Int&gt;, val log: (String) -&gt; Unit) {
+    private var counts = TreeMap&lt;Int, Int&gt;()   // window start -&gt; count, while the window is open or in lateness
+    private var maxSeen = Int.MIN_VALUE
+    private var fired = HashSet&lt;Int&gt;()
+    val watermark get() = if (maxSeen == Int.MIN_VALUE) Int.MIN_VALUE else maxSeen - delay
+
+    fun onEvent(t: Int) {
+        val start = t - Math.floorMod(t, size)
+        val end = start + size
+        if (end + lateness &lt;= watermark) { log("late ${mmss(t)} (watermark ${mmss(watermark)}) -&gt; dropped"); return }
+        counts.merge(start, 1, Int::plus)
+        if (start in fired) emit(start, "late ${mmss(t)} -&gt; update")       // late but allowed: refine
+        maxSeen = maxOf(maxSeen, t)
+        advance(watermark)
+    }
+
+    fun advance(wm: Int) {
+        for (start in counts.headMap(wm - size, true).keys)                // every window with end &lt;= wm
+            if (fired.add(start)) emit(start, "watermark ${if (wm == Int.MAX_VALUE) "end" else mmss(wm)} -&gt; fire")
+        counts.headMap(wm - size - lateness, true).clear()                  // lateness is over: forget it
+    }
+
+    private fun emit(start: Int, why: String) {
+        sink[start] = counts.getValue(start)                                // an upsert: re-emitting is harmless
+        log("$why [${mmss(start)}, ${mmss(start + size)}) = ${counts[start]}")
+    }
+
+    fun snapshot(position: Int) = Snapshot(position, TreeMap(counts), maxSeen, HashSet(fired))
+    fun restore(s: Snapshot) { counts = TreeMap(s.counts); maxSeen = s.maxSeen; fired = HashSet(s.fired) }
+}
+
+fun main() {
+    val events = listOf(Event(10, 12), Event(25, 26), Event(40, 41), Event(63, 63), Event(55, 70),
+                        Event(75, 75), Event(58, 80), Event(110, 95), Event(125, 110), Event(59, 130), Event(150, 140))
+
+    val byArrival = events.groupingBy { it.arrival / 60 * 60 }.eachCount().mapKeys { mmss(it.key) }
+    println("processing-time windows (by arrival): $byArrival")
+
+    val results = TreeMap&lt;Int, Int&gt;()
+    val w = WindowCounter(size = 60, delay = 10, lateness = 30, sink = results) { println("  $it") }
+    println("event-time windows, delay 10 s, allowed lateness 30 s:")
+    for (e in events) w.onEvent(e.time)
+    w.advance(Int.MAX_VALUE)                                                   // end of input
+    println("results: ${results.mapKeys { mmss(it.key) }}")
+
+    // Checkpoint before input 5, crash before input 8, restore and replay from input 5.
+    val sink = TreeMap&lt;Int, Int&gt;()                                             // external: survives the crash
+    val first = WindowCounter(60, 10, 30, sink) {}
+    var checkpoint: Snapshot? = null
+    for ((i, e) in events.withIndex()) {
+        if (i == 5) checkpoint = first.snapshot(position = i)
+        if (i == 8) break                                                      // crash: in-memory state is gone
+        first.onEvent(e.time)
+    }
+    val cp = checkpoint!!
+    val second = WindowCounter(60, 10, 30, sink) {}
+    second.restore(cp)
+    for (e in events.drop(cp.position)) second.onEvent(e.time)
+    second.advance(Int.MAX_VALUE)
+    println("restored at input ${cp.position}, replayed ${events.size - cp.position} events; same results: ${sink == results}")
+
+    val lost = TreeMap&lt;Int, Int&gt;()
+    val amnesiac = WindowCounter(60, 10, 30, lost) {}                       // resumes at input 5, but with no state
+    for (e in events.drop(cp.position)) amnesiac.onEvent(e.time)
+    amnesiac.advance(Int.MAX_VALUE)
+    println("resumed at input ${cp.position} without the state: ${lost.mapKeys { mmss(it.key) }}")
+
+    val t = 65
+    val starts = (t - Math.floorMod(t, 20) downTo t - 60 + 1 step 20).reversed()
+    println("sliding 60 s every 20 s: ${mmss(t)} is in windows starting " + starts.joinToString { mmss(it) })
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Windows.java</figcaption>
+<pre><code class="language-java">// Event-time tumbling windows with a watermark and allowed lateness, compared with
+// processing-time windows; then a checkpoint, a crash and a replay.
+import java.util.*;
+import java.util.function.Consumer;
+
+public class Windows {
+    record Event(int time, int arrival) {}                // seconds: when it happened, when it reached us
+
+    static String mmss(int t) { return String.format("%02d:%02d", t / 60, t % 60); }
+
+    // Everything the operator must not lose, plus the input position it belongs to.
+    record Snapshot(int position, Map&lt;Integer, Integer&gt; counts, int maxSeen, Set&lt;Integer&gt; fired) {}
+
+    static class WindowCounter {
+        final int size, delay, lateness;
+        final Map&lt;Integer, Integer&gt; sink;
+        final Consumer&lt;String&gt; log;
+        private TreeMap&lt;Integer, Integer&gt; counts = new TreeMap&lt;&gt;();   // window start -&gt; count, while open or in lateness
+        private int maxSeen = Integer.MIN_VALUE;
+        private Set&lt;Integer&gt; fired = new HashSet&lt;&gt;();
+
+        WindowCounter(int size, int delay, int lateness, Map&lt;Integer, Integer&gt; sink, Consumer&lt;String&gt; log) {
+            this.size = size; this.delay = delay; this.lateness = lateness; this.sink = sink; this.log = log;
+        }
+
+        int watermark() { return maxSeen == Integer.MIN_VALUE ? Integer.MIN_VALUE : maxSeen - delay; }
+
+        void onEvent(int t) {
+            int start = t - Math.floorMod(t, size);
+            int end = start + size;
+            if (end + lateness &lt;= watermark()) { log.accept("late " + mmss(t) + " (watermark " + mmss(watermark()) + ") -&gt; dropped"); return; }
+            counts.merge(start, 1, Integer::sum);
+            if (fired.contains(start)) emit(start, "late " + mmss(t) + " -&gt; update");   // late but allowed: refine
+            maxSeen = Math.max(maxSeen, t);
+            advance(watermark());
+        }
+
+        void advance(int wm) {
+            for (int start : counts.headMap(wm - size, true).keySet())                // every window with end &lt;= wm
+                if (fired.add(start)) emit(start, "watermark " + (wm == Integer.MAX_VALUE ? "end" : mmss(wm)) + " -&gt; fire");
+            counts.headMap(wm - size - lateness, true).clear();                       // lateness is over: forget it
+        }
+
+        private void emit(int start, String why) {
+            sink.put(start, counts.get(start));                                       // an upsert: re-emitting is harmless
+            log.accept(why + " [" + mmss(start) + ", " + mmss(start + size) + ") = " + counts.get(start));
+        }
+
+        Snapshot snapshot(int position) { return new Snapshot(position, new TreeMap&lt;&gt;(counts), maxSeen, new HashSet&lt;&gt;(fired)); }
+        void restore(Snapshot s) { counts = new TreeMap&lt;&gt;(s.counts()); maxSeen = s.maxSeen(); fired = new HashSet&lt;&gt;(s.fired()); }
+    }
+
+    static Map&lt;String, Integer&gt; named(Map&lt;Integer, Integer&gt; m) {
+        Map&lt;String, Integer&gt; out = new LinkedHashMap&lt;&gt;();
+        m.forEach((k, v) -&gt; out.put(mmss(k), v));
+        return out;
+    }
+
+    public static void main(String[] args) {
+        List&lt;Event&gt; events = List.of(new Event(10, 12), new Event(25, 26), new Event(40, 41), new Event(63, 63), new Event(55, 70),
+                new Event(75, 75), new Event(58, 80), new Event(110, 95), new Event(125, 110), new Event(59, 130), new Event(150, 140));
+
+        Map&lt;Integer, Integer&gt; byArrival = new TreeMap&lt;&gt;();
+        for (Event e : events) byArrival.merge(e.arrival() / 60 * 60, 1, Integer::sum);
+        System.out.println("processing-time windows (by arrival): " + named(byArrival));
+
+        TreeMap&lt;Integer, Integer&gt; results = new TreeMap&lt;&gt;();
+        WindowCounter w = new WindowCounter(60, 10, 30, results, s -&gt; System.out.println("  " + s));
+        System.out.println("event-time windows, delay 10 s, allowed lateness 30 s:");
+        for (Event e : events) w.onEvent(e.time());
+        w.advance(Integer.MAX_VALUE);                                                  // end of input
+        System.out.println("results: " + named(results));
+
+        // Checkpoint before input 5, crash before input 8, restore and replay from input 5.
+        TreeMap&lt;Integer, Integer&gt; sink = new TreeMap&lt;&gt;();                              // external: survives the crash
+        WindowCounter first = new WindowCounter(60, 10, 30, sink, s -&gt; {});
+        Snapshot cp = null;
+        for (int i = 0; i &lt; events.size(); i++) {
+            if (i == 5) cp = first.snapshot(i);
+            if (i == 8) break;                                                         // crash: in-memory state is gone
+            first.onEvent(events.get(i).time());
+        }
+        WindowCounter second = new WindowCounter(60, 10, 30, sink, s -&gt; {});
+        second.restore(cp);
+        for (Event e : events.subList(cp.position(), events.size())) second.onEvent(e.time());
+        second.advance(Integer.MAX_VALUE);
+        System.out.println("restored at input " + cp.position() + ", replayed " + (events.size() - cp.position())
+                + " events; same results: " + sink.equals(results));
+
+        TreeMap&lt;Integer, Integer&gt; lost = new TreeMap&lt;&gt;();
+        WindowCounter amnesiac = new WindowCounter(60, 10, 30, lost, s -&gt; {});         // resumes at input 5, but with no state
+        for (Event e : events.subList(cp.position(), events.size())) amnesiac.onEvent(e.time());
+        amnesiac.advance(Integer.MAX_VALUE);
+        System.out.println("resumed at input " + cp.position() + " without the state: " + named(lost));
+
+        int t = 65;
+        List&lt;String&gt; starts = new ArrayList&lt;&gt;();
+        for (int s = t - Math.floorMod(t, 20); s &gt; t - 60; s -= 20) starts.add(0, mmss(s));    // newest start, back
+        System.out.println("sliding 60 s every 20 s: " + mmss(t) + " is in windows starting " + String.join(", ", starts));
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">processing-time windows (by arrival): {00:00=3, 01:00=6, 02:00=2}
+event-time windows, delay 10 s, allowed lateness 30 s:
+  watermark 01:05 -&gt; fire [00:00, 01:00) = 4
+  late 00:58 -&gt; update [00:00, 01:00) = 5
+  late 00:59 (watermark 01:55) -&gt; dropped
+  watermark 02:20 -&gt; fire [01:00, 02:00) = 3
+  watermark end -&gt; fire [02:00, 03:00) = 2
+results: {00:00=5, 01:00=3, 02:00=2}
+restored at input 5, replayed 6 events; same results: true
+resumed at input 5 without the state: {00:00=1, 01:00=2, 02:00=2}
+sliding 60 s every 20 s: 01:05 is in windows starting 00:20, 00:40, 01:00</pre>
+<ul>
+  <li><b>Processing time vs event time:</b> by arrival, minute 1 had 6 clicks. By when they happened, it had 3. Three clicks from minute 0 arrived in minute 1. Replay the same log tomorrow and the arrival counts change; the event-time counts don't.</li>
+  <li><b>The 00:55 click arrived 7 s after a 01:03 click</b> but still counted, because the watermark (01:03 − 10 s = 00:53) hadn't passed 01:00. Window 0 fired at watermark 01:05 with 4.</li>
+  <li><b>00:58 arrived after the window fired</b>, within the 30 s of allowed lateness, so the window fired again with 5: a refinement. <b>00:59 arrived at watermark 01:55</b>, past 01:00 + 30 s, so it was dropped. Flink can route such events to a side output (<code>sideOutputLateData</code>) so they are counted, not silently lost.</li>
+  <li><b>The checkpoint</b> stored the input position <em>with</em> the window state. Restored and replayed, it reproduces the uninterrupted results exactly. Re-fired windows simply overwrite their rows in the upsert sink. <b>Resuming at the same position without the state</b> loses 4 clicks: offset without state is at-most-once.</li>
+</ul>
+<p class="note"><b>Off by one, on purpose.</b> Here, a window <code>[start, end)</code> fires when the watermark reaches <code>end</code>, meaning "nothing earlier than the watermark is still coming". Flink's Watermark(t) means nothing at or before t is coming, so it fires a window when the watermark reaches <code>end − 1</code>. Same idea, different boundary. Pick one convention and test it at the boundary.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> <code>data class Snapshot</code> gives <code>equals</code> and <code>copy</code>; a Java <code>record</code> gives the first. Both languages use the same <code>TreeMap.headMap(key, true)</code>, a live view whose <code>clear()</code> removes those windows from the real map: that one call is "forget every window whose lateness is over". Kotlin's <code>counts.merge(start, 1, Int::plus)</code> is Java's <code>Integer::sum</code>. <code>(a downTo b step 20).reversed()</code> builds the sliding starts as a range; Java writes a loop with <code>add(0, …)</code>. A lambda parameter <code>log: (String) -&gt; Unit</code> is Java's <code>Consumer&lt;String&gt;</code>.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: sliding windows and a late-data side output</div>
+  <ol>
+    <li>Change <code>WindowCounter</code> to sliding windows of 60 s every 20 s: an event goes into every window that contains it. Rerun the eleven clicks and print each firing.</li>
+    <li>Collect dropped events in a <code>lateEvents</code> list instead of logging them, and print it at the end.</li>
+    <li>Set <code>delay</code> to 0, then to 60. For each, count the late events and note when the first window fires (at which input). Explain the trade-off in one sentence.</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>Each click now lands in 3 windows, so firings triple and the totals of overlapping windows add up to 3× the click count. With <code>delay = 0</code> windows fire as early as possible and several clicks become late (the "too fast" watermark). With <code>delay = 60</code> nothing is late, but every result waits a full extra minute (the "too slow" watermark). That's the Dataflow paper's correctness–latency trade-off in two runs.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p3">
+  <div class="label">Practice · Fire windows on the watermark</div>
+<p>Finish <code>MinuteCounter</code>: it counts events per one-minute event-time window (times are in seconds) and fires a window only when the watermark says it's complete.</p>
+<ul><li>The watermark is the largest event time seen so far minus <code>delay</code>. A window <code>[start, start + 60)</code> fires once the watermark reaches its end. <code>onEvent</code> returns what fired, as <code>"start=count"</code>, oldest first.</li>
+<li>An event whose window has already fired is late: count it in <code>dropped</code> and ignore it (no allowed lateness here).</li>
+<li><code>finish()</code> fires everything still open, oldest first.</li></ul>
+  <pre class="pg-src"><code class="language-kotlin">import java.util.TreeMap
+
+class MinuteCounter(private val delay: Int) {
+    private val open = TreeMap&lt;Int, Int&gt;()      // window start -&gt; count
+    private var maxSeen = Int.MIN_VALUE
+    var dropped = 0
+        private set
+
+    fun onEvent(t: Int): List&lt;String&gt; {
+        TODO("drop late events, count the rest, then fire every window whose end &lt;= watermark")
+    }
+
+    fun finish(): List&lt;String&gt; = fire(Int.MAX_VALUE)
+
+    private fun fire(watermark: Int): List&lt;String&gt; {
+        TODO("remove and report each open window with start + 60 &lt;= watermark, oldest first")
+    }
+}</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class MinuteCounterTest {
+    @Test fun `a window waits for the watermark`() {
+        val c = MinuteCounter(delay = 10)
+        assertEquals(emptyList&lt;String&gt;(), c.onEvent(5))
+        assertEquals(emptyList&lt;String&gt;(), c.onEvent(50))
+        assertEquals("watermark is 65 - 10 = 55: too early", emptyList&lt;String&gt;(), c.onEvent(65))
+        assertEquals("watermark is 70 - 10 = 60: fire [0, 60)", listOf("0=2"), c.onEvent(70))
+    }
+
+    @Test fun `an out-of-order event within the delay still counts`() {
+        val c = MinuteCounter(delay = 10)
+        c.onEvent(5); c.onEvent(65)
+        c.onEvent(58)                                    // 7 s out of order, watermark only 55
+        assertEquals(listOf("0=2"), c.onEvent(71))
+        assertEquals(0, c.dropped)
+    }
+
+    @Test fun `an event behind a fired window is dropped`() {
+        val c = MinuteCounter(delay = 10)
+        c.onEvent(5); c.onEvent(70)
+        assertEquals(emptyList&lt;String&gt;(), c.onEvent(30))
+        assertEquals(1, c.dropped)
+        assertEquals(listOf("60=1"), c.finish())
+    }
+
+    @Test fun `one event can fire several windows, oldest first`() {
+        val c = MinuteCounter(delay = 100)
+        c.onEvent(70); c.onEvent(10)
+        assertEquals("watermark 230 - 100 = 130", listOf("0=1", "60=1"), c.onEvent(230))
+        assertEquals(listOf("180=1"), c.finish())
+    }
+
+    @Test fun `finish fires everything that is left`() {
+        val c = MinuteCounter(delay = 100)
+        c.onEvent(10); c.onEvent(70); c.onEvent(130)
+        assertEquals(listOf("0=1", "60=1", "120=1"), c.finish())
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    static class MinuteCounter {
+        private final int delay;
+        private final TreeMap&lt;Integer, Integer&gt; open = new TreeMap&lt;&gt;();   // window start -&gt; count
+        private int maxSeen = Integer.MIN_VALUE;
+        int dropped = 0;
+        MinuteCounter(int delay) { this.delay = delay; }
+
+        List&lt;String&gt; onEvent(int t) {
+            throw new UnsupportedOperationException("TODO: drop late events, count the rest, then fire every window whose end &lt;= watermark");
+        }
+
+        List&lt;String&gt; finish() { return fire(Integer.MAX_VALUE); }
+
+        private List&lt;String&gt; fire(int watermark) {
+            throw new UnsupportedOperationException("TODO: remove and report each open window with start + 60 &lt;= watermark, oldest first");
+        }
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("a window waits for the watermark", List.of(List.of(), List.of(), List.of(), List.of("0=2")), () -&gt; {
+            MinuteCounter c = new MinuteCounter(10);
+            return List.of(c.onEvent(5), c.onEvent(50), c.onEvent(65), c.onEvent(70));
+        });
+        check("an out-of-order event within the delay still counts", List.of(List.of("0=2"), 0), () -&gt; {
+            MinuteCounter c = new MinuteCounter(10);
+            c.onEvent(5); c.onEvent(65); c.onEvent(58);
+            return List.of(c.onEvent(71), c.dropped);
+        });
+        check("an event behind a fired window is dropped", List.of(List.of(), 1, List.of("60=1")), () -&gt; {
+            MinuteCounter c = new MinuteCounter(10);
+            c.onEvent(5); c.onEvent(70);
+            List&lt;String&gt; late = c.onEvent(30);
+            return List.of(late, c.dropped, c.finish());
+        });
+        check("one event can fire several windows, oldest first", List.of(List.of("0=1", "60=1"), List.of("180=1")), () -&gt; {
+            MinuteCounter c = new MinuteCounter(100);
+            c.onEvent(70); c.onEvent(10);
+            return List.of(c.onEvent(230), c.finish());
+        });
+        check("finish fires everything that is left", List.of("0=1", "60=1", "120=1"), () -&gt; {
+            MinuteCounter c = new MinuteCounter(100);
+            c.onEvent(10); c.onEvent(70); c.onEvent(130);
+            return c.finish();
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>Keep the watermark as a field: after each event it's <code>maxSeen - delay</code>. "Late" means the event's window would already have fired, which is <code>start + 60 &lt;= watermark</code> <em>before</em> this event moves it.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p><code>open.headMap(watermark - 60, true)</code> is a live view of every window with <code>start + 60 &lt;= watermark</code>, in key order. Map it to strings, then <code>clear()</code> the view to remove those windows from <code>open</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>In <code>onEvent</code>: compute <code>start = t - Math.floorMod(t, 60)</code>; if late, <code>dropped++</code> and return an empty list; else <code>open.merge(start, 1, Int::plus)</code>, update <code>maxSeen</code> and the watermark, and <code>return fire(watermark)</code>. Java's <code>headMap(k, true)</code> and <code>merge(start, 1, Integer::sum)</code> are the same calls.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">import java.util.TreeMap
+
+class MinuteCounter(private val delay: Int) {
+    private val open = TreeMap&lt;Int, Int&gt;()      // window start -&gt; count
+    private var maxSeen = Int.MIN_VALUE
+    private var watermark = Int.MIN_VALUE
+    var dropped = 0
+        private set
+
+    fun onEvent(t: Int): List&lt;String&gt; {
+        val start = t - Math.floorMod(t, 60)
+        if (start + 60 &lt;= watermark) { dropped++; return emptyList() }   // its window already fired
+        open.merge(start, 1, Int::plus)
+        maxSeen = maxOf(maxSeen, t)
+        watermark = maxSeen - delay
+        return fire(watermark)
+    }
+
+    fun finish(): List&lt;String&gt; = fire(Int.MAX_VALUE)
+
+    private fun fire(watermark: Int): List&lt;String&gt; {
+        val ready = open.headMap(watermark - 60, true)     // start + 60 &lt;= watermark
+        val out = ready.map { (start, n) -&gt; "$start=$n" }
+        ready.clear()
+        return out
+    }
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    static class MinuteCounter {
+        private final int delay;
+        private final TreeMap&lt;Integer, Integer&gt; open = new TreeMap&lt;&gt;();   // window start -&gt; count
+        private int maxSeen = Integer.MIN_VALUE;
+        private int watermark = Integer.MIN_VALUE;
+        int dropped = 0;
+        MinuteCounter(int delay) { this.delay = delay; }
+
+        List&lt;String&gt; onEvent(int t) {
+            int start = t - Math.floorMod(t, 60);
+            if (start + 60 &lt;= watermark) { dropped++; return List.of(); }   // its window already fired
+            open.merge(start, 1, Integer::sum);
+            maxSeen = Math.max(maxSeen, t);
+            watermark = maxSeen - delay;
+            return fire(watermark);
+        }
+
+        List&lt;String&gt; finish() { return fire(Integer.MAX_VALUE); }
+
+        private List&lt;String&gt; fire(int watermark) {
+            SortedMap&lt;Integer, Integer&gt; ready = open.headMap(watermark - 60, true);   // start + 60 &lt;= watermark
+            List&lt;String&gt; out = new ArrayList&lt;&gt;();
+            ready.forEach((start, n) -&gt; out.add(start + "=" + n));
+            ready.clear();
+            return out;
+        }
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("a window waits for the watermark", List.of(List.of(), List.of(), List.of(), List.of("0=2")), () -&gt; {
+            MinuteCounter c = new MinuteCounter(10);
+            return List.of(c.onEvent(5), c.onEvent(50), c.onEvent(65), c.onEvent(70));
+        });
+        check("an out-of-order event within the delay still counts", List.of(List.of("0=2"), 0), () -&gt; {
+            MinuteCounter c = new MinuteCounter(10);
+            c.onEvent(5); c.onEvent(65); c.onEvent(58);
+            return List.of(c.onEvent(71), c.dropped);
+        });
+        check("an event behind a fired window is dropped", List.of(List.of(), 1, List.of("60=1")), () -&gt; {
+            MinuteCounter c = new MinuteCounter(10);
+            c.onEvent(5); c.onEvent(70);
+            List&lt;String&gt; late = c.onEvent(30);
+            return List.of(late, c.dropped, c.finish());
+        });
+        check("one event can fire several windows, oldest first", List.of(List.of("0=1", "60=1"), List.of("180=1")), () -&gt; {
+            MinuteCounter c = new MinuteCounter(100);
+            c.onEvent(70); c.onEvent(10);
+            return List.of(c.onEvent(230), c.finish());
+        });
+        check("finish fires everything that is left", List.of("0=1", "60=1", "120=1"), () -&gt; {
+            MinuteCounter c = new MinuteCounter(100);
+            c.onEvent(10); c.onEvent(70); c.onEvent(130);
+            return c.finish();
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> The watermark trails the newest event time by <code>delay</code>, so an event up to <code>delay</code> seconds out of order still finds its window open. Firing only when the watermark passes a window's end is the bet "nothing older is coming"; anything that breaks the bet is late, counted and dropped rather than silently changing a result that's already been sent.</p>
+<p><b>Common mistake.</b> Using the newest event time itself as the watermark (no delay). Then event 58 arriving after event 65 finds window <code>[0, 60)</code> already fired and gets dropped, though it was only 7 seconds out of order. That's the Dataflow paper's "too fast" watermark: results come early, but they're wrong.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3 · Windows & watermarks" data-answer="1">
+  <p class="q">An operator's watermark reaches 12:05. What is it claiming?</p>
+  <div class="opts"><button>Exactly 12:05 worth of events processed</button><button>No older events are still expected</button><button>The machine clock currently reads 12:05</button><button>Events after 12:05 will be dropped</button></div>
+  <p class="why">A watermark is a claim about event time: "there should be no more elements … with a timestamp t' &lt;= t" (Flink). It's a heuristic bet, which is why late events exist.</p>
+  <ol class="whyopts"><li>A watermark measures progress in event time, not an amount of work.</li><li>It's the signal that windows ending by 12:05 can fire.</li><li>That's processing time. A replay can push the watermark through last week in seconds.</li><li>It's events <em>older</em> than the watermark that are late; newer ones are normal.</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3 · Windows & watermarks" data-answer="3">
+  <p class="q">Why count clicks per minute by event time rather than processing time?</p>
+  <div class="opts"><button>It never waits for late data</button><button>It uses the server clock directly</button><button>Windows close exactly on the minute</button><button>Results stay the same on replay</button></div>
+  <p class="why">Event-time results depend only on the data, so a replay after a crash or a backlog gives the same counts. Processing-time results depend on network and consumer speed.</p>
+  <ol class="whyopts"><li>Event time is what <em>requires</em> waiting, via the watermark.</li><li>That describes processing time, whose results change with delays.</li><li>Windows close when the watermark passes, which is later than the wall-clock minute.</li><li>Each click carries its time with it, however late or often it's processed.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3 · Windows & watermarks" data-answer="0">
+  <p class="q">You raise the watermark delay from 10 s to 5 minutes. What changes?</p>
+  <div class="opts"><button>Fewer drops, but later results</button><button>More drops, but earlier results</button><button>Duplicate counts appear in sink</button><button>Nothing changes for event time</button></div>
+  <p class="why">A slower watermark waits longer before firing, so fewer events are late, but every window's result arrives minutes later: Dataflow's "too slow" side of the trade-off.</p>
+  <ol class="whyopts"><li>Waiting longer catches stragglers and delays every result.</li><li>That's what <em>lowering</em> the delay does: the "too fast" watermark.</li><li>Duplicates come from delivery, not from the watermark; dedup handles them.</li><li>Event time decides which window; the watermark decides when it fires.</li></ol>
+</div>
+<div class="quiz" data-id="p3-4" data-group="Part 3 · Windows & watermarks" data-answer="2">
+  <div class="q"><p>Java: sliding windows of 60 s every 15 s. Which window starts contain t = 100?</p>
+<pre><code class="language-java">public class Slide {
+    public static void main(String[] args) {
+        int size = 60, slide = 15, t = 100;
+        StringBuilder starts = new StringBuilder();
+        for (int s = t - Math.floorMod(t, slide); s &gt; t - size; s -= slide) starts.insert(0, s + " ");
+        System.out.println(starts.toString().trim());
+    }
+}</code></pre></div>
+  <div class="opts"><button><code>90</code></button><button><code>40 55 70 85 100</code></button><button><code>45 60 75 90</code></button><button><code>60 75 90</code></button></div>
+  <p class="why">Starts are multiples of 15. The newest at or before 100 is 90, and a window starting at s contains 100 if s &gt; 100 − 60 = 40. That's 45, 60, 75 and 90: size / slide = 4 windows.</p>
+  <ol class="whyopts"><li>That's the tumbling answer, with only the newest window.</li><li>Window starts are aligned to multiples of 15, and 40 + 60 = 100 excludes 100.</li><li>Four aligned windows, each 60 s long, cover second 100.</li><li>Window 45 runs to 105, so it contains 100 too.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p4" data-title="Final exercise"><h2>A click-stream pipeline</h2><span class="t">~20 min</span></div>
+
+<p>Put the three parts together in <code>ClickPipeline</code>, from a blank file in both languages:</p>
+<ol>
+  <li><b>Producer.</b> Generate 300 clicks (user, page, event time in the first 5 minutes, id) from <code>Random(seed)</code>. Each arrives 0–20 s after it happened; send them in arrival order to 3 partitions keyed by user. One send in ten is duplicated, as if its ack were lost and it was resent without idempotence.</li>
+  <li><b>Consumer group.</b> Two members share the partitions round-robin. They read batches of 5, and each record has a 3% chance of crashing its member. A crashed member loses its in-memory state and sits out one round, so the other member takes over its partitions; then it rejoins.</li>
+  <li><b>Windows.</b> Per partition, one-minute event-time windows per page, a watermark 20 s behind the largest event time, 30 s of allowed lateness. Deduplicate by click id <em>inside</em> each window, so the dedup state expires with the window instead of growing forever.</li>
+  <li><b>Checkpoints.</b> After each batch, commit the offset and the window state together. A (re)assigned partition restores from its last checkpoint.</li>
+  <li><b>Sink and test.</b> An upsert map keyed by (partition, minute, page). Sum it per (minute, page) and compare with the truth computed from the distinct clicks. Run 200 seeds. Then add a click that is far too late and check it lands in a side output. Finally, prove the test has teeth with three seeded bugs: no dedup, restoring the offset without the state, and windows by arrival time.</li>
+</ol>
+<pre class="out">seed 1: 300 clicks, 26 duplicated in the log, out of order by up to 18 s, 11 crashes
+partition sizes: [126, 112, 88]
+first minute: {00:00 /cart=11, 00:00 /home=22, 00:00 /pay=8, 00:00 /search=15}
+counts match: true
+200 seeds: 200 match, crashes in total 2143
+very late click: side output [300], counts match: true
+seeded bug NO_DEDUP: 200 of 200 seeds give wrong counts
+seeded bug OFFSET_WITHOUT_STATE: 200 of 200 seeds give wrong counts
+seeded bug PROCESSING_TIME: 200 of 200 seeds give wrong counts</pre>
+<p>Over 200 seeds the pipeline survived 2,143 crashes and every count matched. Each seeded bug fails on all 200 seeds, so a green run means something. The reorder bound matters: clicks arrive at most 20 s late, the same as the watermark delay, so no valid click is ever late. Raise the arrival delay to 40 s and some clicks go to the side output instead of the counts; that's the watermark trade-off, not a bug, and the test's truth must then exclude them, as the very-late case does.</p>
+<div class="rating-group">
+  <div class="rating" data-id="final-kt" data-label="Final: click-stream pipeline (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-jv" data-label="Final: click-stream pipeline (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+</div>
+<details class="solution"><summary>Reference solutions</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · ClickPipeline.kt</figcaption>
+<pre><code class="language-kotlin">// The final: a click-stream pipeline over an in-process partitioned log.
+// Producer (keyed by user, with retries that duplicate) -&gt; 3 partitions -&gt; a consumer group of two
+// members that crash at random -&gt; per-minute event-time windows with a watermark -&gt; an upsert sink.
+import java.util.Random
+import java.util.TreeMap
+
+data class Click(val id: Int, val user: String, val page: String, val time: Int, val arrival: Int)
+
+enum class Bug { NONE, NO_DEDUP, OFFSET_WITHOUT_STATE, PROCESSING_TIME }
+
+const val PARTITIONS = 3; const val MINUTE = 60; const val DELAY = 20; const val LATENESS = 30
+val PAGES = listOf("/home", "/cart", "/pay", "/search")
+
+fun partitionFor(user: String) = Math.floorMod(user.hashCode(), PARTITIONS)
+
+// One partition's operator state. Copying it is the checkpoint.
+class State(var offset: Int = 0, var maxSeen: Int = Int.MIN_VALUE,
+            val windows: TreeMap&lt;Int, TreeMap&lt;String, MutableList&lt;Int&gt;&gt;&gt; = TreeMap(),   // start -&gt; page -&gt; click ids
+            val fired: MutableSet&lt;Int&gt; = HashSet()) {
+    fun copy() = State(offset, maxSeen, TreeMap(windows.mapValues { (_, pages) -&gt;
+        TreeMap(pages.mapValues { it.value.toMutableList() }) }), HashSet(fired))
+    val watermark get() = if (maxSeen == Int.MIN_VALUE) Int.MIN_VALUE else maxSeen - DELAY
+}
+
+class Run(val seed: Int, val bug: Bug = Bug.NONE, val veryLate: Boolean = false) {
+    val rnd = Random(seed.toLong())
+    val log = List(PARTITIONS) { mutableListOf&lt;Click&gt;() }
+    val clicks = mutableListOf&lt;Click&gt;()
+    val sink = TreeMap&lt;String, Int&gt;()                // "p|start|page" -&gt; count, written by upsert
+    val late = sortedSetOf&lt;Int&gt;()
+    var duplicates = 0; var crashes = 0; var maxDisorder = 0
+
+    fun produce() {
+        repeat(300) { i -&gt;
+            val time = rnd.nextInt(5 * MINUTE)
+            clicks += Click(i, "u${rnd.nextInt(20)}", PAGES[rnd.nextInt(PAGES.size)], time, time + rnd.nextInt(DELAY + 1))
+        }
+        if (veryLate) clicks += Click(300, "u1", "/home", 5, 5 * MINUTE + 50)
+        var maxTime = Int.MIN_VALUE
+        for (c in clicks.sortedWith(compareBy({ it.arrival }, { it.id }))) {     // the order they reach the log
+            maxDisorder = maxOf(maxDisorder, maxTime - c.time); maxTime = maxOf(maxTime, c.time)
+            log[partitionFor(c.user)] += c
+            if (rnd.nextInt(10) == 0) { log[partitionFor(c.user)] += c; duplicates++ }   // ack lost, resent
+        }
+    }
+
+    fun process(st: State, p: Int, c: Click) {
+        val t = if (bug == Bug.PROCESSING_TIME) c.arrival else c.time
+        val start = t - Math.floorMod(t, MINUTE)
+        if (start + MINUTE + LATENESS &lt;= st.watermark) { late += c.id; return }
+        val ids = st.windows.getOrPut(start) { TreeMap() }.getOrPut(c.page) { mutableListOf() }
+        if (bug == Bug.NO_DEDUP || c.id !in ids) ids += c.id                         // dedupe inside the window
+        if (start in st.fired) emit(st, p, start)
+        st.maxSeen = maxOf(st.maxSeen, t)
+        advance(st, p, st.watermark)
+    }
+
+    fun advance(st: State, p: Int, wm: Int) {
+        for (start in st.windows.headMap(wm - MINUTE, true).keys) if (st.fired.add(start)) emit(st, p, start)
+        st.windows.headMap(wm - MINUTE - LATENESS, true).clear()
+    }
+
+    fun emit(st: State, p: Int, start: Int) {
+        for ((page, ids) in st.windows.getValue(start)) sink["$p|$start|$page"] = ids.size
+    }
+
+    fun consume() {
+        val committed = HashMap&lt;Int, State&gt;()            // partition -&gt; checkpoint (offset + state, committed together)
+        val live = HashMap&lt;Int, State&gt;()                 // in-memory state of whoever owns the partition now
+        val members = sortedSetOf("c1", "c2")
+        var away: String? = null
+        while ((0 until PARTITIONS).any { (committed[it]?.offset ?: 0) &lt; log[it].size }) {
+            val ms = members.filter { it != away }
+            away = null
+            for ((i, m) in ms.withIndex()) for (p in (0 until PARTITIONS).filter { it % ms.size == i }) {
+                val st = live.getOrPut(p) {                                      // (re)assigned: restore
+                    val cp = committed[p] ?: State()
+                    if (bug == Bug.OFFSET_WITHOUT_STATE) State(offset = cp.offset) else cp.copy()
+                }
+                for (c in log[p].subList(st.offset, minOf(log[p].size, st.offset + 5))) {
+                    if (rnd.nextInt(100) &lt; 3) {                                  // crash: m loses its memory
+                        crashes++; away = m
+                        (0 until PARTITIONS).filter { it % ms.size == i }.forEach { live.remove(it) }
+                        break
+                    }
+                    process(st, p, c); st.offset++
+                }
+                if (away == m) break
+                committed[p] = st.copy()                                         // commit offset + state
+            }
+        }
+        for (p in 0 until PARTITIONS) advance(committed[p] ?: State(), p, Int.MAX_VALUE)   // end of input
+    }
+
+    fun report(): Map&lt;String, Int&gt; {
+        val out = TreeMap&lt;String, Int&gt;()
+        for ((k, n) in sink) { val (_, start, page) = k.split("|"); out.merge("${mmss(start.toInt())} $page", n, Int::plus) }
+        return out.filterValues { it &gt; 0 }
+    }
+
+    fun truth(): Map&lt;String, Int&gt; = TreeMap(clicks.filter { it.id !in late }
+        .groupingBy { "${mmss(it.time - Math.floorMod(it.time, MINUTE))} ${it.page}" }.eachCount())
+}
+
+fun mmss(t: Int) = "%02d:%02d".format(t / 60, t % 60)
+
+fun run(seed: Int, bug: Bug = Bug.NONE, veryLate: Boolean = false) = Run(seed, bug, veryLate).apply { produce(); consume() }
+
+fun main() {
+    val r = run(seed = 1)
+    println("seed 1: ${r.clicks.size} clicks, ${r.duplicates} duplicated in the log, out of order by up to ${r.maxDisorder} s, ${r.crashes} crashes")
+    println("partition sizes: ${r.log.map { it.size }}")
+    println("first minute: " + r.report().filterKeys { it.startsWith("00:00") })
+    println("counts match: ${r.report() == r.truth()}")
+
+    val ok = (1..200).count { s -&gt; run(s).let { it.report() == it.truth() } }
+    println("200 seeds: $ok match, crashes in total ${(1..200).sumOf { run(it).crashes }}")
+
+    val l = run(seed = 1, veryLate = true)
+    println("very late click: side output ${l.late}, counts match: ${l.report() == l.truth()}")
+
+    for (bug in listOf(Bug.NO_DEDUP, Bug.OFFSET_WITHOUT_STATE, Bug.PROCESSING_TIME)) {
+        val bad = (1..200).count { s -&gt; run(s, bug).let { it.report() != it.truth() } }
+        println("seeded bug $bug: $bad of 200 seeds give wrong counts")
+    }
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · ClickPipeline.java</figcaption>
+<pre><code class="language-java">// The final: a click-stream pipeline over an in-process partitioned log.
+// Producer (keyed by user, with retries that duplicate) -&gt; 3 partitions -&gt; a consumer group of two
+// members that crash at random -&gt; per-minute event-time windows with a watermark -&gt; an upsert sink.
+import java.util.*;
+
+public class ClickPipeline {
+    record Click(int id, String user, String page, int time, int arrival) {}
+
+    enum Bug { NONE, NO_DEDUP, OFFSET_WITHOUT_STATE, PROCESSING_TIME }
+
+    static final int PARTITIONS = 3, MINUTE = 60, DELAY = 20, LATENESS = 30;
+    static final List&lt;String&gt; PAGES = List.of("/home", "/cart", "/pay", "/search");
+
+    static int partitionFor(String user) { return Math.floorMod(user.hashCode(), PARTITIONS); }
+    static String mmss(int t) { return String.format("%02d:%02d", t / 60, t % 60); }
+
+    // One partition's operator state. Copying it is the checkpoint.
+    static class State {
+        int offset = 0, maxSeen = Integer.MIN_VALUE;
+        TreeMap&lt;Integer, TreeMap&lt;String, List&lt;Integer&gt;&gt;&gt; windows = new TreeMap&lt;&gt;();   // start -&gt; page -&gt; click ids
+        Set&lt;Integer&gt; fired = new HashSet&lt;&gt;();
+
+        State copy() {
+            State s = new State();
+            s.offset = offset; s.maxSeen = maxSeen; s.fired = new HashSet&lt;&gt;(fired);
+            windows.forEach((start, pages) -&gt; {
+                TreeMap&lt;String, List&lt;Integer&gt;&gt; p = new TreeMap&lt;&gt;();
+                pages.forEach((page, ids) -&gt; p.put(page, new ArrayList&lt;&gt;(ids)));
+                s.windows.put(start, p);
+            });
+            return s;
+        }
+        int watermark() { return maxSeen == Integer.MIN_VALUE ? Integer.MIN_VALUE : maxSeen - DELAY; }
+    }
+
+    static class Run {
+        final Bug bug;
+        final Random rnd;
+        final List&lt;List&lt;Click&gt;&gt; log = new ArrayList&lt;&gt;();
+        final List&lt;Click&gt; clicks = new ArrayList&lt;&gt;();
+        final TreeMap&lt;String, Integer&gt; sink = new TreeMap&lt;&gt;();     // "p|start|page" -&gt; count, written by upsert
+        final TreeSet&lt;Integer&gt; late = new TreeSet&lt;&gt;();
+        int duplicates = 0, crashes = 0, maxDisorder = 0;
+
+        Run(int seed, Bug bug, boolean veryLate) {
+            this.bug = bug; this.rnd = new Random(seed);
+            for (int p = 0; p &lt; PARTITIONS; p++) log.add(new ArrayList&lt;&gt;());
+            produce(veryLate);
+            consume();
+        }
+
+        void produce(boolean veryLate) {
+            for (int i = 0; i &lt; 300; i++) {
+                int time = rnd.nextInt(5 * MINUTE);
+                String user = "u" + rnd.nextInt(20);
+                String page = PAGES.get(rnd.nextInt(PAGES.size()));
+                clicks.add(new Click(i, user, page, time, time + rnd.nextInt(DELAY + 1)));
+            }
+            if (veryLate) clicks.add(new Click(300, "u1", "/home", 5, 5 * MINUTE + 50));
+            List&lt;Click&gt; order = new ArrayList&lt;&gt;(clicks);
+            order.sort(Comparator.comparingInt(Click::arrival).thenComparingInt(Click::id));   // the order they reach the log
+            int maxTime = Integer.MIN_VALUE;
+            for (Click c : order) {
+                maxDisorder = Math.max(maxDisorder, maxTime - c.time()); maxTime = Math.max(maxTime, c.time());
+                log.get(partitionFor(c.user())).add(c);
+                if (rnd.nextInt(10) == 0) { log.get(partitionFor(c.user())).add(c); duplicates++; }   // ack lost, resent
+            }
+        }
+
+        void process(State st, int p, Click c) {
+            int t = bug == Bug.PROCESSING_TIME ? c.arrival() : c.time();
+            int start = t - Math.floorMod(t, MINUTE);
+            if (start + MINUTE + LATENESS &lt;= st.watermark()) { late.add(c.id()); return; }
+            List&lt;Integer&gt; ids = st.windows.computeIfAbsent(start, k -&gt; new TreeMap&lt;&gt;()).computeIfAbsent(c.page(), k -&gt; new ArrayList&lt;&gt;());
+            if (bug == Bug.NO_DEDUP || !ids.contains(c.id())) ids.add(c.id());        // dedupe inside the window
+            if (st.fired.contains(start)) emit(st, p, start);
+            st.maxSeen = Math.max(st.maxSeen, t);
+            advance(st, p, st.watermark());
+        }
+
+        void advance(State st, int p, int wm) {
+            for (int start : st.windows.headMap(wm - MINUTE, true).keySet()) if (st.fired.add(start)) emit(st, p, start);
+            st.windows.headMap(wm - MINUTE - LATENESS, true).clear();
+        }
+
+        void emit(State st, int p, int start) {
+            st.windows.get(start).forEach((page, ids) -&gt; sink.put(p + "|" + start + "|" + page, ids.size()));
+        }
+
+        void consume() {
+            Map&lt;Integer, State&gt; committed = new HashMap&lt;&gt;();   // partition -&gt; checkpoint (offset + state, committed together)
+            Map&lt;Integer, State&gt; live = new HashMap&lt;&gt;();        // in-memory state of whoever owns the partition now
+            TreeSet&lt;String&gt; members = new TreeSet&lt;&gt;(List.of("c1", "c2"));
+            String away = null;
+            while (unfinished(committed)) {
+                List&lt;String&gt; ms = new ArrayList&lt;&gt;();
+                for (String m : members) if (!m.equals(away)) ms.add(m);
+                away = null;
+                for (int i = 0; i &lt; ms.size(); i++) {
+                    String m = ms.get(i);
+                    for (int p = 0; p &lt; PARTITIONS; p++) {
+                        if (p % ms.size() != i) continue;
+                        State st = live.get(p);
+                        if (st == null) {                                                 // (re)assigned: restore
+                            State cp = committed.getOrDefault(p, new State());
+                            if (bug == Bug.OFFSET_WITHOUT_STATE) { st = new State(); st.offset = cp.offset; }
+                            else st = cp.copy();
+                            live.put(p, st);
+                        }
+                        for (Click c : log.get(p).subList(st.offset, Math.min(log.get(p).size(), st.offset + 5))) {
+                            if (rnd.nextInt(100) &lt; 3) {                                   // crash: m loses its memory
+                                crashes++; away = m;
+                                for (int q = 0; q &lt; PARTITIONS; q++) if (q % ms.size() == i) live.remove(q);
+                                break;
+                            }
+                            process(st, p, c); st.offset++;
+                        }
+                        if (m.equals(away)) break;
+                        committed.put(p, st.copy());                                      // commit offset + state
+                    }
+                }
+            }
+            for (int p = 0; p &lt; PARTITIONS; p++) advance(committed.getOrDefault(p, new State()), p, Integer.MAX_VALUE);   // end of input
+        }
+
+        boolean unfinished(Map&lt;Integer, State&gt; committed) {
+            for (int p = 0; p &lt; PARTITIONS; p++) if (committed.getOrDefault(p, new State()).offset &lt; log.get(p).size()) return true;
+            return false;
+        }
+
+        Map&lt;String, Integer&gt; report() {
+            TreeMap&lt;String, Integer&gt; out = new TreeMap&lt;&gt;();
+            sink.forEach((k, n) -&gt; {
+                String[] parts = k.split("\\|");
+                out.merge(mmss(Integer.parseInt(parts[1])) + " " + parts[2], n, Integer::sum);
+            });
+            out.values().removeIf(n -&gt; n &lt;= 0);
+            return out;
+        }
+
+        Map&lt;String, Integer&gt; truth() {
+            TreeMap&lt;String, Integer&gt; out = new TreeMap&lt;&gt;();
+            for (Click c : clicks) if (!late.contains(c.id()))
+                out.merge(mmss(c.time() - Math.floorMod(c.time(), MINUTE)) + " " + c.page(), 1, Integer::sum);
+            return out;
+        }
+    }
+
+    static Run run(int seed) { return new Run(seed, Bug.NONE, false); }
+
+    public static void main(String[] args) {
+        Run r = run(1);
+        System.out.println("seed 1: " + r.clicks.size() + " clicks, " + r.duplicates + " duplicated in the log, out of order by up to "
+                + r.maxDisorder + " s, " + r.crashes + " crashes");
+        List&lt;Integer&gt; sizes = new ArrayList&lt;&gt;();
+        for (List&lt;Click&gt; p : r.log) sizes.add(p.size());
+        System.out.println("partition sizes: " + sizes);
+        Map&lt;String, Integer&gt; first = new TreeMap&lt;&gt;(r.report());
+        first.keySet().removeIf(k -&gt; !k.startsWith("00:00"));
+        System.out.println("first minute: " + first);
+        System.out.println("counts match: " + r.report().equals(r.truth()));
+
+        int ok = 0, crashes = 0;
+        for (int s = 1; s &lt;= 200; s++) { Run x = run(s); if (x.report().equals(x.truth())) ok++; crashes += x.crashes; }
+        System.out.println("200 seeds: " + ok + " match, crashes in total " + crashes);
+
+        Run l = new Run(1, Bug.NONE, true);
+        System.out.println("very late click: side output " + l.late + ", counts match: " + l.report().equals(l.truth()));
+
+        for (Bug bug : List.of(Bug.NO_DEDUP, Bug.OFFSET_WITHOUT_STATE, Bug.PROCESSING_TIME)) {
+            int bad = 0;
+            for (int s = 1; s &lt;= 200; s++) { Run x = new Run(s, bug, false); if (!x.report().equals(x.truth())) bad++; }
+            System.out.println("seeded bug " + bug + ": " + bad + " of 200 seeds give wrong counts");
+        }
+    }
+}</code></pre></figure>
+  </div>
+  <p><b>Design notes:</b></p>
+  <ul>
+    <li><b>Partials per partition.</b> Each partition is aggregated on its own, and the report sums partitions. That's a two-stage aggregation; real engines instead re-partition by the window key (Flink's <code>keyBy</code>), and then an operator's watermark is "the minimum of its input streams' event times" (<a href="https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/">Flink: Timely Stream Processing</a>).</li>
+    <li><b>Dedup in the window.</b> A duplicate always has the same event time as its original, so it always falls in the same window, and the window's id set is enough. A global set of every id would grow without bound.</li>
+    <li><b>Why <code>OFFSET_WITHOUT_STATE</code> fails everywhere.</b> With 3% crashes per record, every run has crashes, and each one loses the open windows' counts while the upsert sink then overwrites the right totals with smaller ones.</li>
+  </ul>
+</details>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p4"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="2">
+  <p class="q">Which ordering does a Kafka topic guarantee to a consumer?</p>
+  <div class="opts"><button>Across all partitions, by offset</button><button>Across partitions, by event time</button><button>Within one partition, by offset</button><button>Per consumer group, sorted globally</button></div>
+  <p class="why">"any consumer of a given topic-partition will always read that partition's events in exactly the same order as they were written" (<a href="https://kafka.apache.org/44/getting-started/introduction/">Kafka: Introduction</a>). Keys choose partitions, so order holds per key.</p>
+  <ol class="whyopts"><li>Offsets are per partition; offset 5 in one partition and in another aren't comparable.</li><li>The log keeps write order. Event-time order is the stream processor's job, with watermarks.</li><li>One partition is one append-only sequence, read in write order.</li><li>Groups share partitions; they don't merge or sort them.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="0">
+  <p class="q">A stream job restarts from its committed offset, but its window state was never checkpointed. What happens?</p>
+  <div class="opts"><button>Open windows lose earlier counts</button><button>Every record is processed twice</button><button>Nothing changes; offsets are enough</button><button>The broker replays from zero</button></div>
+  <p class="why">The records before the offset are skipped, but their contributions lived only in memory. That's the <code>OFFSET_WITHOUT_STATE</code> bug: state and position must be checkpointed together.</p>
+  <ol class="whyopts"><li>Counts from before the offset are gone, and nothing replays them.</li><li>Only records after the offset are read again, once each.</li><li>Offsets say where to read, not what was already counted.</li><li>A consumer resumes from its committed offset; replay from zero only happens with no commit.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="3">
+  <p class="q">Kafka's read-process-write transaction commits the output records and the consumer offset together. Which L57 idea is it closest to?</p>
+  <div class="opts"><button>Leader election with fencing tokens</button><button>Vector clocks detecting concurrent writes</button><button>Last-writer-wins with skewed wall clocks</button><button>Atomic commit across two writes</button></div>
+  <p class="why">Two pieces of state, output and position, must change together or not at all: atomic commitment. Kafka avoids 2PC by keeping both in Kafka, the same trick as storing the offset in your own database.</p>
+  <ol class="whyopts"><li>Fencing stops a stale leader from writing. It doesn't make two writes succeed or fail together.</li><li>Vector clocks order events; they don't make writes atomic.</li><li>LWW silently loses writes, which is the opposite of the goal.</li><li>Both writes commit, or the abort reverts both: L57's all-or-nothing, inside one system.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>Draw a topic with 3 partitions and a group of 2 consumers. What does the group store, and what happens when a third and then a fourth consumer joins?</li>
+    <li>Say which order of "save offset" and "process" gives at-most-once and which gives at-least-once, and why.</li>
+    <li>Explain how a broker uses producer ids and sequence numbers to make retries harmless, and why it doesn't compare contents.</li>
+    <li>Define event time, processing time and a watermark in one sentence each. What do "too fast" and "too slow" watermarks cost you?</li>
+    <li>Why must a checkpoint hold the input offset <em>and</em> the operator state, and why must the sink be an upsert?</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary source for this lesson</b>
+  The <a href="https://kafka.apache.org/44/design/design/">Apache Kafka design documentation</a>: read "The Consumer", "Message Delivery Semantics" and "Using Transactions"; it's unusually honest about what each guarantee covers. Then Akidau et al., <a href="https://www.vldb.org/pvldb/vol8/p1792-Akidau.pdf"><em>The Dataflow Model: A Practical Approach to Balancing Correctness, Latency, and Cost in Massive-Scale, Unbounded, Out-of-Order Data Processing</em></a> (VLDB 2015), §1–2, for event time, windows and watermarks. Flink's <a href="https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/">Timely Stream Processing</a> and <a href="https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/stateful-stream-processing/">Stateful Stream Processing</a> pages show the same ideas in a production engine.
+</div>
+
+<p><b>Reference sheet:</b> <a href="../reference/system-design.html">System Design</a>.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "how does Kafka fence a zombie producer?" or "when would I pick session windows?" are exactly the right kind.</p>
+
+<div class="lesson-nav">
+  <a href="0057-time-order-and-agreement.html">← L57 · Time, Order &amp; Agreement</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

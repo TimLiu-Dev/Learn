@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 0029: Worked Designs II (L4) — Real-Time Chat, News Feed &amp; Flash Sale</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="page-container">
+    <nav class="top-nav">
+      <a href="../master-plan.html" class="nav-brand">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="15 18 9 12 15 6"></polyline></svg>
+        <span>Back to Master Plan</span>
+      </a>
+      <ul class="nav-links">
+        <li><a href="../master-plan.html">Master Plan</a></li>
+        <li><a href="../reference/0003-backend-foundations-cheatsheet.html">Foundations Cheat Sheet</a></li>
+        <li><a href="../reference/0004-capstone-part1-pulseorder-spec.html">Part 1 Capstone</a></li>
+      </ul>
+    </nav>
+
+    <header>
+      <div class="badge-group">
+        <span class="badge badge-benchmark">Step 22 of 32 · Module 0029</span>
+        <span class="badge badge-mid">Part 1 · Phase 2: Mid-Level Scale</span>
+        <span class="badge badge-senior">Mid-Level (L4)</span>
+        <span class="badge badge-big">~30 min</span>
+      </div>
+      <h1>Worked Designs II (L4): Real-Time Chat, News Feed &amp; Flash Sale</h1>
+      <p style="font-size: 1.15rem;">
+        If URL Shortener and Notifications (<a href="0026-worked-designs-url-shortener-notification-system.html">0026</a>) are the classic L3 warm-ups, <strong>Chat</strong>, <strong>News Feed</strong>, and <strong>Ticketmaster / Flash Sale</strong> are the three defining L4/L5 rounds. Each tests one signature architectural trade-off built from the primitives you just learned.
+      </p>
+    </header>
+
+    <section>
+      <h2>1. Worked Design A: 1:1 &amp; Small-Group Chat (WhatsApp / Slack)</h2>
+      <ul>
+        <li><strong>Scale &amp; constraints:</strong> 50M DAU, 40 messages/user/day &rarr; <code>2B writes/day &divide; 10<sup>5</sup> = 20,000 msg/s avg</code> (~60k peak). Sub-100 ms delivery when online; offline history sync when an Android device exits airplane mode.</li>
+        <li><strong>Core architecture (<a href="https://bytebytego.com/">Alex Xu Vol. 1: Chat System</a>):</strong>
+          <ol>
+            <li><strong>Stateful Chat Gateways (<a href="0025-real-time-delivery-polling-sse-websockets-push.html">0025</a>):</strong> two-way persistent <strong>WebSockets</strong> while foregrounded. A lightweight Session Registry in Valkey/Redis maps <code>userId &rarr; gatewayNodeId</code>.</li>
+            <li><strong>Ordering without trust in phone clocks:</strong> device clocks drift. Assign a <strong>per-conversation monotonic sequence number</strong> (<code>conv_seq = 1, 2, 3…</code>) or time-ordered Snowflake/UUIDv7 on the server, and shard message storage by <code>conversation_id</code> (<a href="0028-replication-read-your-writes-and-sharding.html">0028</a>, <a href="0006-consistent-hashing-and-partitioning.html">0006</a>) so one conversation's history lives together in sorted order!</li>
+            <li><strong>Offline sync (your Android Room edge):</strong> when Bob is offline, the message is persisted and an <strong>FCM push</strong> wakes his phone. On reconnect, the Android client sends its highest local Room sequence: <code>GET /conversations/{id}/messages?afterSeq=412</code> (<a href="0015-api-contract-and-cursor-pagination.html">0015</a>).</li>
+          </ol>
+        </li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>2. Worked Design B: Social News Feed (Hybrid Push / Pull Fan-Out)</h2>
+      <div class="diagram-box">
+        <div class="diagram-title">Why Pure Fan-Out on Write Collapses on Celebrities</div>
+<pre class="ascii-diagram">
+  Normal author (300 followers) posts:
+    ──&gt; Async worker pushes postId into 300 follower Valkey ZSET inboxes  [Fast! Timeline GET = O(1)]
+
+  Celebrity author (50,000,000 followers) posts:
+    ──&gt; Pushing 50M inbox writes lags queues by minutes!
+    ──&gt; HYBRID FIX: Do NOT push celebrity posts on write.
+        On GET /feed, read user's precomputed inbox + merge recent posts from followed celebrities!
+</pre>
+      </div>
+      <div class="table-wrapper"><table>
+        <thead><tr><th>Model</th><th>Write cost</th><th>Read cost</th><th>Used for…</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Fan-out on Write (Push)</strong></td><td><code>O(followers)</code> async inbox inserts</td><td><code>O(1)</code> single Valkey/Redis ZSET read</td><td>Regular users (&lt; 10,000 followers)</td></tr>
+          <tr><td><strong>Fan-out on Read (Pull)</strong></td><td><code>O(1)</code> write to author's own table</td><td><code>O(followed_celebrities)</code> merge on read</td><td>High-follower / celebrity accounts (&ge; 10,000 followers)</td></tr>
+        </tbody>
+      </table></div>
+
+<pre><code>// HybridFeedService.kt — O(1) inbox read + bounded celebrity merge
+fun getHomeFeed(userId: Long, limit: Int = 20): List&lt;PostSummary&gt; {
+    val pushedIds = inboxCache.topPostIds(userId, limit)                      // normal authors (push)
+    val celebIds = followRepo.findFollowedCelebrities(userId)                 // typically &lt; 20 accounts
+        .flatMap { celebId -&gt; celebPostCache.recentPostIds(celebId, limit) }  // pulled &amp; cached per celeb
+    val mergedIds = (pushedIds + celebIds).distinct().sortedDescending().take(limit)
+    return postCacheOrDb.fetchByIds(mergedIds)
+}</code></pre>
+      <details class="java-side">
+        <summary>☕ Java on the side: hybrid timeline merge</summary>
+<pre><code>public List&lt;PostSummary&gt; getHomeFeed(long userId, int limit) {
+    List&lt;Long&gt; pushed = inboxCache.topPostIds(userId, limit);
+    List&lt;Long&gt; celeb = followRepo.findFollowedCelebrities(userId).stream()
+        .flatMap(c -&gt; celebPostCache.recentPostIds(c, limit).stream()).toList();
+    List&lt;Long&gt; merged = Stream.concat(pushed.stream(), celeb.stream())
+        .distinct().sorted(Comparator.reverseOrder()).limit(limit).toList();
+    return postCacheOrDb.fetchByIds(merged);
+}</code></pre>
+      </details>
+    </section>
+
+    <section>
+      <h2>3. Worked Design C: Flash Sale / Ticketmaster Seat Reservation</h2>
+      <p>100,000 fans try to book 500 seats simultaneously, and users need <strong>5 minutes</strong> to enter payment details without losing their chosen seat (<a href="https://bytebytego.com/">Alex Xu Vol. 2: Hotel / Ticket Reservation</a>):</p>
+      <ul>
+        <li><strong>Never hold a SQL <code>SELECT … FOR UPDATE</code> transaction open for 5 minutes!</strong> That exhausts your 20-connection HikariCP pool in 20 milliseconds (<a href="0010-relational-indexing-and-query-optimization.html">0010</a>).</li>
+        <li><strong>Two-phase state transition with a bounded TTL hold (<a href="0022-transactions-and-isolation-levels.html">0022</a> + <a href="0008-idempotency-keys-and-safe-retries.html">0008</a>):</strong>
+          <ol>
+            <li><strong>Step 1 — Hold (1 ms SQL TX):</strong> <code>UPDATE seats SET status = 'HELD', held_by = :userId, hold_expires_at = :now + interval '5 minutes' WHERE id = :seatId AND (status = 'AVAILABLE' OR (status = 'HELD' AND hold_expires_at &lt;= :now))</code>. Exactly one fan gets <code>1 row updated</code>; 99,999 get <code>409 Conflict</code> immediately!</li>
+            <li><strong>Step 2 — Confirm on payment (idempotent):</strong> verify <code>status = 'HELD' AND held_by = :userId AND hold_expires_at &gt; :now</code>, then set <code>status = 'BOOKED'</code> inside the same transaction as the order/idempotency key. If the user abandons checkout, the hold expires automatically with zero cron lag!</li>
+          </ol>
+        </li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>4. Practice: Hybrid News Feed Engine &amp; Time-Bounded Seat Hold Manager</h2>
+      <p>Implement both L4 interview mechanisms in the sandbox:</p>
+      <ul>
+        <li><code>HybridFeedEngine({ celebrityThreshold })</code>:
+          <ul>
+            <li><code>follow(followerId, authorId)</code> records the follow edge.</li>
+            <li><code>publish(authorId, post)</code> (<code>post = { id, createdAt }</code>): always saves to <code>authorPosts</code>. If the author has <strong>strictly fewer</strong> than <code>celebrityThreshold</code> followers, push <code>post</code> to each follower's inbox; if <code>&ge; celebrityThreshold</code>, skip fan-out on write!</li>
+            <li><code>getTimeline(userId, limit)</code>: merge the user's pushed inbox with posts from any followed celebrity (<code>followers.size &ge; celebrityThreshold</code>), deduplicate by <code>post.id</code>, sort by <code>createdAt DESC</code> (tie-break <code>id DESC</code>), and return the top <code>limit</code> posts.</li>
+          </ul>
+        </li>
+        <li><code>SeatHoldManager()</code>: implement atomic <code>holdSeat(seatId, userId, nowMs, ttlMs)</code> and <code>confirmSeat(seatId, userId, nowMs)</code> where expired holds automatically become claimable by another buyer!</li>
+      </ul>
+      <div id="sandbox-0029"></div>
+    </section>
+
+    <section>
+      <h2>5. Check yourself</h2>
+      <div id="quiz-0029-a"></div>
+      <div id="quiz-0029-b"></div>
+      <div id="quiz-0029-c"></div>
+    </section>
+
+    <section>
+      <h2>6. 45-Minute L4 Solo Mock &amp; Primary Sources</h2>
+      <ol class="steps">
+        <li>Pick either <strong>"Design Instagram's Home Feed"</strong> or <strong>"Design Ticketmaster Concert Checkout"</strong>, set a 45-minute timer, and write all 5 sections from <a href="0014-interview-execution-and-capacity-estimation.html">0014</a> / <a href="0026-worked-designs-url-shortener-notification-system.html">0026</a>.</li>
+        <li>Paste your write-up into chat and ask your teacher to score it against the L4 mid-level bar!</li>
+      </ol>
+      <ul>
+        <li><strong>Primary sources:</strong> Martin Kleppmann, <a href="https://dataintensive.net/"><em>DDIA</em> Ch. 1 (Twitter Fan-out Case Study)</a> · Alex Xu, <a href="https://bytebytego.com/"><em>System Design Interview Vol. 1 &amp; 2</em></a> (News Feed, Chat System, Reservation System).</li>
+        <li><strong>Previous:</strong> <a href="0018-distributed-object-storage-and-cdn.html">0018 Object Storage &amp; CDN</a> · <strong>Next:</strong> <a href="0027-observability-metrics-logs-traces-slos.html">0027 Observability &amp; SLOs</a></li>
+      </ul>
+    </section>
+
+    <footer class="page-footer">
+      <div class="lesson-pager">
+        <a href="0018-distributed-object-storage-and-cdn.html">← 0018 Object Storage &amp; CDN</a>
+        <a href="../master-plan.html">Master Plan (Step 22 of 32)</a>
+        <a href="0027-observability-metrics-logs-traces-slos.html">0027 Observability &amp; SLOs →</a>
+      </div>
+      <div class="agent-help-box">
+        <p style="margin-bottom: 0;"><strong>Ask your teacher:</strong> <em>"Run a live 45-minute mock interview with me on Design Ticketmaster or Design WhatsApp."</em></p>
+      </div>
+    </footer>
+  </div>
+
+  <script src="../assets/quiz.js"></script>
+  <script src="../assets/code-runner.js"></script>
+  <script>
+    const eq = (a, b, label) => {
+      if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(label + ': expected ' + JSON.stringify(b) + ', got ' + JSON.stringify(a));
+    };
+
+    new CodeRunner('sandbox-0029', {
+      id: 'lesson0029_hybrid_fanout_and_holds',
+      successMessage: 'Your hybrid push/pull timeline avoids celebrity write storms, and your time-bounded seat hold prevents both oversells and connection-pool lockups!',
+      starterCode: `class HybridFeedEngine {
+  constructor({ celebrityThreshold = 3 } = {}) {
+    this.celebrityThreshold = celebrityThreshold;
+    this.followersOf = new Map(); // authorId -> Set(followerId)
+    this.followingOf = new Map(); // followerId -> Set(authorId)
+    this.authorPosts = new Map(); // authorId -> Array<{ id, createdAt, text }>
+    this.inboxes = new Map();     // userId -> Array<{ id, createdAt, text }>
+    this.inboxWrites = 0;         // telemetry counter tested below
+  }
+
+  follow(followerId, authorId) {
+    if (!this.followersOf.has(authorId)) this.followersOf.set(authorId, new Set());
+    if (!this.followingOf.has(followerId)) this.followingOf.set(followerId, new Set());
+    this.followersOf.get(authorId).add(followerId);
+    this.followingOf.get(followerId).add(authorId);
+  }
+
+  publish(authorId, post) {
+    // TODO:
+    // 1. Append post to this.authorPosts for authorId
+    // 2. If follower count < this.celebrityThreshold, push post to each follower's inbox
+    //    and increment this.inboxWrites once per pushed follower!
+    //    If follower count >= this.celebrityThreshold, skip inbox push!
+  }
+
+  getTimeline(userId, limit = 10) {
+    // TODO:
+    // Merge user's inbox + posts from followed celebrities (followers.size >= celebrityThreshold),
+    // deduplicate by post.id, sort by createdAt DESC (then id DESC), slice(0, limit)
+    return [];
+  }
+}
+
+class SeatHoldManager {
+  constructor() {
+    // seatId -> { status: 'AVAILABLE' | 'HELD' | 'BOOKED', userId, expiresAt }
+    this.seats = new Map();
+  }
+
+  holdSeat(seatId, userId, nowMs, ttlMs) {
+    // TODO: Succeed (return true) ONLY if seat is unrecorded, AVAILABLE, or HELD with expiresAt <= nowMs.
+    // Otherwise return false.
+    return false;
+  }
+
+  confirmSeat(seatId, userId, nowMs) {
+    // TODO: Succeed (set status = 'BOOKED', return true) ONLY if status === 'HELD',
+    // seat.userId === userId, and seat.expiresAt > nowMs. Otherwise return false.
+    return false;
+  }
+}
+`,
+      solutionCode: `class HybridFeedEngine {
+  constructor({ celebrityThreshold = 3 } = {}) {
+    this.celebrityThreshold = celebrityThreshold;
+    this.followersOf = new Map();
+    this.followingOf = new Map();
+    this.authorPosts = new Map();
+    this.inboxes = new Map();
+    this.inboxWrites = 0;
+  }
+
+  follow(followerId, authorId) {
+    if (!this.followersOf.has(authorId)) this.followersOf.set(authorId, new Set());
+    if (!this.followingOf.has(followerId)) this.followingOf.set(followerId, new Set());
+    this.followersOf.get(authorId).add(followerId);
+    this.followingOf.get(followerId).add(authorId);
+  }
+
+  isCelebrity(authorId) {
+    const f = this.followersOf.get(authorId);
+    return Boolean(f && f.size >= this.celebrityThreshold);
+  }
+
+  publish(authorId, post) {
+    if (!this.authorPosts.has(authorId)) this.authorPosts.set(authorId, []);
+    this.authorPosts.get(authorId).push(post);
+
+    if (!this.isCelebrity(authorId)) {
+      const followers = this.followersOf.get(authorId) || new Set();
+      for (const uid of followers) {
+        if (!this.inboxes.has(uid)) this.inboxes.set(uid, []);
+        this.inboxes.get(uid).push(post);
+        this.inboxWrites++;
+      }
+    }
+  }
+
+  getTimeline(userId, limit = 10) {
+    const byId = new Map();
+    for (const p of (this.inboxes.get(userId) || [])) {
+      byId.set(p.id, p);
+    }
+    for (const authorId of (this.followingOf.get(userId) || [])) {
+      if (this.isCelebrity(authorId)) {
+        for (const p of (this.authorPosts.get(authorId) || [])) {
+          byId.set(p.id, p);
+        }
+      }
+    }
+    return Array.from(byId.values())
+      .sort((a, b) => (b.createdAt - a.createdAt) || (b.id - a.id))
+      .slice(0, limit);
+  }
+}
+
+class SeatHoldManager {
+  constructor() {
+    this.seats = new Map();
+  }
+
+  holdSeat(seatId, userId, nowMs, ttlMs) {
+    const cur = this.seats.get(seatId);
+    if (!cur || cur.status === 'AVAILABLE' || (cur.status === 'HELD' && cur.expiresAt <= nowMs)) {
+      this.seats.set(seatId, { status: 'HELD', userId, expiresAt: nowMs + ttlMs });
+      return true;
+    }
+    return false;
+  }
+
+  confirmSeat(seatId, userId, nowMs) {
+    const cur = this.seats.get(seatId);
+    if (cur && cur.status === 'HELD' && cur.userId === userId && cur.expiresAt > nowMs) {
+      this.seats.set(seatId, { status: 'BOOKED', userId, expiresAt: Infinity });
+      return true;
+    }
+    return false;
+  }
+}
+`,
+      hints: [
+        { title: 'Celebrity check', content: 'An author is a celebrity when <code>(this.followersOf.get(authorId)?.size || 0) &gt;= this.celebrityThreshold</code>. Only push into <code>this.inboxes</code> (and bump <code>this.inboxWrites</code>) when that is false.' },
+        { title: 'Timeline merge & deduplication', content: 'Put every inbox post and every followed-celebrity post into a <code>Map</code> keyed by <code>post.id</code>, then sort values by <code>(b.createdAt - a.createdAt) || (b.id - a.id)</code>.' },
+        { title: 'Expired seat holds', content: 'A seat with <code>status === "HELD"</code> and <code>expiresAt &lt;= nowMs</code> is expired: <code>holdSeat</code> can overwrite it for a new user, while <code>confirmSeat</code> by the old user must return <code>false</code>.' }
+      ],
+      tests: [
+        { name: 'Normal author pushes to follower inboxes on write', exportSymbol: 'HybridFeedEngine', testFn: (x) => {
+          const eng = new x.HybridFeedEngine({ celebrityThreshold: 3 });
+          eng.follow('u1', 'alice'); eng.follow('u2', 'alice'); // 2 followers < 3
+          eng.publish('alice', { id: 1, createdAt: 100, text: 'hi' });
+          eq(eng.inboxWrites, 2, '2 push writes');
+          eq(eng.getTimeline('u1', 5).map(p => p.id), [1], 'u1 timeline');
+        }},
+        { name: 'Celebrity author triggers ZERO inbox writes yet still appears in follower timelines', exportSymbol: 'HybridFeedEngine', testFn: (x) => {
+          const eng = new x.HybridFeedEngine({ celebrityThreshold: 3 });
+          ['u1', 'u2', 'u3', 'u4'].forEach(u => eng.follow(u, 'celeb'));
+          eng.publish('celeb', { id: 10, createdAt: 200, text: 'tour!' });
+          eq(eng.inboxWrites, 0, 'zero fan-out writes for celebrity');
+          eq(eng.getTimeline('u3', 5).map(p => p.id), [10], 'pulled on read');
+        }},
+        { name: 'Merges pushed normal posts and pulled celebrity posts newest-first', exportSymbol: 'HybridFeedEngine', testFn: (x) => {
+          const eng = new x.HybridFeedEngine({ celebrityThreshold: 2 });
+          eng.follow('u1', 'friend'); // 1 follower -> normal
+          eng.follow('u1', 'celeb'); eng.follow('u2', 'celeb'); // 2 followers -> celebrity
+          eng.publish('friend', { id: 1, createdAt: 100 });
+          eng.publish('celeb', { id: 2, createdAt: 250 });
+          eng.publish('friend', { id: 3, createdAt: 300 });
+          eq(eng.getTimeline('u1', 2).map(p => p.id), [3, 2], 'top 2 newest');
+        }},
+        { name: 'SeatHoldManager blocks competing hold while active', exportSymbol: 'SeatHoldManager', testFn: (x) => {
+          const mgr = new x.SeatHoldManager();
+          eq(mgr.holdSeat('A1', 'u1', 1000, 5000), true, 'u1 holds');
+          eq(mgr.holdSeat('A1', 'u2', 3000, 5000), false, 'u2 blocked');
+        }},
+        { name: 'Expired hold can be claimed by new user and rejects late confirm from old user', exportSymbol: 'SeatHoldManager', testFn: (x) => {
+          const mgr = new x.SeatHoldManager();
+          mgr.holdSeat('A1', 'u1', 1000, 5000); // expires at 6000
+          eq(mgr.confirmSeat('A1', 'u1', 6000), false, 'expired at 6000');
+          eq(mgr.holdSeat('A1', 'u2', 6000, 5000), true, 'u2 claims expired seat');
+          eq(mgr.confirmSeat('A1', 'u1', 6500), false, 'u1 cannot steal u2 hold');
+          eq(mgr.confirmSeat('A1', 'u2', 6500), true, 'u2 confirms');
+        }},
+        { name: 'Booked seat permanently rejects future holds', exportSymbol: 'SeatHoldManager', testFn: (x) => {
+          const mgr = new x.SeatHoldManager();
+          mgr.holdSeat('B2', 'u1', 100, 5000);
+          mgr.confirmSeat('B2', 'u1', 500);
+          eq(mgr.holdSeat('B2', 'u2', 999999, 5000), false, 'booked is final');
+        }}
+      ]
+    });
+
+    new QuizEngine('quiz-0029-a', {
+      id: 'l0029_a',
+      question: 'Why do large social networks combine Fan-Out on Write with Fan-Out on Read instead of pushing every post to all follower inboxes?',
+      options: [
+        { text: 'Pure push fan-out loses posts during broker restarts.', rationale: 'Durable queues like Kafka persist fan-out jobs across restarts; the problem is write amplification, not durability.' },
+        { text: 'Valkey sorted sets reject keys exceeding ten thousand.', rationale: 'Valkey ZSETs hold millions of members, and timelines only cap the latest few hundred IDs anyway.' },
+        { text: 'Pushing one celebrity post triggers fifty million writes.', rationale: 'Correct. Fanning a single post out to 50M follower caches creates massive write amplification and lags queues; pulling celebrity posts at read time eliminates the spike.' },
+        { text: 'Pulling posts on read violates strict ACID durability.', rationale: 'Author posts are already durably stored in the posts table regardless of whether timelines push or pull.' }
+      ],
+      correctIndex: 2,
+      summary: 'Push for normal users (fast reads); pull and merge at read time for high-follower accounts (bounded writes).'
+    });
+
+    new QuizEngine('quiz-0029-b', {
+      id: 'l0029_b',
+      question: 'In a real-time chat system, what should determine the canonical display and sync order of messages inside a conversation?',
+      options: [
+        { text: 'Per-conversation monotonic sequence numbers assigned by chat servers.', rationale: 'Correct. Server-assigned sequence numbers (or Snowflake/UUIDv7 IDs scoped to the conversation) give deterministic ordering and trivial afterSeq cursor sync.' },
+        { text: 'Local wall-clock timestamps generated on each sender\'s phone.', rationale: 'Mobile device clocks can be skewed by minutes or hours, scrambling conversation history.' },
+        { text: 'Random UUIDv4 identifiers sorted lexicographically on mobile clients.', rationale: 'UUIDv4 is completely random and carries no temporal or causal ordering.' },
+        { text: 'Firebase Cloud Messaging delivery arrival order on devices.', rationale: 'FCM is best-effort and does not guarantee strict ordering across messages.' }
+      ],
+      correctIndex: 0,
+      summary: 'Never trust client wall clocks for ordering; assign monotonic sequence IDs on the server.'
+    });
+
+    new QuizEngine('quiz-0029-c', {
+      id: 'l0029_c',
+      question: 'During a concert flash sale, how should your backend reserve a seat for five minutes while the buyer enters payment details?',
+      options: [
+        { text: 'Decrement final ticket inventory before showing payment screens.', rationale: 'Permanently marking seats sold before payment strands inventory whenever buyers abandon checkout.' },
+        { text: 'Hold database row locks open for five minutes.', rationale: 'Holding open SQL transactions for minutes exhausts your connection pool after a handful of concurrent users.' },
+        { text: 'Allow duplicate bookings and refund extras overnight manually.', rationale: 'Selling the same physical concert seat twice creates an unacceptable customer failure.' },
+        { text: 'Write an atomic time-bounded seat hold with expiration.', rationale: 'Correct. A 1-millisecond conditional UPDATE setting status=HELD and hold_expires_at=now+5m reserves the seat cleanly without holding database connections.' }
+      ],
+      correctIndex: 3,
+      summary: 'Model multi-minute human waits as persisted state with an expiration timestamp, never as long-lived DB locks.'
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,567 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E24 · Raft Log Replication, Built</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body data-lesson="e24">
+<main>
+
+<div class="kicker">Elective E24 · Distributed systems · take after L57 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>Raft Log Replication, Built</h1>
+<p class="subtitle">L57 gave you a Raft cluster to run, argue about and break. This elective is the other half: you build the log replication yourself, from the AppendEntries consistency check to the commit rule, a key-value store on top, and a chaos test that throws lost, duplicated and reordered messages, crashes and partitions at it.</p>
+
+<p class="note">Optional. This elective assumes L57 (Raft's election rules, terms, majorities and the up-to-date check), L56's point that only an <code>fsync</code>ed write survives a crash, and L42's idempotency keys. No core lesson depends on it.</p>
+
+<div class="lesson-meta">
+  <span><b>~170–185 min</b> · warm-up + 3 parts (~75 min) + a 90-minute build</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  You'll replay two figures from the Raft paper as real programs: Figure 7, where a new leader repairs six inconsistent followers, and Figure 8, where counting copies of an old entry commits something a later leader then overwrites. Then you'll build the whole replication into a simulator with a lossy, duplicating, reordering network, crash and restart nodes with only their disk, and check all four of Raft's safety properties over hundreds of seeds, in Kotlin and Java.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · AppendEntries in depth</a><span class="t">22 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · Commit, apply, and the clients</a><span class="t">25 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · Chaos, persistence and checkers</a><span class="t">22 min</span></li>
+  <li data-part="p5"><a href="#p5">Final exercise: replication, built and attacked</a><span class="t">90 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e24/</code>. Every output on this page comes from a real run: JDK 26.0.1, Kotlin 2.4.20 (2.4.0 in Gradle) and Gradle 9.7.1, on an Apple M5 Max. As in L57, everything is simulated in one JVM with virtual time, and Kotlin and Java use the same <code>java.util.Random</code> with the same seeds, so both languages print the same histories. All quotes from the Raft paper are from <a href="https://raft.github.io/raft.pdf">"In Search of an Understandable Consensus Algorithm (Extended Version)"</a> by Diego Ongaro and John Ousterhout.</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L42, L56 and L57</h2><span class="t">~5 min</span></div>
+<div class="warmup">
+  <div class="label">From memory: no peeking</div>
+  <ol>
+    <li>State L57's three replication rules in one line each: when is an entry committed, what does the consistency check compare, and when does a voter refuse a candidate?</li>
+    <li>A node crashes and restarts. Which of its fields must it still have, and which can it rebuild?</li>
+  </ol>
+</div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="1">
+  <p class="q">Why does a Raft voter compare the last entries' terms before comparing log lengths? (L57)</p>
+  <div class="opts"><button>Longer logs are always more recent</button><button>A later term heard newer leaders</button><button>Terms are cheaper to compare first</button><button>Lengths can never differ between voters</button></div>
+  <p class="why">A last entry from a later term means the log was written by a more recent leader, and a more recent leader holds every committed entry. A long log full of old-term entries may be a minority leader's uncommitted writes, like L57's <code>x=3</code>.</p>
+  <ol class="whyopts"><li>L57's old leader piled up uncommitted entries in a minority, so a long log can be the stale one.</li><li>Entries from a later term came from a later leader, which already held everything committed before it.</li><li>Cost has nothing to do with it. Both are single number comparisons; the order is about which log is newer.</li><li>Logs differ in length all the time: a follower that was down is shorter until the leader catches it up.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="0">
+  <p class="q">Before a Raft node replies to a RequestVote, what must already be on stable storage? (L56, L57)</p>
+  <div class="opts"><button>Its term, its vote, its log</button><button>Its commit index and applied state</button><button>Every message it has ever received</button><button>Nothing, because memory survives a restart</button></div>
+  <p class="why">Figure 2 of the paper lists exactly three pieces of persistent state, "Updated on stable storage before responding to RPCs": <code>currentTerm</code>, <code>votedFor</code> and <code>log[]</code>. Everything else can be rebuilt after a restart.</p>
+  <ol class="whyopts"><li>Lose the vote and a restarted node can vote twice in one term; lose the log and committed entries can vanish.</li><li>Both are volatile in Figure 2: the commit index is learned again from the leader, and the state is rebuilt by replaying the log.</li><li>Messages are never stored as such. Only their effect on the term, the vote and the log matters.</li><li>A crash wipes memory. L56's <code>kill -9</code> showed that only what reached the disk survives.</li></ol>
+</div>
+<div class="quiz" data-id="w-3" data-group="Warm-up" data-answer="2">
+  <p class="q">A client's request times out and it sends the request again. What makes that retry safe? (L42)</p>
+  <div class="opts"><button>A longer client timeout</button><button>Sending it to followers</button><button>A remembered request identifier</button><button>Retrying it much later</button></div>
+  <p class="why">A timeout tells the client nothing about whether the first attempt took effect. If the server remembers each request's identifier and its result, a repeat gets the stored result instead of running again. Part 2 builds exactly that into the replicated state machine.</p>
+  <ol class="whyopts"><li>A longer timeout makes retries rarer, but any retry that does happen can still run the request twice.</li><li>Where the retry goes doesn't change whether the first attempt already took effect.</li><li>The server recognises the repeat and answers with the first result, without running it again.</li><li>Waiting doesn't help: the first attempt may have succeeded long ago, and the retry would repeat it.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>AppendEntries in depth</h2><span class="t">~22 min</span></div>
+
+<p>In Raft one message does three jobs. The leader uses AppendEntries to ship new entries, to repair followers whose logs have gone wrong, and, with no entries at all, as the heartbeat that stops followers from starting elections. Figure 2 of the paper lists its arguments:</p>
+<table class="vs">
+  <tr><th>Argument</th><th>Figure 2 says</th></tr>
+  <tr><td><code>term</code>, <code>leaderId</code></td><td>"leader's term"; "so follower can redirect clients"</td></tr>
+  <tr><td><code>prevLogIndex</code>, <code>prevLogTerm</code></td><td>"index of log entry immediately preceding new ones"; "term of prevLogIndex entry"</td></tr>
+  <tr><td><code>entries[]</code></td><td>"log entries to store (empty for heartbeat; may send more than one for efficiency)"</td></tr>
+  <tr><td><code>leaderCommit</code></td><td>"leader's commitIndex"</td></tr>
+</table>
+<p>The follower answers with its term and <code>success</code>, "true if follower contained entry matching prevLogIndex and prevLogTerm". Its receiver has five rules, and the whole of this part is about the middle three:</p>
+<ol>
+  <li>"Reply false if term &lt; currentTerm (§5.1)"</li>
+  <li>"Reply false if log doesn't contain an entry at prevLogIndex whose term matches prevLogTerm (§5.3)"</li>
+  <li>"If an existing entry conflicts with a new one (same index but different terms), delete the existing entry and all that follow it (§5.3)"</li>
+  <li>"Append any new entries not already in the log"</li>
+  <li>"If leaderCommit &gt; commitIndex, set commitIndex = min(leaderCommit, index of last new entry)"</li>
+</ol>
+<p>Rule 2 is the <dfn>consistency check</dfn>, and the paper explains why it is enough: "The consistency check acts as an induction step: the initial empty state of the logs satisfies the Log Matching Property, and the consistency check preserves the Log Matching Property whenever logs are extended." (§5.3). <dfn>Log Matching</dfn> is the promise that "if two logs contain an entry with the same index and term, then the logs are identical in all entries up through the given index" (Figure 3). So one matching entry vouches for everything before it, and the leader never has to compare whole logs.</p>
+
+<h3>nextIndex, matchIndex and backing up</h3>
+<p>The leader keeps two numbers per follower. <code>nextIndex</code> is "index of the next log entry to send to that server (initialized to leader last log index + 1)"; <code>matchIndex</code> is "index of highest log entry known to be replicated on server (initialized to 0, increases monotonically)". When a follower refuses, the paper's rule is simple: "After a rejection, the leader decrements nextIndex and retries the AppendEntries RPC. Eventually nextIndex will reach a point where the leader and follower logs match." Then one success "removes any conflicting entries in the follower's log and appends entries from the leader's log (if any)".</p>
+<p>The paper also offers a shortcut: "when rejecting an AppendEntries request, the follower can include the term of the conflicting entry and the first index it stores for that term. With this information, the leader can decrement nextIndex to bypass all of the conflicting entries in that term; one AppendEntries RPC will be required for each term with conflicting entries, rather than one RPC per entry." The program below tries both on the six followers of the paper's Figure 7, after the leader of term 8 has received one client command at index 11.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Replicate.kt</figcaption>
+<!--CODE:e24/Replicate.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Replicate.java</figcaption>
+<!--CODE:e24/Replicate.java--></figure>
+</div>
+<p>Both print exactly this (checked with <code>diff</code>):</p>
+<pre class="out">leader    1 1 1 4 4 5 5 6 6 6 8
+(f) backing up one entry per refusal:
+  prevIndex=10 prevTerm=6  refused (conflictTerm=3, conflictIndex=7)
+  prevIndex=9  prevTerm=6  refused (conflictTerm=3, conflictIndex=7)
+  prevIndex=8  prevTerm=6  refused (conflictTerm=3, conflictIndex=7)
+  prevIndex=7  prevTerm=5  refused (conflictTerm=3, conflictIndex=7)
+  prevIndex=6  prevTerm=5  refused (conflictTerm=2, conflictIndex=4)
+  prevIndex=5  prevTerm=4  refused (conflictTerm=2, conflictIndex=4)
+  prevIndex=4  prevTerm=4  refused (conflictTerm=2, conflictIndex=4)
+  prevIndex=3  prevTerm=1  accepted, matchIndex=11
+(f) with the conflict hint:
+  prevIndex=10 prevTerm=6  refused (conflictTerm=3, conflictIndex=7)
+  prevIndex=6  prevTerm=5  refused (conflictTerm=2, conflictIndex=4)
+  prevIndex=3  prevTerm=1  accepted, matchIndex=11
+
+follower  before                     naive  hint  after
+(a)       1 1 1 4 4 5 5 6 6          2      2     1 1 1 4 4 5 5 6 6 6 8
+(b)       1 1 1 4                    7      2     1 1 1 4 4 5 5 6 6 6 8
+(c)       1 1 1 4 4 5 5 6 6 6 6      1      1     1 1 1 4 4 5 5 6 6 6 8
+(d)       1 1 1 4 4 5 5 6 6 6 7 7    1      1     1 1 1 4 4 5 5 6 6 6 8
+(e)       1 1 1 4 4 4 4              6      3     1 1 1 4 4 5 5 6 6 6 8
+(f)       1 1 1 2 2 2 3 3 3 3 3      8      3     1 1 1 4 4 5 5 6 6 6 8
+total                                25     12</pre>
+<ul>
+  <li><b>Every follower ends identical to the leader.</b> Missing entries (a, b) were appended, extra uncommitted entries (c, d) were overwritten when the term-8 entry arrived at index 11, and the mixed cases (e, f) needed both. The leader never deleted anything of its own: "A leader never overwrites or deletes entries in its own log (the Leader Append-Only Property in Figure 3)."</li>
+  <li><b>The hint pays off on long, wrong tails.</b> Follower (f) holds three term-3 and three term-2 entries the leader never had. Backing up one entry at a time took 8 round trips; with the hint, one refusal per conflicting term, so 3. Over the whole figure: 25 versus 12. The paper is honest that this may not matter: "In practice, we doubt this optimization is necessary, since failures happen infrequently and it is unlikely that there will be many inconsistent entries." It does matter after a long partition, when a minority leader may have piled up thousands of doomed entries.</li>
+  <li><b>matchIndex comes from the message, not the follower's log length.</b> The follower reports <code>prevIndex + entries.size</code>: the last index it knows agrees with the leader. A follower may hold more than that (follower (c) briefly held an extra term-6 entry at 11), and those extras must never be counted.</li>
+  <li><b>Heartbeats are AppendEntries too,</b> so every heartbeat also runs the consistency check and carries <code>leaderCommit</code>. That's how followers learn which entries are committed, and how a follower that was down gets repaired without any special recovery code. The paper: "the leader retries AppendEntries RPCs indefinitely (even after it has responded to the client) until all followers eventually store all log entries."</li>
+</ul>
+<p class="note">Rule 3 says delete only on a <em>conflict</em>, and the practice below shows why the wording matters. On a real network an old AppendEntries can arrive after a newer one. If the follower answered it by cutting its log back to <code>prevIndex</code>, it would erase entries it had already acknowledged, entries the leader may have counted toward a commit. Part 3's chaos test catches exactly that mistake.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><b><code>List&lt;Int&gt;</code> without boxing noise.</b> <code>log[i - 1] != term</code> compares values. Java's <code>log.get(index - 1) != term</code> works only because <code>term</code> is an <code>int</code> and the <code>Integer</code> is unboxed; with two <code>Integer</code>s, <code>!=</code> compares references (Part 3's Java code quiz).</li>
+    <li><b><code>mapOf("a" to …)</code></b> keeps insertion order, like Java's explicit <code>LinkedHashMap</code>. A plain <code>HashMap</code> would print the followers in hash order.</li>
+    <li><b><code>check(…)</code></b> throws <code>IllegalStateException</code> when a condition fails; Java writes the <code>if</code> and the <code>throw</code> by hand.</li>
+    <li><b><code>subList(…).toList()</code></b> and Java's <code>List.copyOf(subList(…))</code> both copy the entries into the message. The code quiz below shows what happens without the copy.</li>
+  </ul>
+</div>
+
+<!--PRACTICE:e24/practice/p1-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1" data-answer="2">
+  <p class="q">A new leader's log ends at index 10. What does it set <code>nextIndex</code> to for every follower?</p>
+  <div class="opts"><button><code>0</code></button><button><code>10</code></button><button><code>11</code></button><button><code>1</code></button></div>
+  <p class="why">Figure 2: nextIndex is "initialized to leader last log index + 1", which is 11. The leader starts optimistic, assuming every follower already matches, and backs up only when a follower refuses.</p>
+  <ol class="whyopts"><li>Index 0 means "before the first entry". Starting there would resend the whole log to every follower.</li><li>10 is the leader's last index. nextIndex is the next entry to send, one past what the follower is assumed to hold.</li><li>One past the leader's last entry: the leader assumes followers match and lets refusals correct it.</li><li>Starting at 1 would ship the entire log on every first message. The paper starts at the end and backs up.</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1" data-answer="0">
+  <p class="q">A follower holds entries 1 to 5. A late AppendEntries arrives with <code>prevLogIndex</code> 2, carrying entries 3 and 4, and every term matches. What does the follower do?</p>
+  <div class="opts"><button>Keeps all five of its entries</button><button>Deletes entry five, a newer one</button><button>Refuses, because its log is longer</button><button>Replaces entries three and four again</button></div>
+  <p class="why">Rule 3 deletes only on a conflict, "same index but different terms". Entries 3 and 4 already match, so nothing changes, and the follower replies success with matchIndex 4. Entry 5 stays, because it may already count toward a commit.</p>
+  <ol class="whyopts"><li>Nothing conflicts, so nothing is deleted, and the reply's matchIndex is 4.</li><li>That's the truncate-after-prevIndex mistake. Entry 5 may already be counted toward a commit.</li><li>A longer log isn't a reason to refuse. The consistency check only asks whether entry 2 matches.</li><li>Writing identical entries again would be harmless, but rule 4 appends only "new entries not already in the log".</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1" data-answer="2">
+  <div class="q"><p>The leader builds a message from a view of its log, then appends. What does this print?</p>
+<!--CODE:e24/cq/SubListView.kt--></div>
+  <div class="opts"><button><code>[x=2]</code></button><button><code>[x=2, x=3]</code></button><button><code>ConcurrentModificationException</code></button><button><code>[]</code></button></div>
+  <p class="why"><code>subList</code> returns a view backed by the original list, not a copy. After the backing <code>ArrayList</code> is structurally modified (<code>log += "x=3"</code>), any use of the view throws <code>ConcurrentModificationException</code>. In a simulator, where messages sit in a queue while the leader keeps appending, the view would either throw or change under the follower's feet. That's why the code copies with <code>toList()</code>.</p>
+  <ol class="whyopts"><li>A copy taken before the append would print this. A view isn't a copy.</li><li>The view doesn't grow with its backing list. Using it after a structural change fails instead.</li><li>The view detects that its backing list changed size and refuses to be read.</li><li>The view still covers index 1 onwards. It throws rather than silently showing nothing.</li></ol>
+</div>
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>Commit, apply, and the clients</h2><span class="t">~25 min</span></div>
+
+<p>An entry in a log is only a proposal. "The leader decides when it is safe to apply a log entry to the state machines; such an entry is called committed. Raft guarantees that committed entries are durable and will eventually be executed by all of the available state machines. A log entry is committed once the leader that created the entry has replicated it on a majority of the servers" (§5.3). The leader finds that point from its <code>matchIndex</code> values. Figure 2 states the rule precisely:</p>
+<blockquote>"If there exists an N such that N &gt; commitIndex, a majority of matchIndex[i] ≥ N, and log[N].term == currentTerm: set commitIndex = N (§5.3, §5.4)."</blockquote>
+<p>The last condition is the strange one, and §5.4.2 explains it with Figure 8: "a leader cannot immediately conclude that an entry from a previous term is committed once it is stored on a majority of servers." So "Raft never commits log entries from previous terms by counting replicas. Only log entries from the leader's current term are committed by counting replicas; once an entry from the current term has been committed in this way, then all prior entries are committed indirectly because of the Log Matching Property." The program below plays Figure 8 on five hand-driven servers. Nothing is random: each election and each AppendEntries happens because the script says so, in the order of the paper's caption, and the same story runs with each commit rule.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Figure8.kt</figcaption>
+<!--CODE:e24/Figure8.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Figure8.java</figcaption>
+<!--CODE:e24/Figure8.java--></figure>
+</div>
+<p>Both print exactly this (checked with <code>diff</code>):</p>
+<pre class="out">== Commit by counting copies of ANY term (unsafe)
+(a) S1 leads term 2 and copies x=2 to S2 only
+  S1 wins term 2 with votes from S1, S2, S3, S4, S5
+  S1 appends x=2 at index 2 in term 2
+(b) S1 crashes; S5 wins with S3 and S4 and takes x=3
+  S5 wins term 3 with votes from S3, S4, S5
+  S5 appends x=3 at index 2 in term 3
+(c) S5 crashes; S1 restarts, wins with S2 and S3, sends index 2 to S2 and S3, takes x=4
+  S1 loses term 3: only S1, S2 vote for it
+  S1 wins term 4 with votes from S1, S2, S3
+  S1 commits up to index 2 (x=2, term 2) and applies it
+  S1 appends x=4 at index 3 in term 4
+(d) S1 crashes; S5 restarts and asks S2, S3, S4
+  S5 loses term 4: only S4, S5 vote for it
+  S5 wins term 5 with votes from S2, S3, S4, S5
+  S2 overwrites index 2: x=2 (term 2) is gone
+  S3 overwrites index 2: x=2 (term 2) is gone
+  S5 commits up to index 2 (x=3, term 3) and applies it
+  S5 appends x=5 at index 3 in term 5
+  S5 commits up to index 3 (x=5, term 5) and applies it
+  S1 log 1 2 4   applied x=1, x=2
+  S2 log 1 3 5   applied x=1, x=3, x=5
+  S3 log 1 3 5   applied x=1, x=3, x=5
+  S4 log 1 3 5   applied x=1, x=3, x=5
+  S5 log 1 3 5   applied x=1, x=3, x=5
+  STATE MACHINE SAFETY VIOLATED at index 2: [x=2, x=3]
+
+== Commit by counting copies of the CURRENT term only (Raft)
+(a) S1 leads term 2 and copies x=2 to S2 only
+  S1 wins term 2 with votes from S1, S2, S3, S4, S5
+  S1 appends x=2 at index 2 in term 2
+(b) S1 crashes; S5 wins with S3 and S4 and takes x=3
+  S5 wins term 3 with votes from S3, S4, S5
+  S5 appends x=3 at index 2 in term 3
+(c) S5 crashes; S1 restarts, wins with S2 and S3, sends index 2 to S2 and S3, takes x=4
+  S1 loses term 3: only S1, S2 vote for it
+  S1 wins term 4 with votes from S1, S2, S3
+  S1 appends x=4 at index 3 in term 4
+(d) S1 crashes; S5 restarts and asks S2, S3, S4
+  S5 loses term 4: only S4, S5 vote for it
+  S5 wins term 5 with votes from S2, S3, S4, S5
+  S2 overwrites index 2: x=2 (term 2) is gone
+  S3 overwrites index 2: x=2 (term 2) is gone
+  S5 appends x=5 at index 3 in term 5
+  S5 commits up to index 3 (x=5, term 5) and applies it
+  S1 log 1 2 4   applied x=1
+  S2 log 1 3 5   applied x=1, x=3, x=5
+  S3 log 1 3 5   applied x=1, x=3, x=5
+  S4 log 1 3 5   applied x=1, x=3, x=5
+  S5 log 1 3 5   applied x=1, x=3, x=5
+
+== Raft, when S1 gets x=4 onto a majority before crashing
+(a) S1 leads term 2 and copies x=2 to S2 only
+  S1 wins term 2 with votes from S1, S2, S3, S4, S5
+  S1 appends x=2 at index 2 in term 2
+(b) S1 crashes; S5 wins with S3 and S4 and takes x=3
+  S5 wins term 3 with votes from S3, S4, S5
+  S5 appends x=3 at index 2 in term 3
+(c) S5 crashes; S1 restarts, wins with S2 and S3, sends index 2 to S2 and S3, takes x=4
+  S1 loses term 3: only S1, S2 vote for it
+  S1 wins term 4 with votes from S1, S2, S3
+  S1 appends x=4 at index 3 in term 4
+(e) S1 copies x=4 to S2 and S3 first, then crashes; S5 restarts and asks S2, S3, S4
+  S1 commits up to index 3 (x=4, term 4) and applies it
+  S5 loses term 4: only S4, S5 vote for it
+  S5 loses term 5: only S4, S5 vote for it
+  S1 log 1 2 4   applied x=1, x=2, x=4
+  S2 log 1 2 4   applied x=1
+  S3 log 1 2 4   applied x=1
+  S4 log 1       applied x=1
+  S5 log 1 3     applied x=1
+</pre>
+<ul>
+  <li><b>The unsafe rule committed x=2 in step (c).</b> S1, leader of term 4, saw index 2 on S1, S2 and S3, a majority, and applied it. Then S1 crashed, and S5 won term 5. It could win because S5's last entry is from term 3, later than the term-2 entries on S2 and S3, so the up-to-date check let them vote for it. S5 then overwrote index 2 everywhere it could reach. S1 applied <code>x=2</code> at index 2 while everyone else applied <code>x=3</code>: State Machine Safety is broken, and with it the promise that committed means durable.</li>
+  <li><b>Raft's rule did the same steps safely.</b> x=2 sat on three servers but was never committed, so overwriting it lost nothing anyone had been told. Note that nothing stopped S5 from winning. The election restriction only protects <em>committed</em> entries, and the current-term rule is what keeps "committed" honest.</li>
+  <li><b>Story (e) is the fix in action.</b> Once x=4, an entry from S1's own term, reached a majority, S1 committed index 3 and, indirectly, index 2. Now S2 and S3 end in term 4, later than S5's term 3, so they refuse it, and S5 can never win again. Every entry a leader could have committed is on every future leader: the paper's Leader Completeness Property.</li>
+  <li><b>Each failed election cost a term.</b> S1's first attempt (term 3) failed because S3 had already voted for S5 in term 3. One vote per term, from L57, still holds.</li>
+</ul>
+<p>A new leader would wait a long time to commit old entries if no client wrote anything. §8 adds one more rule: "Raft handles this by having each leader commit a blank no-op entry into the log at the start of its term." The final's simulator does this; the practice below checks that a no-op is enough, because a current-term entry on a majority commits everything before it.</p>
+
+<h3>Applying, and talking to clients</h3>
+<p>Committed entries are then applied, "in log order", to a <dfn>state machine</dfn>: here a small key-value store with <code>put</code> and <code>add</code>. Clients find the leader the way the paper describes: "When a client first starts up, it connects to a randomly-chosen server. If the client's first choice is not the leader, that server will reject the client's request and supply information about the most recent leader it has heard from (AppendEntries requests include the network address of the leader). If the leader crashes, client requests will time out; clients then try again with randomly-chosen servers." That retry is where trouble starts: "if the leader crashes after committing the log entry but before responding to the client, the client will retry the command with a new leader, causing it to be executed a second time. The solution is for clients to assign unique serial numbers to every command. Then, the state machine tracks the latest serial number processed for each client, along with the associated response" (§8).</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Sessions.kt</figcaption>
+<!--CODE:e24/Sessions.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Sessions.java</figcaption>
+<!--CODE:e24/Sessions.java--></figure>
+</div>
+<pre class="out">client -&gt; n1: c7#1 add balance 100 = NotLeader(hint=n2)
+client -&gt; n2: c7#1 add balance 100 = Appended(index=1); committed, applied ... then n2 crashes before replying
+client times out, retries the SAME command at n3: = Appended(index=2)
+client -&gt; n3: c7#2 add balance -30 = Appended(index=3)
+committed log: [c7#1 add balance 100, c7#1 add balance 100, c7#2 add balance -30]
+without sessions: results [100, 200, 170], balance 170
+with sessions:    results [100, 100, 70], balance 70</pre>
+<p>Java prints the same, except that records print as <code>NotLeader[hint=n2]</code> with square brackets.</p>
+<ul>
+  <li><b>The log really does contain the deposit twice.</b> That isn't a Raft bug: two different leaders each received the command once and each appended it. Raft replicates whatever leaders append, faithfully.</li>
+  <li><b>Deduplication happens when applying, not when appending.</b> Every server applies the same log, so every server's session table skips the same duplicate, and the balance is 70 everywhere. Without sessions, 170 everywhere: consistent, and wrong. L42's idempotency key is the same idea; here the "key" is (client, serial number), and the table is part of the replicated state.</li>
+  <li><b>Raft's promise is about the log; exactly-once is about the client.</b> The paper's goal for clients is <dfn>linearizable</dfn> semantics: "each operation appears to execute instantaneously, exactly once, at some point between its invocation and its response". Part 3 tests the "exactly once" half by counting.</li>
+</ul>
+<p class="note">Bridge: etcd, which L57 named as Kubernetes' Raft-backed store, is what Spring services usually meet this through. You rarely write a session table yourself, but every "retry with an idempotency key" in an API you design is this mechanism, moved one layer up.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><b>Destructuring a split.</b> <code>val (verb, key, arg) = cmd.op.split(" ")</code> names the three parts. Java indexes an array, <code>p[0]</code>, <code>p[1]</code>, <code>p[2]</code>, and an out-of-range index fails only at run time (so does a Kotlin list too short for three names).</li>
+    <li><b><code>when</code> as an expression</b> returns the result directly; Java's switch expression needs <code>yield</code> inside each block branch (JEP 361).</li>
+    <li><b><code>Pair</code> and <code>to</code></b>: <code>cmd.seq to result</code> stores two values without a class. Java declares <code>record Last(int seq, String result)</code>.</li>
+    <li><b>Sealed interfaces in both.</b> <code>sealed interface Answer</code> with data classes matches Java's <code>sealed interface Answer permits NotLeader, Appended</code> with records; Kotlin needs no <code>permits</code> list.</li>
+  </ul>
+</div>
+
+<!--PRACTICE:e24/practice/p2-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2" data-answer="1">
+  <p class="q">The leader of term 4 sees an entry from term 2 stored on 3 of 5 servers. May it commit that entry now?</p>
+  <div class="opts"><button>Yes, three copies are a majority</button><button>Only after a current-term entry commits</button><button>Only once every server stores it</button><button>Never, old entries are always dropped</button></div>
+  <p class="why">Figure 8 shows a majority-replicated old entry being overwritten by a later leader. Raft commits it only indirectly, once an entry from the leader's own term reaches a majority; that's why a new leader commits a no-op straight away.</p>
+  <ol class="whyopts"><li>Figure 8 (d): S5 overwrote exactly such an entry after it sat on three servers.</li><li>A current-term entry on a majority commits it, and every entry before it, indirectly.</li><li>The paper mentions this as safe but unnecessary. Raft's rule is the current-term entry, and it doesn't wait for every server.</li><li>Old entries the leader holds are kept and committed indirectly. Only conflicting <em>follower</em> entries get overwritten.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2" data-answer="2">
+  <p class="q">A leader commits and applies a client's deposit, then crashes before replying. The client retries at the new leader. What prevents the deposit happening twice?</p>
+  <div class="opts"><button>The new leader rejects all retries</button><button>The log refuses any duplicate entries</button><button>The state machine's per-client serial numbers</button><button>The client waits for a heartbeat</button></div>
+  <p class="why">The retry is appended again, so the log holds the command twice. Every state machine remembers each client's last serial number and its result, skips the repeat and returns the stored result: §8's solution, shown in Sessions.kt.</p>
+  <ol class="whyopts"><li>A leader can't tell a retry of a lost request from a new one; it must accept both and let the state machine decide.</li><li>Raft's log has no idea what commands mean. It replicated the duplicate faithfully, as Sessions.kt shows.</li><li>The session table turns the second copy into "answer with the stored result", on every server alike.</li><li>Heartbeats are between servers. They tell the client nothing about whether its deposit already happened.</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2" data-answer="1">
+  <p class="q">A client sends a write to a follower. What does the follower do?</p>
+  <div class="opts"><button>Forwards it and waits silently</button><button>Rejects it, naming the leader</button><button>Appends it to its log</button><button>Drops it without any reply</button></div>
+  <p class="why">§8: the server "will reject the client's request and supply information about the most recent leader it has heard from". It knows the leader from the <code>leaderId</code> in the AppendEntries it receives.</p>
+  <ol class="whyopts"><li>Some systems forward, but Raft as described rejects and lets the client go to the leader itself.</li><li>The client retries at the named leader, which is the only server allowed to append.</li><li>Only the leader appends client commands. A follower's log changes only through AppendEntries.</li><li>Dropping it would make the client wait for a timeout. The redirect saves that round trip.</li></ol>
+</div>
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>Chaos, persistence and checkers</h2><span class="t">~22 min</span></div>
+
+<p>L57's simulator had random delays and partitions. A real network is worse: it loses messages, delivers some twice, and delivers them out of order. Machines don't only disconnect; they crash and come back with nothing but what was on disk. The final's simulator models all of it in one class, <code>World</code>: a seeded random number generator, virtual time, and a <code>send</code> that may drop, duplicate and delay each message independently, so reordering comes for free.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · raft/Net.kt</figcaption>
+<!--CODE:e24/gr_kotlin/app/src/main/kotlin/raft/Net.kt--></figure>
+  <figure class="java"><figcaption>JAVA · raft/World.java</figcaption>
+<!--CODE:e24/gr_java/app/src/main/java/raft/World.java--></figure>
+</div>
+<p><b>Crashes and persistence.</b> Each node's <code>currentTerm</code>, <code>votedFor</code> and <code>log</code> live in a <code>Disk</code> object that outlives the node. A crash marks the node down; a restart builds a brand-new <code>Node</code> on the same <code>Disk</code>, so its commit index, its state machine, its votes and its leader bookkeeping are gone. That is Figure 2's split between persistent state ("Updated on stable storage before responding to RPCs") and volatile state. Because the simulation writes to the <code>Disk</code> before it sends any reply, "before responding" holds by construction; in a real server, that's the <code>fsync</code> from L56.</p>
+
+<h3>Checking the four properties</h3>
+<p>A chaos test needs something to assert. Figure 3 of the paper lists the properties Raft "guarantees … is true at all times"; four of them are checked here, as the simulation runs:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · raft/Invariants.kt</figcaption>
+<!--CODE:e24/gr_kotlin/app/src/main/kotlin/raft/Invariants.kt--></figure>
+  <figure class="java"><figcaption>JAVA · raft/Invariants.java</figcaption>
+<!--CODE:e24/gr_java/app/src/main/java/raft/Invariants.java--></figure>
+</div>
+<ul>
+  <li><b>Election Safety</b> is checked whenever anyone becomes leader. <b>Leader Completeness</b> is checked at the same moment: every entry committed so far must already be in the new leader's log.</li>
+  <li><b>State Machine Safety</b> is checked whenever any node applies anything. <b>Log Matching</b> compares every pair of logs every 50 ms of virtual time.</li>
+  <li>Two more checks sit in the harness, because they are about the whole system: <b>exactly once</b> (each client increments its own counter, so its k-th acknowledged increment must have returned k) and <b>convergence</b> (once the chaos stops, every node ends with the same log, commit index and data).</li>
+</ul>
+<p>The harness runs 4 s of chaos with 10% loss, 10% duplication and 2–30 ms delays. Every 100 ms it may crash a node, restart one, reboot one within 30 ms, cut the network into two random sides, or heal it, while three clients keep sending increments. Then it heals everything, makes the network reliable, restarts all nodes and lets them settle for 4 s. To see whether the checks can see anything, the reference simulator has five deliberate mistakes behind a switch, and <code>./gradlew run --args=long</code> sweeps each one over 300 seeds (and the two rarest over 5,000):</p>
+<pre class="out">== 300 chaos seeds each: 10% loss, 10% duplication, 2-30 ms delays, crashes, partitions
+correct                  0 of 300 seeds fail
+FORGET_VOTE              0 of 300 seeds fail
+NO_UP_TO_DATE          190 of 300 seeds fail  first: seed 1, Leader Completeness: n1, leader of term 8, lacks committed index 14 (3:c1#3 add k1 1)
+OLD_TERM_COMMIT          0 of 300 seeds fail
+TRUNCATE_ON_APPEND      10 of 300 seeds fail  first: seed 40, Leader Completeness: n4, leader of term 10, lacks committed index 39 (5:c0#7 add k0 1)
+NO_DEDUP               298 of 300 seeds fail  first: seed 1, Exactly once: client 0 got [1, 2, 4]
+FORGET_VOTE              1 of 5000 seeds fail  first: seed 3708, Election Safety: term 1 has leaders [n3, n5]
+OLD_TERM_COMMIT          0 of 5000 seeds fail</pre>
+<p>Java prints the same, seed for seed. Counted over 200 seeds, the chaos really does exercise the hard paths (<code>--args=stats</code>):</p>
+<pre class="out">200 chaos seeds: 348850 messages sent, 17927 lost, 16007 duplicated; 4697 elections, 1582 step-downs, 239 log repairs; 5703 client commands acknowledged after 20819 redirects and 14261 timeouts</pre>
+<ul>
+  <li><b>The correct simulator passed every check on every seed</b>, and again over seeds 1–5,000 in a separate sweep.</li>
+  <li><b>Some mistakes are loud.</b> Skip the session table and almost every seed double-applies an increment. Skip the up-to-date check and stale leaders lose committed entries in most seeds.</li>
+  <li><b>Some are quiet.</b> Truncating after <code>prevIndex</code> (Part 1's practice mistake) needs a reordered AppendEntries at just the wrong moment: 10 seeds in 300. Forgetting to persist <code>votedFor</code> needs a node to vote, reboot within the same election and vote again: <b>1 seed in 5,000</b>, where n3 and n5 both led term 1.</li>
+  <li><b>And Figure 8 was never found at all</b>, in 5,000 seeds. Its interleaving needs three leader changes in a precise order, and the no-op each new leader commits makes the window even smaller. That's why Part 2 replayed it by hand, why the final tests the commit rule directly, and why the Raft authors also wrote a formal specification and proof. Exhaustive state-space search does what random seeds can't: <a href="e27-fuzzing-and-formal-methods.html">E27 Fuzzing &amp; Formal Methods</a>.</li>
+</ul>
+
+<h3>Linearizability, named</h3>
+<p>The exactly-once check counts; it doesn't check <em>order</em>. The full correctness condition for a replicated key-value store is <dfn>linearizability</dfn>, introduced by Herlihy and Wing in 1990 in <a href="http://cs.brown.edu/~mph/HerlihyW90/p463-herlihy.pdf">"Linearizability: A Correctness Condition for Concurrent Objects"</a>. Jepsen's summary: it "implies that every operation appears to take place atomically, in some order, consistent with the real-time ordering of those operations: e.g., if operation A completes before operation B begins, then B should logically take effect after A" (<a href="https://jepsen.io/consistency/models/linearizable">Jepsen: Linearizability</a>). Checking it means recording every client operation's invocation and completion times, then searching for one sequential order that respects real time and explains every result. Kyle Kingsbury's <a href="https://github.com/jepsen-io/knossos">Knossos</a> does that search: "Given a history of operations by a set of clients, and some singlethreaded model, attempts to show that the history is not linearizable with respect to that model." The search is exponential in the worst case, which is why it's a tool you use, not one you write in an afternoon. Note one trap the paper itself flags: reads that skip the log can be stale, because "the leader responding to the request might have been superseded by a newer leader of which it is unaware" (§8). This simulator sends every operation through the log, which avoids that.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong>
+  <ul>
+    <li><b><code>Pair</code> as a set element.</b> <code>(from to to) !in cut</code> stores links as pairs with value equality. The Java version packs both ints into one <code>long</code> instead, to avoid writing a record just for a key.</li>
+    <li><b><code>sortedMapOf</code> and <code>getOrPut</code></b> replace <code>new TreeMap&lt;&gt;()</code> and <code>computeIfAbsent(term, t -&gt; new TreeSet&lt;&gt;())</code>.</li>
+    <li><b><code>putIfAbsent</code></b> is the same call in both: it returns the earlier value, so "first writer wins, later ones are compared" is one line.</li>
+    <li><b>Lambdas capture variables.</b> <code>schedule(delay) { if (linkUp(from, to)) deliver() }</code> works in both, because <code>from</code>, <code>to</code> and <code>deliver</code> never change; Java's lambda could not capture a variable that does (L14).</li>
+  </ul>
+</div>
+
+<!--PRACTICE:e24/practice/p3-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3" data-answer="1">
+  <p class="q">The sweep caught the unpersisted <code>votedFor</code> in only 1 seed of 5,000. What should you conclude?</p>
+  <div class="opts"><button>The bug is harmless in practice</button><button>Random testing misses rare interleavings easily</button><button>The invariants are checked too rarely</button><button>Five thousand seeds prove it safe</button></div>
+  <p class="why">When it struck, two nodes led the same term, the worst failure Raft has. Random chaos is cheap and finds common bugs, but rare interleavings need far more runs, targeted scenarios like Figure 8, or exhaustive model checking.</p>
+  <ol class="whyopts"><li>In that one seed two leaders ran term 1 at once. A production cluster runs far more elections than a test.</li><li>The bug needs a reboot inside one election plus a second request; random schedules rarely line that up.</li><li>Election Safety is checked at every single election, so it saw the violation the moment it happened.</li><li>Passing seeds only show which schedules were tried. Seed 3,708 proves the bug was there all along.</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3" data-answer="2">
+  <div class="q"><p>A node object is replaced on restart, but its disk is not. What does this print?</p>
+<!--CODE:e24/cq/Restart.kt--></div>
+  <div class="opts"><button><code>0 0</code></button><button><code>5 9</code></button><button><code>5 0</code></button><button><code>0 9</code></button></div>
+  <p class="why">The new <code>Node</code> receives the same map, so the term written before the crash is still 5. <code>commitIndex</code> is a field of the old object, and the new one starts at 0. That's exactly the simulator's split: persistent state on the <code>Disk</code>, volatile state rebuilt.</p>
+  <ol class="whyopts"><li>The map is shared, not copied, so the new node sees the term 5 written before the restart.</li><li><code>commitIndex</code> belongs to the discarded object. The new node starts with its initial value.</li><li>The term lives on the shared "disk"; the commit index was volatile and starts over at 0.</li><li>That would need the term lost and the commit index kept, the opposite of what survives.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3" data-answer="1">
+  <div class="q"><p>A voter that should answer a duplicated RequestVote the same way. What does this print?</p>
+<!--CODE:e24/cq/VoteCheck.java--></div>
+  <div class="opts"><button><code>true true</code></button><button><code>true false</code></button><button><code>false false</code></button><button><code>false true</code></button></div>
+  <p class="why"><code>votedFor == candidate</code> compares two <code>Integer</code> references. Values from −128 to 127 come from a shared cache, so the two 7s are one object, but each 1000 is boxed separately, so the duplicate request from candidate 1000 is refused. Compare with <code>Objects.equals</code> or <code>.equals</code>. Kotlin's <code>==</code> calls <code>equals</code>, so it has no such trap.</p>
+  <ol class="whyopts"><li>The 7s are cached, but two separate boxings of 1000 are different objects, and <code>==</code> compares references.</li><li>The cached 7s are one object; the two 1000s are not, so the repeat is refused.</li><li>The first <code>grant</code> in each pair sets <code>votedFor</code> to that very object, so it returns true.</li><li>The small values are the ones that compare equal by reference, thanks to the <code>Integer</code> cache.</li></ol>
+</div>
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p5" data-title="Final exercise"><h2>Replication, built and attacked</h2><span class="t">~90 min</span></div>
+
+<p>Build the whole thing. This is a real build, honestly about 90 minutes with the parts fresh in your mind; split it over two sittings if you like. Kotlin first, then Java.</p>
+<div class="task">
+  <ol>
+    <li><b>Set up (~5 min).</b> A Gradle application with package <code>raft</code>, as in L57's final. Copy in <code>Net.kt</code> and <code>Invariants.kt</code> from Part 3, and the <code>Command</code> and <code>Kv</code> classes from Part 2's <code>Sessions.kt</code>, changed so that a command with <code>seq = 0</code> (a no-op, or a test's direct proposal) skips the session table. Start <code>Raft.kt</code> from L57's Part 3 <code>Election.kt</code>: its timers, terms and votes carry over.</li>
+    <li><b>Disk and node (~10 min).</b> A <code>Disk</code> with <code>term</code>, <code>votedFor</code> and <code>log</code>; a <code>Node</code> on top with every volatile field from Figure 2, a <code>Kv</code>, and <code>nextIndex</code>/<code>matchIndex</code>. <code>restart(id)</code> builds a fresh <code>Node</code> on the same <code>Disk</code>; old timers must notice they belong to a dead node.</li>
+    <li><b>Replication (~25 min).</b> Heartbeats every 50 ms that carry whatever each follower is missing; your Part 1 receiver, with the conflict hint; the leader jumping <code>nextIndex</code> back on a refusal and retrying at once; your Part 2 <code>advanceCommit</code>; applying in order; a no-op appended on winning an election.</li>
+    <li><b>Clients (~15 min).</b> Three clients, each with one request in flight: random first server, follow redirects, retry at a random server after 100 ms. The leader remembers which client waits for which index and replies once it applies it. Ignore duplicated redirects, or they multiply.</li>
+    <li><b>Chaos harness and tests (~35 min).</b> Part 3's harness, then at least nine tests, all seeded: the four properties over 200 chaos seeds, convergence, exactly once, the Figure 8 commit rule, a minority leader that can't commit, and a restart that keeps term, vote and log but rebuilds the KV. Run the 200 chaos runs once and share them between tests.</li>
+    <li><b>Attack it.</b> Predict which tests fail, then replace rule 3 in your receiver with "delete everything after <code>prevIndex</code>, then append" and run <code>./gradlew test</code>. Put it back.</li>
+  </ol>
+</div>
+<div class="rating-group">
+  <div class="rating" data-id="final-kt" data-label="Final: Raft log replication with chaos tests (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-jv" data-label="Final: Raft log replication with chaos tests (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-ch" data-label="Final: predicting which tests the truncation mistake breaks"><span class="who">CHAOS</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+</div>
+
+<details class="solution"><summary>Reference solution: the simulator (both languages)</summary>
+<p>The <code>Bug</code> switches exist only for Part 3's mutation sweep; your version doesn't need them.</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · raft/Raft.kt</figcaption>
+<!--CODE:e24/gr_kotlin/app/src/main/kotlin/raft/Raft.kt--></figure>
+  <figure class="java"><figcaption>JAVA · raft/Cluster.java</figcaption>
+<!--CODE:e24/gr_java/app/src/main/java/raft/Cluster.java--></figure>
+</div>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · raft/Kv.kt</figcaption>
+<!--CODE:e24/gr_kotlin/app/src/main/kotlin/raft/Kv.kt--></figure>
+  <figure class="java"><figcaption>JAVA · raft/Kv.java</figcaption>
+<!--CODE:e24/gr_java/app/src/main/java/raft/Kv.java--></figure>
+</div>
+<p>The chaos harness, the whole-system checks and the sweep:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · raft/App.kt</figcaption>
+<!--CODE:e24/gr_kotlin/app/src/main/kotlin/raft/App.kt--></figure>
+  <figure class="java"><figcaption>JAVA · raft/App.java</figcaption>
+<!--CODE:e24/gr_java/app/src/main/java/raft/App.java--></figure>
+</div>
+</details>
+
+<details class="solution"><summary>Reference solution: the eleven tests, real output and the red run</summary>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · RaftTest.kt</figcaption>
+<!--CODE:e24/gr_kotlin/app/src/test/kotlin/raft/RaftTest.kt--></figure>
+  <figure class="java"><figcaption>JAVA · RaftTest.java</figcaption>
+<!--CODE:e24/gr_java/app/src/test/java/raft/RaftTest.java--></figure>
+</div>
+<p><code>./gradlew test</code>, 11 green tests in each language, in a few seconds:</p>
+<div class="pair">
+<pre class="out">RaftTest &gt; after the chaos stops, every node converges on one log, one commit index and one KV state() PASSED
+RaftTest &gt; state machine safety - no two nodes apply different entries at one index() PASSED
+RaftTest &gt; log matching - same index and term means identical prefixes, checked every 50 ms() PASSED
+RaftTest &gt; leader completeness - every new leader holds every committed entry() PASSED
+RaftTest &gt; a restarted node keeps term, vote and log, and rebuilds its KV by replaying the log() PASSED
+RaftTest &gt; figure 8 - an old-term entry on a majority is not committed until a current-term entry is() PASSED
+RaftTest &gt; election safety - at most one leader per term, over 200 chaos seeds() PASSED
+RaftTest &gt; a leader cut off in a minority cannot commit, and its entry is dropped after the heal() PASSED
+RaftTest &gt; exactly once - each client's k-th acknowledged increment returned k, despite retries and duplicates() PASSED
+RaftTest &gt; one seed always replays the same history() PASSED
+RaftTest &gt; seven nodes holding figure 7's logs converge on one log() PASSED
+BUILD SUCCESSFUL in 2s</pre>
+<pre class="out">RaftTest &gt; state machine safety - no two nodes apply different entries at one index PASSED
+RaftTest &gt; leader completeness - every new leader holds every committed entry PASSED
+RaftTest &gt; a leader cut off in a minority cannot commit, and its entry is dropped after the heal PASSED
+RaftTest &gt; one seed always replays the same history PASSED
+RaftTest &gt; seven nodes holding figure 7's logs converge on one log PASSED
+RaftTest &gt; figure 8 - an old-term entry on a majority is not committed until a current-term entry is PASSED
+RaftTest &gt; after the chaos stops, every node converges on one log, one commit index and one KV state PASSED
+RaftTest &gt; election safety - at most one leader per term, over 200 chaos seeds PASSED
+RaftTest &gt; a restarted node keeps term, vote and log, and rebuilds its KV by replaying the log PASSED
+RaftTest &gt; exactly once - each client's k-th acknowledged increment returned k, despite retries and duplicates PASSED
+RaftTest &gt; log matching - same index and term means identical prefixes, checked every 50 ms PASSED
+BUILD SUCCESSFUL in 860ms</pre>
+</div>
+<ul>
+  <li><b>Figure 7 as a test.</b> Seven nodes start with the figure's seven logs on disk. Whoever wins the election, every log ends identical to the winner's, and no check fires.</li>
+  <li><b>Figure 8 as a unit test.</b> Random chaos never found it, so the test feeds Figure 8 (c)'s exact <code>matchIndex</code> values to <code>majorityCommit</code> and checks both rules.</li>
+</ul>
+<p><b>The red run.</b> With rule 3 replaced by "delete everything after <code>prevIndex</code>", four tests fail:</p>
+<pre class="err">
+RaftTest &gt; after the chaos stops, every node converges on one log, one commit index and one KV state() FAILED
+    org.opentest4j.AssertionFailedError: seed 102 ==&gt; expected: &lt;[]&gt; but was: &lt;[Not converged: commit [44, 44, 44, 44, 44], log [44, 44, 44, 44, 44]]&gt;
+RaftTest &gt; state machine safety - no two nodes apply different entries at one index() FAILED
+    org.opentest4j.AssertionFailedError: seed 40: [State Machine Safety: n4 applied 10:noop at index 39, another node applied 5:c0#7 add k0 1, State Machine Safety: n1 applied 10:noop at index 39, another node applied 5:c0#7 add k0 1, State Machine Safety: n3
+RaftTest &gt; leader completeness - every new leader holds every committed entry() FAILED
+    org.opentest4j.AssertionFailedError: seed 40: [Leader Completeness: n4, leader of term 10, lacks committed index 39 (5:c0#7 add k0 1)]
+RaftTest &gt; exactly once - each client's k-th acknowledged increment returned k, despite retries and duplicates() FAILED
+    org.opentest4j.AssertionFailedError: seed 49 ==&gt; expected: &lt;[]&gt; but was: &lt;[Exactly once: client 0 got [1, 2, 3, 4, 4, 5, 6, 7, 8, 9, 10, 11]]&gt;
+11 tests completed, 4 failed
+
+BUILD FAILED in 711ms
+4 actionable tasks: 1 executed, 3 up-to-date</pre>
+<p>Seed 40 shows the mechanism. A follower acknowledged index 39, the leader counted it toward a majority and committed it, and then a late, shorter AppendEntries made that follower cut it again. The next leader didn't have it (Leader Completeness), applied a no-op at index 39 where others had applied the increment (State Machine Safety). In seed 49 the same loss made a client see the result <code>4</code> twice (exactly once), and in seed 102 the nodes ended with the same log lengths but different data. Election Safety and Log Matching still passed: a single leader per term and matching prefixes are not enough when a follower quietly forgets what it promised.</p>
+</details>
+<label class="done"><input type="checkbox" class="part-done" data-part="p5"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="1">
+  <p class="q">L56 + E24: a node appends entries with <code>write()</code> but no <code>fsync</code>, then replies success. What can a power cut do?</p>
+  <div class="opts"><button>Nothing, the OS kernel saves it</button><button>Lose an acknowledged entry, breaking commits</button><button>Only slow down the next election</button><button>Corrupt the leader's log, never followers</button></div>
+  <p class="why">The leader counted that acknowledgement toward a majority, perhaps committed and answered a client. If the entry was still in the page cache, the follower comes back without it, the same failure as the red run's forgetful follower, caused by the disk instead of the code.</p>
+  <ol class="whyopts"><li>The page cache is memory. L56 showed that only <code>fsync</code> forces data to the device.</li><li>The leader may have committed on that acknowledgement; after the power cut it no longer exists.</li><li>Elections are the least of it: a committed entry can disappear from the majority that held it.</li><li>Followers are exactly where it hurts, because their acknowledgements decide what is committed.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="2">
+  <p class="q">L43 + E24: a 5-node Raft cluster loses 2 nodes for an hour. What happens to client writes?</p>
+  <div class="opts"><button>They stop until both nodes return</button><button>They continue, but only on followers</button><button>They continue, three form a majority</button><button>They succeed but are never applied</button></div>
+  <p class="why">Commit needs a majority of 5, which is 3. The three survivors elect a leader and commit as usual; the two returning nodes are repaired by AppendEntries when they come back. A third failure would stop writes: that's the availability side of L43's CAP trade-off.</p>
+  <ol class="whyopts"><li>A majority is 3 of 5, and 3 are still up, so nothing needs to wait.</li><li>Followers never accept client writes. The surviving three still elect a leader for that.</li><li>Three of five is a majority, enough to elect a leader and to commit.</li><li>Committed entries are applied on every live node in log order, right away.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="0">
+  <p class="q">L57 + E24: what does a new leader's no-op entry achieve?</p>
+  <div class="opts"><button>It commits older entries without waiting</button><button>It announces the leader to clients</button><button>It resets every follower's election timeout</button><button>It deletes conflicting entries on followers</button></div>
+  <p class="why">Old-term entries can't be committed by counting. A current-term entry can, and committing it commits everything before it, so the no-op lets a leader learn its commit index immediately, without waiting for a client write (§8).</p>
+  <ol class="whyopts"><li>Once the no-op reaches a majority, every earlier entry is committed indirectly.</li><li>Clients learn the leader from redirects, not from log entries.</li><li>Any AppendEntries resets the timeout, including empty heartbeats. The no-op adds nothing there.</li><li>The consistency check and rule 3 repair followers, with or without a no-op.</li></ol>
+</div>
+<div class="quiz" data-id="e-4" data-group="Exit quiz" data-answer="3">
+  <p class="q">L27 + E24: what does a linearizability checker such as Knossos verify about a recorded history?</p>
+  <div class="opts"><button>Every replica stores the same log entries</button><button>No two leaders ever exist at once</button><button>All writes eventually reach every single replica</button><button>Each operation appears atomic, in real-time order</button></div>
+  <p class="why">Linearizability is about what clients observe: some single order of operations, consistent with real time, explains every result. Like L27's memory model it's a promise about ordering, but over whole operations seen from outside.</p>
+  <ol class="whyopts"><li>That's a Raft-internal property. A history checker sees only client calls and results.</li><li>That's Election Safety, a property of the servers, not of what clients observed.</li><li>That's eventual delivery, a much weaker promise with no real-time order at all.</li><li>One sequential order, respecting real time, must explain every result the clients saw.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>List AppendEntries' six arguments and the follower's five receiver rules from memory.</li>
+    <li>Why is one matching (prevIndex, prevTerm) enough to trust everything before it?</li>
+    <li>Draw Figure 8 (a)–(d) as five rows of terms. Where does counting copies go wrong?</li>
+    <li>What goes on disk, and what is rebuilt after a restart? Name the bug if <code>votedFor</code> isn't saved.</li>
+    <li>A client's command is in the log twice. Which component makes it run once, and with what data?</li>
+    <li>Name the four safety properties you checked and one mistake that only a rare seed exposed.</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary source for this elective</b>
+  The Raft paper, <a href="https://raft.github.io/raft.pdf">"In Search of an Understandable Consensus Algorithm (Extended Version)"</a> by Ongaro and Ousterhout: Figure 2 is the specification you implemented, §5.3 and §5.4 are Parts 1 and 2, and §8 covers clients. Keep <a href="https://raft.github.io/">raft.github.io</a>'s visualisation open while you build. For the testing side, Jepsen's <a href="https://jepsen.io/consistency/models/linearizable">consistency models</a> pages and <a href="https://github.com/jepsen-io/knossos">Knossos</a> show how real databases' histories are checked, and Herlihy and Wing's <a href="http://cs.brown.edu/~mph/HerlihyW90/p463-herlihy.pdf">1990 paper</a> defines linearizability itself.
+</div>
+
+<p><b>Reference sheet:</b> <a href="../reference/system-design.html">System Design &amp; Caching</a>.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "why can't the leader commit an old entry it can see on three servers?", "does my receiver need the conflict hint?", "why did my chaos test pass with a bug in it?" or "how would I add snapshots?" are exactly the right kind. Paste a failing seed's history for a second opinion.</p>
+
+<div class="lesson-nav">
+  <a href="0057-time-order-and-agreement.html">← L57 · Time, Order &amp; Agreement</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

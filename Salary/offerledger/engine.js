@@ -1,6 +1,6 @@
 /* ==========================================================================
    OfferLedger Domain Engine (Universal Browser + Node.js Module)
-   Pure deterministic financial & negotiation modeling engine.
+   Pure deterministic financial & negotiation modeling engine (2027 Edition).
    ========================================================================== */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
@@ -44,13 +44,20 @@
     L4: { tier1: 145000, tier2: 185000, tier3: 205000 },
     L5: { tier1: 175000, tier2: 215000, tier3: 245000 },
     L6: { tier1: 220000, tier2: 245000, tier3: 270000 },
-    L7: { tier1: 280000, tier2: 285000, tier3: 320000 }
+    L7: { tier1: 280000, tier2: 285000, tier3: 330000 }
+  };
+
+  const GEO_MULTIPLIERS = {
+    zoneA: 1.00,
+    zoneB: 0.92,
+    zoneC: 0.85,
+    agnostic: 1.00
   };
 
   function calculateOfferTimeline(offer) {
-    const annualBonus = offer.base * offer.bonusPct;
+    const annualBonus = offer.base * (offer.bonusPct || 0);
     const yearlyTc = offer.vesting.map(function (pct, i) {
-      const equity = offer.rsuGrant * pct;
+      const equity = (offer.rsuGrant || 0) * pct;
       const signOn = (offer.signOn && offer.signOn[i]) || 0;
       return Math.round(offer.base + annualBonus + equity + signOn);
     });
@@ -58,6 +65,18 @@
     const fourYearAvg = Math.round(fourYearTotal / yearlyTc.length);
     const year1ToYear2Delta = yearlyTc.length > 1 ? yearlyTc[1] - yearlyTc[0] : 0;
     return { yearlyTc: yearlyTc, fourYearTotal: fourYearTotal, fourYearAvg: fourYearAvg, year1ToYear2Delta: year1ToYear2Delta };
+  }
+
+  function calculateWithholdingGap(annualSupplemental, marginalFedRate) {
+    const supp = Math.max(0, annualSupplemental || 0);
+    const rate = typeof marginalFedRate === 'number' ? marginalFedRate : 0.24;
+    const withheld = Math.min(supp, 1000000) * 0.22 + Math.max(0, supp - 1000000) * 0.37;
+    const owed = supp * rate;
+    return {
+      supplementalIncome: Math.round(supp),
+      withheldAtDefault: Math.round(withheld),
+      shortfall: Math.round(Math.max(0, owed - withheld))
+    };
   }
 
   function locateBandPercentile(tc, band) {
@@ -101,9 +120,11 @@
   }
 
   function calculateNetRealValue(pkg) {
-    const afterTaxCash = Math.round(pkg.grossTc * (1 - pkg.effectiveTaxRate));
+    const col = pkg.colIndex > 0 ? pkg.colIndex : 100;
+    const tax = Math.min(0.65, Math.max(0, pkg.effectiveTaxRate || 0));
+    const afterTaxCash = Math.round(pkg.grossTc * (1 - tax));
     const nominalNetTotal = afterTaxCash + (pkg.match401k || 0) + (pkg.esppBenefit || 0);
-    const colAdjustedRealValue = Math.round((nominalNetTotal / (pkg.colIndex || 100)) * 100);
+    const colAdjustedRealValue = Math.round((nominalNetTotal / col) * 100);
     return { afterTaxCash: afterTaxCash, nominalNetTotal: nominalNetTotal, colAdjustedRealValue: colAdjustedRealValue };
   }
 
@@ -123,22 +144,34 @@
       Math.round(bandMax * 0.92),
       Math.round((competingTc || 0) * 1.05)
     );
-    const counterTc = Math.min(Math.round(bandMax * 1.05), rawTarget);
+    const counterTc = Math.max(initialTc, Math.min(Math.round(bandMax * 1.05), rawTarget));
     const askDelta = counterTc - initialTc;
     const askPct = initialTc > 0 ? Math.round((askDelta / initialTc) * 1000) / 10 : 0;
     return { counterTc: counterTc, askDelta: askDelta, askPct: askPct };
   }
 
-  function swapCompLevers(desiredBase, baseCap, rsuYears) {
+  function swapCompLevers(desiredBase, baseCap, rsuYears, bonusPct) {
     if (desiredBase <= baseCap) {
-      return { cappedBase: desiredBase, annualBaseGap: 0, extraSignOn: 0, extraRsuGrant: 0 };
+      return {
+        isCapped: false,
+        cappedBase: desiredBase,
+        baseCap: baseCap,
+        annualBaseGap: 0,
+        annualCompGap: 0,
+        extraSignOn: 0,
+        extraRsuGrant: 0
+      };
     }
     const annualBaseGap = desiredBase - baseCap;
+    const annualCompGap = Math.round(annualBaseGap * (1 + (bonusPct || 0)));
     return {
+      isCapped: true,
       cappedBase: baseCap,
+      baseCap: baseCap,
       annualBaseGap: annualBaseGap,
-      extraSignOn: annualBaseGap,
-      extraRsuGrant: annualBaseGap * (rsuYears || 4)
+      annualCompGap: annualCompGap,
+      extraSignOn: annualCompGap,
+      extraRsuGrant: annualCompGap * (rsuYears || 4)
     };
   }
 
@@ -170,7 +203,7 @@
 
   function compareAndRankOffers(offers) {
     return offers
-      .map(function (o) {
+      .map(function (o, origIdx) {
         const timeline = calculateOfferTimeline(o);
         const net = calculateNetRealValue({
           grossTc: timeline.fourYearAvg,
@@ -179,17 +212,36 @@
           match401k: o.match401k || 0,
           esppBenefit: o.esppBenefit || 0
         });
-        const band = BAND_BENCHMARKS[o.level] && BAND_BENCHMARKS[o.level][o.tier]
+        const geoMult = o.tier === 'tier1'
+          ? 1.0
+          : (GEO_MULTIPLIERS[o.geoZone] || 1.0);
+        const rawBand = BAND_BENCHMARKS[o.level] && BAND_BENCHMARKS[o.level][o.tier]
           ? BAND_BENCHMARKS[o.level][o.tier]
           : { min: 130000, max: 180000 };
-        const baseCap = BASE_CAPS[o.level] && BASE_CAPS[o.level][o.tier]
+        const band = {
+          min: Math.round(rawBand.min * geoMult),
+          max: Math.round(rawBand.max * geoMult)
+        };
+        const rawCap = BASE_CAPS[o.level] && BASE_CAPS[o.level][o.tier]
           ? BASE_CAPS[o.level][o.tier]
           : 185000;
+        const baseCap = Math.round(rawCap * geoMult);
         const bandPos = locateBandPercentile(timeline.fourYearAvg, band);
+
+        const y1Supplemental = Math.round(
+          o.base * (o.bonusPct || 0) +
+          (o.rsuGrant || 0) * ((o.vesting && o.vesting[0]) || 0) +
+          ((o.signOn && o.signOn[0]) || 0)
+        );
+        const taxGap = calculateWithholdingGap(y1Supplemental, o.marginalFedRate || 0.24);
+
         return {
+          origIdx: origIdx,
           name: o.name,
           level: o.level,
           tier: o.tier,
+          geoZone: o.geoZone || 'zoneA',
+          geoMult: geoMult,
           base: o.base,
           bonusPct: o.bonusPct,
           baseCap: baseCap,
@@ -198,9 +250,11 @@
           fourYearTotalTc: timeline.fourYearTotal,
           year1ToYear2Delta: timeline.year1ToYear2Delta,
           colAdjustedRealValue: net.colAdjustedRealValue,
+          y1WithholdingGap: taxGap.shortfall,
           bandPercentile: bandPos.percentile,
           bandZone: bandPos.zone,
           headroomToMax: bandPos.headroomToMax,
+          bandMin: band.min,
           bandMax: band.max
         };
       })
@@ -210,19 +264,30 @@
   }
 
   function buildForwardableEmail(params) {
-    const fmt = function (n) { return '$' + Number(n).toLocaleString('en-US'); };
+    const fmt = function (n) { return '$' + Math.round(Number(n)).toLocaleString('en-US'); };
+    let bridgeClause = 'via base salary';
+    if (params.isCapped && params.cappedBase > params.currentBase) {
+      bridgeClause = 'by bringing base salary to ' + fmt(params.cappedBase) + ' and bridging the remaining gap with a ' + fmt(params.signOnAsk) + ' Year-1 sign-on bonus and ' + fmt(params.extraRsuAsk) + ' in additional 4-year RSUs';
+    } else if (params.signOnAsk > 0 || params.extraRsuAsk > 0) {
+      bridgeClause = 'via base salary (or an equivalent mix such as a ' + fmt(params.signOnAsk) + ' Year-1 sign-on bonus and ' + fmt(params.extraRsuAsk) + ' in additional 4-year RSUs)';
+    }
+
+    const leverageNote = params.competingCompany
+      ? '—alongside another active late-stage offer I am evaluating at ' + params.competingCompany
+      : '';
+
     return [
       'Subject: Excited about the ' + params.roleTitle + ' offer at ' + params.companyName,
       '',
-      'Hi ' + params.recruiterName + ',',
+      'Hi ' + (params.recruiterName || 'Alex') + ',',
       '',
-      'Thank you so much for sending over the written offer—I genuinely enjoyed meeting the Android engineering team and am very excited about the technical roadmap at ' + params.companyName + '.',
+      'Thank you so much for walking me through the offer details and sending over the written breakdown—I genuinely enjoyed meeting the Android engineering team and am very excited about the technical roadmap at ' + params.companyName + '.',
       '',
-      'I have been reviewing the full package carefully. Based on my production Android background (' + params.highlightImpact + ') and current market benchmarks' + (params.competingCompany ? '—alongside another active opportunity I am evaluating at ' + params.competingCompany : '') + ', I am looking to reach ' + fmt(params.targetTc) + ' in annual total compensation.',
+      'I have been reviewing the full package carefully. Based on my production Android background (' + params.highlightImpact + ') and current 2027 market benchmarks for ' + params.levelLabel + leverageNote + ', I am looking to reach ' + fmt(params.targetTc) + ' in annual total compensation.',
       '',
-      'If ' + params.companyName + ' has flexibility to close that gap via base salary (or a combination of a ' + fmt(params.signOnAsk) + ' Year-1 sign-on bonus and ' + fmt(params.extraRsuAsk) + ' in additional 4-year RSUs), I would be thrilled to move forward and get started.',
+      'If ' + params.companyName + ' has flexibility to reach ' + fmt(params.targetTc) + ' ' + bridgeClause + ', I would be thrilled to wrap up my other conversations and sign.',
       '',
-      'Thanks again for championing this internally—let me know what works on your side!',
+      'Thanks again for championing this internally—let me know what looks workable on your side!',
       '',
       'Best,',
       params.candidateName || '[Your Name]'
@@ -232,7 +297,9 @@
   return {
     BAND_BENCHMARKS: BAND_BENCHMARKS,
     BASE_CAPS: BASE_CAPS,
+    GEO_MULTIPLIERS: GEO_MULTIPLIERS,
     calculateOfferTimeline: calculateOfferTimeline,
+    calculateWithholdingGap: calculateWithholdingGap,
     locateBandPercentile: locateBandPercentile,
     modelEquityVesting: modelEquityVesting,
     startupOptionEV: startupOptionEV,

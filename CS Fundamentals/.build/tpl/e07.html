@@ -1,0 +1,477 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E07 · Lock-Free Data Structures</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  /* keep code in table headers as typed (th is uppercased by course.css) */
+  .cmds th code { text-transform: none; letter-spacing: 0; }
+</style>
+</head>
+<body data-lesson="e07">
+<main>
+
+<div class="kicker">Elective E07 · Algorithms &amp; data structures (concurrency) · take after L28 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>Lock-Free Data Structures</h1>
+<p class="subtitle">How <code>ConcurrentLinkedQueue</code> works without a single lock, what can go wrong when you try it yourself, and how to measure and test code whose bugs show up once in a million runs.</p>
+
+<div class="lesson-meta">
+  <span><b>~85–100 min</b> · warm-up + 3 parts + final</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<p class="note"><b>Optional elective.</b> No core lesson or project depends on it. It assumes <a href="0026-threads-and-race-conditions.html">L26</a> (races, atomics and the compare-and-set loop), <a href="0027-the-memory-model-and-deadlock.html">L27</a> (visibility, <code>volatile</code> and happens-before) and <a href="0028-executors-and-virtual-threads.html">L28</a> (executors and Fork/Join), plus <a href="0022-the-os-and-the-memory-hierarchy.html">L22</a>'s cache lines.</p>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  A lock-free bounded stack of your own, checked by a jcstress-style litmus test that counts every outcome of a race, a randomized stress test, and a contention benchmark against a plain <code>synchronized</code> stack. The benchmark result may surprise you.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · CAS loops, progress and ABA</a><span class="t">18 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · Treiber's stack and the Michael–Scott queue</a><span class="t">20 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · Memory order, false sharing, LongAdder</a><span class="t">18 min</span></li>
+  <li data-part="p4"><a href="#p4">Final exercise: a lock-free bounded stack</a><span class="t">20 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e07/</code>. Every output comes from a real run: JDK 26.0.1 and Kotlin 2.4.20 on an Apple M5 Max (18 cores: 6 "Super" + 12 "Performance", 128-byte cache lines, as L22 and L26 showed). Concurrency output is <b>nondeterministic</b>: counts and timings will differ on your machine and from run to run. Kotlin uses <code>java.util.concurrent</code> directly here. Kotlin also has <a href="https://github.com/Kotlin/kotlinx-atomicfu">atomicfu</a>, "a multiplatform library that provides the idiomatic and efficient way of using atomic operations in Kotlin", which you'd reach for in Kotlin Multiplatform code.</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L26–L28</h2><span class="t">~5 min</span></div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="1">
+  <p class="q"><code>a.compareAndSet(5, 6)</code> runs while <code>a</code> holds 7. What happens?</p>
+  <div class="opts"><button>It waits until a holds 5</button><button>It returns false and changes nothing</button><button>It sets a to 6 anyway</button><button>It throws an IllegalStateException right away</button></div>
+  <p class="why">CAS "atomically sets the value to newValue if the current value == expectedValue" and otherwise reports failure (<a href="0026-threads-and-race-conditions.html#p3">L26 Part 3</a>). The caller decides what to do next, usually: read again and retry.</p>
+  <ol class="whyopts"><li>CAS never blocks. It answers immediately, which is what makes lock-free code possible.</li><li>The value isn't 5, so nothing changes, and <code>false</code> tells you someone else got there first.</li><li>That would be a plain <code>set</code>. The whole point of CAS is the condition.</li><li>A failed CAS is normal under contention, so it's a return value, not an exception.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="3">
+  <p class="q">Thread A writes <code>data = 42</code>, then writes the <code>volatile</code> flag <code>ready = true</code>. Thread B sees <code>ready == true</code>. What does B see in <code>data</code>?</p>
+  <div class="opts"><button>Anything, since data isn't volatile</button><button>Zero until A's thread exits</button><button>42 only after calling Thread.yield</button><button>42, because of happens-before ordering</button></div>
+  <p class="why">A volatile write happens-before every later read of that variable, and everything A did before the write comes along with it (<a href="0027-the-memory-model-and-deadlock.html#p1">L27 Part 1</a>). Part 3 shows what goes wrong without it, on this very laptop.</p>
+  <ol class="whyopts"><li><code>data</code> doesn't need to be volatile: the volatile flag publishes everything written before it.</li><li>Visibility doesn't wait for a thread to end. The volatile read is enough.</li><li><code>yield</code> has no memory-model meaning; it only hints to the scheduler.</li><li>Write before the volatile write, read after the volatile read: B must see 42.</li></ol>
+</div>
+<div class="quiz" data-id="w-3" data-group="Warm-up" data-answer="0">
+  <p class="q">In L28's Fork/Join pool, an idle worker…</p>
+  <div class="opts"><button>Steals queued tasks from another worker's deque</button><button>Sleeps until the main thread wakes it</button><button>Splits the original task all over again</button><button>Creates a new thread for each task</button></div>
+  <p class="why">Work stealing: each worker has its own deque and idle workers take from others, which is "why uneven halves don't matter much" (<a href="0028-executors-and-virtual-threads.html#p3b">L28</a>). Those deques are themselves built with CAS, not locks.</p>
+  <ol class="whyopts"><li>It takes work from the other end of a busy worker's deque, so no core sits idle.</li><li>Workers look for work themselves. Nobody has to wake them for each task.</li><li>Only the task's own <code>compute</code> splits work. Idle workers take what's already been split.</li><li>A pool's whole point is reusing a fixed set of worker threads.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>CAS loops, progress and ABA</h2><span class="t">~18 min</span></div>
+
+<p>L26 built a counter from a compare-and-set loop: read, compute, try to swap, retry if someone beat you. The same loop works for <em>any</em> state, as long as the state is one reference to an <b>immutable</b> object. Build a new object, and CAS the reference. Here, a count and a maximum change together, so no reader can ever see one updated without the other:</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Stats.kt</figcaption>
+<!--CODE:e07/Stats.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Stats.java</figcaption>
+<!--CODE:e07/Stats.java--></figure>
+</div>
+<div class="pair">
+<pre class="out">Stats(count=1000000, max=1000002)
+lambda ran 2284261 times for 500000 updates; hand loop retried 583321 times</pre>
+<pre class="out">Snapshot[count=1000000, max=1000002]
+lambda ran 2191223 times for 500000 updates; hand loop retried 598067 times</pre>
+</div>
+<p>Every update counted, and the maximum is right. But look at the second line: the lambda given to <code>updateAndGet</code> ran about 4.5 times per successful update. That's in the contract: "The function should be side-effect-free, since it may be re-applied when attempted updates fail due to contention among threads" (<a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicReference.html#updateAndGet(java.util.function.UnaryOperator)"><code>AtomicReference.updateAndGet</code></a>). Put a <code>println</code>, a network call or a <code>list.add</code> in there and it happens several times. (Counting calls with a <code>LongAdder</code> is the one side effect that's harmless here, which is why the demo can do it.)</p>
+<p class="note"><b>Identity, not equals.</b> <code>compareAndSet</code> succeeds "if the current value <code>==</code> expectedValue": reference identity. A <code>data class</code> or record with equal fields is <em>not</em> the same object, so always CAS against the exact reference you read.</p>
+
+<h3>Lock-free, wait-free, obstruction-free</h3>
+<p>"Without locks" is not the precise claim. Herlihy and Shavit, <em>The Art of Multiprocessor Programming</em> (<a href="https://shop.elsevier.com/books/the-art-of-multiprocessor-programming/herlihy/978-0-12-415950-1">2nd ed., Morgan Kaufmann, 2020</a>), sort algorithms by the <dfn>progress guarantee</dfn> they give when threads are delayed:</p>
+<table class="cmds">
+  <tr><th>Guarantee</th><th>What it promises</th><th>Example</th></tr>
+  <tr><td><b>Blocking</b></td><td>nothing if the lock holder stalls: everyone waits for it</td><td><code>synchronized</code>, <code>ReentrantLock</code></td></tr>
+  <tr><td><b>Obstruction-free</b></td><td>a thread finishes if it eventually runs alone for long enough</td><td>mostly research designs; rare in libraries</td></tr>
+  <tr><td><b>Lock-free</b></td><td>at any time, <em>some</em> thread finishes its operation in a finite number of steps</td><td>a CAS loop: a failed CAS means another thread's succeeded</td></tr>
+  <tr><td><b>Wait-free</b></td><td><em>every</em> thread finishes in a bounded number of its own steps</td><td>rarer and harder; e.g. one-shot reads of a <code>volatile</code></td></tr>
+</table>
+<p>A CAS loop is lock-free but not wait-free: one unlucky thread can lose every race forever while others keep winning. In practice that starvation is rare, and the real prize is that a thread descheduled in the middle of an operation can't block anyone, unlike a thread descheduled while holding a lock. Notice what's missing from the list: <em>speed</em>. Lock-free is a progress guarantee, not a performance promise, and the final measures exactly that.</p>
+
+<h3>The ABA problem</h3>
+<p>Michael and Scott describe the classic CAS bug: "if a process reads a value A in a shared location, computes a new value, and then attempts a compare and swap operation, the compare and swap may succeed when it should not, if between the read and the compare and swap some other process(es) change the A to a B and then back to an A again" (<a href="https://www.cs.rochester.edu/u/scott/papers/1996_PODC_queues.pdf">Michael &amp; Scott, PODC 1996</a>). The program below plays that interleaving step by step in one thread, so it's deterministic: thread 1 starts a pop and reads top = A and next = B; thread 2 pops A, pops B, and pushes the <em>same node</em> A back:</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Aba.kt</figcaption>
+<!--CODE:e07/Aba.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Aba.java</figcaption>
+<!--CODE:e07/Aba.java--></figure>
+</div>
+<pre class="out">plain:   thread 1's CAS succeeded: true, stack is now [B, C]
+stamped: thread 1's CAS succeeded: false (stamp is now 3), so it retries and pops A, leaving [C]</pre>
+<p>With a plain reference, thread 1's CAS sees A on top, succeeds, and installs B, a node thread 2 already removed. A is lost and B is back from the dead. The fix Michael and Scott name is "to associate a modification counter with a pointer". Java packages that as <code>AtomicStampedReference</code>, which "maintains an object reference along with an integer 'stamp', that can be updated atomically", and its CAS succeeds only "if the current reference is <code>==</code> to the expected reference and the current stamp is equal to the expected stamp" (<a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicStampedReference.html"><code>AtomicStampedReference</code></a>). The stamp went 0 → 3, so the stale CAS fails and thread 1 retries with fresh data.</p>
+<p><b>When does ABA bite on the JVM?</b> Less often than in C. If every push allocates a fresh node, the garbage collector can't recycle node A while thread 1 still holds a reference to it, so A can't come back. ABA returns when <em>you</em> bring A back: object pools that reuse nodes, or a CAS on plain values such as an <code>int</code> index into an array, where "3, then 5, then 3" really is the same value twice.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> <code>data class Stats</code> gives a readable <code>toString</code> and a concise immutable snapshot; Java's <code>record</code> now does the same (note the different print format). <code>thread { }</code> creates <em>and starts</em> a thread in one call. Local functions (<code>fun pop()</code> inside <code>main</code>) keep the scripted interleaving in one place; Java needs static methods and fields. Neither language helps with the hard part: CAS compares references with <code>==</code> identity in both, so a Kotlin <code>data class</code>'s generated <code>equals</code> is never consulted.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: watch the retries</div>
+  <ol>
+    <li>Add <code>println("trying")</code> inside the <code>updateAndGet</code> lambda, run with 2 threads × 10 updates, and count the lines. Then move the side effect after the call.</li>
+    <li>Rerun <code>Stats</code> with 1, 2, 4 and 8 threads (same total work). How do the retries per update change?</li>
+    <li>In <code>Aba</code>, push a <em>new</em> <code>Node("A")</code> instead of reusing <code>a</code>. Does the plain CAS still succeed? Why not?</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>Step 1 prints more than 20 lines whenever the threads overlap. Step 2: with 1 thread there are no retries, and retries per update grow with the thread count, because more threads fight over one reference. Step 3: the CAS fails, because the new A is a different object, and identity is what CAS compares. That's why fresh allocation plus GC is the JVM's everyday ABA defence.</p>
+  </details>
+</div>
+
+<!--PRACTICE:e07/practice/p1-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1 · CAS & progress" data-answer="2">
+  <p class="q">Why is a CAS retry loop lock-free but not wait-free?</p>
+  <div class="opts"><button>It uses a hidden lock inside</button><button>It always finishes in one step</button><button>Some thread wins; one can starve</button><button>It only works on one core</button></div>
+  <p class="why">A CAS fails only because another thread's CAS succeeded, so the system as a whole always progresses. Nothing bounds how many times one particular thread can lose.</p>
+  <ol class="whyopts"><li>CAS is a single hardware read-modify-write instruction, with no lock that a stalled thread could hold.</li><li>Under contention it can take many attempts: about 4.5 per update in <code>Stats</code>.</li><li>Every failed CAS means another thread's succeeded, but nothing guarantees <em>your</em> turn ever comes.</li><li>CAS exists precisely so that many cores can update shared memory safely.</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1 · CAS & progress" data-answer="0">
+  <p class="q">On the JVM, when can ABA corrupt a CAS-based linked stack?</p>
+  <div class="opts"><button>When the code reuses node objects</button><button>Whenever two threads push at once</button><button>Only when the stack is empty</button><button>Never, because the JVM prevents it</button></div>
+  <p class="why">With a fresh node per push, the GC keeps a node alive while anyone references it, so the "same A" can't reappear. Pools or value-based CAS (indices, counters) bring it back.</p>
+  <ol class="whyopts"><li>Reused nodes let the very same reference return to the top, so a stale CAS succeeds.</li><li>Concurrent pushes just cause CAS retries. That's normal contention, not ABA.</li><li>ABA needs a value that changes and changes back, which has nothing to do with emptiness.</li><li>The GC only prevents it for freshly allocated nodes. <code>Aba</code> shows it happening.</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1 · CAS & progress" data-answer="3">
+  <div class="q"><p>Two atomic updates that return different things. What does this print?</p>
+<!--CODE:e07/cq/Update.kt--></div>
+  <div class="opts"><button><code>10 11</code></button><button><code>5 6</code></button><button><code>10 6</code></button><button><code>5 11</code></button></div>
+  <p class="why"><code>getAndUpdate</code> returns the value <em>before</em> the update (5) and leaves 10. <code>updateAndGet</code> returns the value <em>after</em>: 10 + 1 = 11. Practice 1 relies on that difference.</p>
+  <ol class="whyopts"><li><code>getAndUpdate</code> returns the old value, so the first number is 5, not 10.</li><li>The second update starts from 10, not 5, because the first one already happened.</li><li>Both halves are swapped: the first returns the old value, the second sees 10.</li><li>Old value 5 from the first call, new value 11 from the second.</li></ol>
+</div>
+<div class="quiz" data-id="p1-4" data-group="Part 1 · CAS & progress" data-answer="1">
+  <div class="q"><p>Java. A stamped reference to a boxed <code>Integer</code>. What does this print?</p>
+<!--CODE:e07/cq/Stamp.java--></div>
+  <div class="opts"><button><code>true 2000 1</code></button><button><code>false 1000 0</code></button><button><code>false 2000 1</code></button><button><code>true 1000 0</code></button></div>
+  <p class="why">The expected reference must be <code>==</code> the current one. Each <code>1000</code> is autoboxed separately, and 1000 is outside the <code>Integer</code> cache (L5), so they're different objects and the CAS fails. Never CAS on boxed numbers; use <code>AtomicInteger</code> or keep the exact reference you read.</p>
+  <ol class="whyopts"><li>That needs the two boxed 1000s to be the same object. Outside −128..127 they aren't.</li><li>Identity check fails, so nothing changes: the reference stays 1000 and the stamp 0.</li><li>A failed CAS changes nothing, so neither the reference nor the stamp moves.</li><li>The values didn't change, but <code>compareAndSet</code> reports failure: the result is <code>false</code>.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>Treiber's stack and the Michael–Scott queue</h2><span class="t">~20 min</span></div>
+
+<p>The simplest lock-free collection is R. K. Treiber's stack, from an IBM research report ("Systems Programming: Coping with Parallelism", RJ 5118, 1986, cited by Michael &amp; Scott as "Treiber's simple and efficient non-blocking stack algorithm"). Its whole state is one reference to an immutable top node. Push builds a node pointing at the current top and CASes it in. Pop CASes top to top's <code>next</code>. The stress test starts four threads together with a latch, and each pushes its own 200,000 values while popping every other step. Then it checks that every value came out exactly once:</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Treiber.kt</figcaption>
+<!--CODE:e07/Treiber.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Treiber.java</figcaption>
+<!--CODE:e07/Treiber.java--></figure>
+</div>
+<div class="pair">
+<pre class="out">pushed 800000, popped during run 400000, drained after 400000
+every value exactly once: true
+CAS retries: 3073201</pre>
+<pre class="out">pushed 800000, popped during run 400000, drained after 400000
+every value exactly once: true
+CAS retries: 3170190</pre>
+</div>
+<p>Nothing lost, nothing duplicated, and about 3 million failed CASes along the way: four threads hammering one reference. Why is it correct? Each operation takes effect at one instant, its successful CAS. That's <dfn>linearizability</dfn>: an implementation is linearizable "if it can always give an external observer, observing only the abstract data structure operations, the illusion that each of these operations takes effect instantaneously at some point between its invocation and its response" (Michael &amp; Scott, footnote 3). For lock-free code, find that one instant for every operation, and the correctness argument follows.</p>
+
+<h3>The Michael–Scott queue</h3>
+<p>A queue is harder: enqueue works at the tail, dequeue at the head, and an enqueue needs <em>two</em> changes, linking the new node and moving <code>tail</code>. No single CAS does both. Maged Michael and Michael Scott's answer, in "Simple, Fast, and Practical Non-Blocking and Blocking Concurrent Queue Algorithms" (PODC 1996), has three ideas:</p>
+<ul>
+  <li><b>A dummy node</b>, so head and tail never point at nothing, and the empty queue isn't a special case.</li>
+  <li><b>The link is the real enqueue.</b> CAS the last node's <code>next</code> from null to the new node: that's the linearization point. Moving <code>tail</code> afterwards is a second CAS that's allowed to fail.</li>
+  <li><b>Helping.</b> If a thread finds <code>tail.next</code> isn't null, some other enqueue is half-done, so it swings <code>tail</code> forward itself, then retries. The paper's pseudocode comment: "Try to swing Tail to the next node". Nobody ever waits for the thread that started it, and that's what keeps the queue lock-free.</li>
+</ul>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · MsQueue.kt</figcaption>
+<!--CODE:e07/MsQueue.kt--></figure>
+  <figure class="java"><figcaption>JAVA · MsQueue.java</figcaption>
+<!--CODE:e07/MsQueue.java--></figure>
+</div>
+<div class="pair">
+<pre class="out">consumed 600000 of 600000, all distinct: true, per-producer FIFO: true
+helping steps: 310806</pre>
+<pre class="out">consumed 600000 of 600000, all distinct: true, per-producer FIFO: true
+helping steps: 372475</pre>
+</div>
+<p>Two producers, two consumers, 600,000 values: all delivered once, and each producer's values arrived in order. Threads finished each other's enqueues about 300,000 times. The paper's version also re-checks that <code>head</code> hasn't moved before using what it read, and pairs every pointer with a counter against ABA, because in C a dequeued node can be freed and reused. With a GC and fresh nodes, this version can skip both.</p>
+<p>You don't have to write this at work. <code>ConcurrentLinkedQueue</code> "employs an efficient non-blocking algorithm based on one described in Simple, Fast, and Practical Non-Blocking and Blocking Concurrent Queue Algorithms by Maged M. Michael and Michael L. Scott" (<a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedQueue.html"><code>ConcurrentLinkedQueue</code></a>). Its docs carry two warnings that come straight from being lock-free: "the size method is NOT a constant-time operation", since it must walk the list, and iterators "are weakly consistent". In a lock-free structure there's no moment when the whole thing holds still.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> <code>top.get() ?: return null</code> handles the empty stack in one expression; Java needs an explicit <code>null</code> check before <code>old.next()</code>. Null safety also makes the queue's "only the dummy" case visible in the types: <code>first.next.get()</code> is a <code>Node?</code>, so you can't forget it. <code>generateSequence { stack.pop() }</code> drains until <code>null</code>; Java writes a <code>for</code> loop with an assignment in its condition. Java records make an immutable <code>Node</code> a one-liner, which a Kotlin <code>class</code> with <code>val</code>s matches.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: break the queue on purpose</div>
+  <ol>
+    <li>In <code>offer</code>, delete the helping branch (the <code>else</code> that swings <code>tail</code>). Run the stress test. Does it still pass? Is the queue still lock-free?</li>
+    <li>In <code>poll</code>, remove the <code>first === last</code> check, so <code>head</code> can move past a lagging <code>tail</code>. Run it a few times.</li>
+    <li>Replace your queue with <code>ConcurrentLinkedQueue</code> in the same test and compare the run time.</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>Step 1 usually still passes, because the thread that linked the node will swing <code>tail</code> soon. But it's no longer lock-free: every other enqueuer now spins until that one thread runs again, so a descheduled thread blocks everyone, which is exactly what helping prevents. Step 2 lets <code>tail</code> point at a node that's already been dequeued; the queue may still deliver everything in a short run, which is the trap: concurrency bugs often hide in tests. Step 3: the JDK's version is usually faster. Its source comments explain one reason: "Both head and tail are permitted to lag", and it updates them only once they fall two or more steps behind ("a slack threshold of two"), which saves CASes.</p>
+  </details>
+</div>
+
+<!--PRACTICE:e07/practice/p2-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2 · Treiber & M–S" data-answer="3">
+  <p class="q">In the Michael–Scott queue, why does a thread that finds <code>tail.next != null</code> swing <code>tail</code> itself?</p>
+  <div class="opts"><button>To steal the other thread's node</button><button>To lock the queue for itself</button><button>To undo the other thread's enqueue</button><button>So nobody waits for stalled threads</button></div>
+  <p class="why">Helping finishes another thread's half-done enqueue, so progress never depends on that thread being scheduled. That's what keeps the queue lock-free.</p>
+  <ol class="whyopts"><li>The node stays where it is. Only the <code>tail</code> pointer moves forward.</li><li>Nothing is locked: helping is one CAS that anyone may do.</li><li>The other enqueue already happened when its node was linked. Helping completes the bookkeeping.</li><li>A stalled enqueuer can't block others, because anyone can finish its second step.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2 · Treiber & M–S" data-answer="1">
+  <p class="q">What is the linearization point of a successful Treiber push?</p>
+  <div class="opts"><button>Allocating the new node object</button><button>Its successful CAS on top</button><button>Reading the current top value</button><button>Returning from the push method</button></div>
+  <p class="why">Before the successful CAS nobody can see the value; after it, every thread can. That single instant is when the push "takes effect".</p>
+  <ol class="whyopts"><li>A new node is private until it's linked in, so no other thread can observe it yet.</li><li>The successful CAS publishes the node atomically: before it the push is invisible, after it complete.</li><li>Reading top changes nothing, and the read may be stale by the time you CAS.</li><li>By the time the method returns, other threads may already have popped the value.</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2 · Treiber & M–S" data-answer="2">
+  <div class="q"><p>An equal string, built at runtime. What does this print?</p>
+<!--CODE:e07/cq/Same.kt--></div>
+  <div class="opts"><button><code>true true</code></button><button><code>false false</code></button><button><code>true false</code></button><button><code>false true</code></button></div>
+  <p class="why">Kotlin's <code>==</code> calls <code>equals</code>, so the contents match: <code>true</code>. But <code>compareAndSet</code> uses reference identity, and the string built by <code>StringBuilder</code> isn't the same object as the literal <code>"ada"</code>, so the CAS fails. That's why lock-free code CASes against the exact reference it read.</p>
+  <ol class="whyopts"><li>The CAS compares identity, not contents, so it fails.</li><li>Kotlin's <code>==</code> is <code>equals</code> (L5), and the contents really are "ada".</li><li>Equal contents, different objects: <code>==</code> says true, CAS says false.</li><li>Both halves are swapped: contents match, identity doesn't.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>Memory order, false sharing, LongAdder</h2><span class="t">~18 min</span></div>
+
+<p>L27 had two settings: plain fields, and <code>volatile</code>. Since JDK 9 there are four, reached through a <dfn>VarHandle</dfn>. Doug Lea's guide puts them in a line: "The new memory order modes are defined with cumulative effect, from weakest to strongest: Plain, Opaque, Release/Acquire, and Volatile" (<a href="https://gee.cs.oswego.edu/dl/html/j9mm.html">Lea, <em>Using JDK 9 Memory Order Modes</em></a>). The JDK spells out what each adds (<a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html"><code>VarHandle</code></a>):</p>
+<table class="cmds">
+  <tr><th>Mode</th><th>Methods</th><th>What it adds (VarHandle docs)</th></tr>
+  <tr><td>Plain</td><td><code>get</code>, <code>set</code>, ordinary fields</td><td>"no observable ordering constraints with respect to threads other than the executing thread"</td></tr>
+  <tr><td>Opaque</td><td><code>getOpaque</code>, <code>setOpaque</code></td><td>"bitwise atomic and coherently ordered with respect to accesses to the same variable"</td></tr>
+  <tr><td>Release/Acquire</td><td><code>setRelease</code>, <code>getAcquire</code></td><td>"Acquire mode reads and their subsequent accesses are ordered after matching Release mode writes and their previous accesses"</td></tr>
+  <tr><td>Volatile</td><td><code>getVolatile</code>, <code>setVolatile</code>, <code>volatile</code> fields</td><td>"all Volatile operations are totally ordered with respect to each other"</td></tr>
+</table>
+<p>Opaque is the tricky one: it promises things about <em>one</em> variable, and "does not directly impose any ordering constraints with respect to other variables beyond Plain mode" (Lea). Release/acquire is the one for publishing: "The causality guarantee of RA mode is needed in producer consumer designs, message-passing designs, and many others." Here is the message-passing test, run on 40 million fresh objects per mode. The writer sets <code>x</code>, then <code>y</code>. The reader reads <code>y</code>, then <code>x</code>. If it ever sees <code>y = 1</code> but <code>x = 0</code>, the two writes, or the two reads, happened out of order:</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · MessagePassing.kt</figcaption>
+<!--CODE:e07/MessagePassing.kt--></figure>
+  <figure class="java"><figcaption>JAVA · MessagePassing.java</figcaption>
+<!--CODE:e07/MessagePassing.java--></figure>
+</div>
+<div class="pair">
+<pre class="out">plain:           y=1 but x=0 seen 0 times in 40,000,000 tries
+opaque:          y=1 but x=0 seen 74 times in 40,000,000 tries
+release/acquire: y=1 but x=0 seen 0 times in 40,000,000 tries</pre>
+<pre class="out">plain:           y=1 but x=0 seen 1 times in 40,000,000 tries
+opaque:          y=1 but x=0 seen 33 times in 40,000,000 tries
+release/acquire: y=1 but x=0 seen 0 times in 40,000,000 tries</pre>
+</div>
+<p>This is real reordering, on the laptop in front of me. Apple silicon is an ARM machine, and ARM lets independent memory accesses complete out of order. The numbers jump around: earlier runs of the same program counted 153 and 134 for plain and 1,008 and 171 for opaque, while this run saw plain reorder only once. What never changed in any run was release/acquire: zero. Two warnings come with it:</p>
+<ul>
+  <li><b>Zero in a test is not a proof.</b> On x86, the hardware keeps stores in order ("On TSO processors including x86, usages of Volatile-read and Acquire-read may have the same implementation", says Lea), so the plain version might show zero there forever, and still be wrong, because the JIT compiler is allowed to reorder plain accesses on any CPU. That's why the OpenJDK team built jcstress, a harness whose README warns that "Most of the tests are probabilistic, and require substantial time to catch all the cases" (<a href="https://github.com/openjdk/jcstress">openjdk/jcstress</a>). The final borrows its idea.</li>
+  <li><b>Default to volatile and the atomics.</b> Weaker modes are for library authors who can argue every case. Even Lea cautions that "RA mode is rarely strong enough to guarantee sensible outcomes when it is possible for two or more threads to write the same variable at the same time."</li>
+</ul>
+
+<h3>False sharing</h3>
+<p>L22 showed that memory moves in 128-byte cache lines on this machine, and previewed the cost: when two cores write <em>different</em> variables on the same line, the line ping-pongs between them. Two threads, each incrementing only its own slot of an <code>AtomicLongArray</code>, 50 million times, nine runs each after a warm-up:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · FalseSharing.kt</figcaption>
+<!--CODE:e07/FalseSharing.kt--></figure>
+  <figure class="java"><figcaption>JAVA · FalseSharing.java</figcaption>
+<!--CODE:e07/FalseSharing.java--></figure>
+</div>
+<div class="pair">
+<pre class="out">slots 0 and 1  (  8 bytes apart): best  197 ms, median 1580 ms, worst 1649 ms
+slots 0 and 32 (256 bytes apart): best  152 ms, median  197 ms, worst  205 ms</pre>
+<pre class="out">slots 0 and 1  (  8 bytes apart): best  190 ms, median 1564 ms, worst 1655 ms
+slots 0 and 32 (256 bytes apart): best   78 ms, median  190 ms, worst  204 ms</pre>
+</div>
+<p>The median shows it: about <b>8 times slower</b> when the two counters share a line, with no shared data at all. The best runs are close together, which is the honest part. This machine has two kinds of cores, and when macOS happens to place both threads so the line stays cheap to share, the effect mostly vanishes. Report medians, run several times, and say which machine you used.</p>
+<p>The fix is <dfn>padding</dfn>: keep hot, independently written fields at least a cache line apart. Here that's just spacing in an array. For fields, the JDK has an annotation, <code>@jdk.internal.vm.annotation.Contended</code> (<a href="https://openjdk.org/jeps/142">JEP 142</a>, JDK 8: "so that the VM can arrange for them not to share cache lines with other fields"). It's JDK-internal: its javadoc warns it "will nearly always add significant space overhead to objects", and outside the JDK it does nothing unless you turn off the VM flag <code>RestrictContended</code>, "Restrict @Contended to trusted classes", which is on by default (<a href="https://github.com/openjdk/jdk/blob/master/src/hotspot/share/runtime/globals.hpp">HotSpot globals.hpp</a>). I tried it, with <code>--add-exports java.base/jdk.internal.vm.annotation=ALL-UNNAMED -XX:-RestrictContended</code>:</p>
+<pre class="out">plain fields:      median 577 ms
+@Contended field:  median 85 ms</pre>
+<details class="solution"><summary>The program (Java only: the annotation is JDK-internal)</summary>
+  <figure class="java"><figcaption>JAVA · Padded.java</figcaption>
+<!--CODE:e07/Padded.java--></figure>
+</details>
+<p>Printing the field offsets confirmed the padding: with the flag, the second field sat at byte 152, 136 bytes after the first (<code>ContendedPaddingWidth</code> defaults to 128); without it, at byte 24, right next door. Without the flag, a second run printed 84 and 564 ms, the other way round, even though both classes then have the same layout. That's the thread-placement noise again, and the reason to look at layouts, not only timings.</p>
+
+<h3>LongAdder vs AtomicLong</h3>
+<p>L26 named <code>LongAdder</code>. Now you can see why it works. It keeps "One or more variables that together maintain an initially zero long sum", and "When updates … are contended across threads, the set of variables may grow dynamically to reduce contention" (<a href="https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html"><code>LongAdder</code></a>). Each of those variables is a <code>Cell</code> marked <code>@Contended</code> inside the JDK's <code>Striped64</code>: striping <em>and</em> padding, the two ideas of this part. Every thread does 5 million increments:</p>
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Adder.kt</figcaption>
+<!--CODE:e07/Adder.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Adder.java</figcaption>
+<!--CODE:e07/Adder.java--></figure>
+</div>
+<div class="pair">
+<pre class="out">threads  AtomicLong  LongAdder   (median ms for threads x 5M increments)
+      1           8         19
+      2          54         22
+      4         116         22
+      8         257         22
+     16         444         22
+sums agree with the work done: true</pre>
+<pre class="out">threads  AtomicLong  LongAdder   (median ms for threads x 5M increments)
+      1           8         20
+      2          55         21
+      4         119         21
+      8         261         21
+     16         446         21
+sums agree with the work done: true</pre>
+</div>
+<p>With one thread, <code>AtomicLong</code> wins: "Under low update contention, the two classes have similar characteristics", and the adder's extra machinery costs a little. From 2 threads on, every <code>AtomicLong</code> increment fights for one cache line, and the time grows with the thread count, while <code>LongAdder</code> stays flat at 16 threads doing 16 times the work: "under high contention, expected throughput of this class is significantly higher, at the expense of higher space consumption". The catch is the read: <code>sum()</code> "is <em>NOT</em> an atomic snapshot". Use it for statistics and metrics, and <code>AtomicLong</code> when you need the exact value to decide something, like Practice 1's balance.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you</strong>, and one place where it gets in the way. A VarHandle needs a real field. A Kotlin <code>var</code> property compiles to a <em>private</em> field plus a getter and setter, so <code>findVarHandle</code> from outside the class can't see it; <code>@JvmField</code> exposes the plain field. VarHandle methods have a "signature-polymorphic" shape that Java compiles exactly, while Kotlin passes and returns <code>Any?</code>, so <code>Y.getOpaque(c) as Int</code> boxes. That's fine for a demo and a reason real Kotlin code reaches for atomicfu or the <code>java.util.concurrent.atomic</code> classes instead. <code>List(9) { millis(gap) }.sorted()[4]</code> takes a median in one line.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: measure it yourself</div>
+  <ol>
+    <li>Run <code>FalseSharing</code> with gaps 1, 2, 4, 8 and 16 slots. Where does the slowdown stop on your machine? Compare with your cache-line size from L22.</li>
+    <li>Change <code>MessagePassing</code>'s release/acquire branch to use <code>setOpaque</code> for <code>y</code> but keep <code>getAcquire</code>. What happens to the count, and why does the writer's side matter too?</li>
+    <li>Add a <code>ReentrantLock</code>-protected counter to <code>Adder</code> as a third column.</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>Step 1 is noisy on hybrid CPUs; look at medians, and expect the slowdown to stop once the slots are a full line apart (16 slots here, 8 on a 64-byte-line x86). Step 2 may show reorderings again: release/acquire is a <em>pair</em>, and an acquire read promises ordering only with a matching release write. Step 3: the lock is slower than <code>AtomicLong</code> with one thread and degrades with more threads, but don't assume it always loses to a hot CAS loop: the final measures a case where it wins.</p>
+  </details>
+</div>
+
+<!--PRACTICE:e07/practice/p3-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3 · Order & sharing" data-answer="0">
+  <p class="q">A producer fills an object, then sets a flag. Which is the weakest flag write that's still safe?</p>
+  <div class="opts"><button>setRelease, read with getAcquire</button><button>setOpaque, read with getOpaque</button><button>Plain write, plain read</button><button>setOpaque, read with getAcquire</button></div>
+  <p class="why">Release keeps the earlier writes before the flag, and acquire keeps the later reads after it: the pair publishes the object. Opaque orders only the flag itself, and the test saw it fail.</p>
+  <ol class="whyopts"><li>The release/acquire pair is exactly the message-passing guarantee, and it scored zero in every run.</li><li>Opaque orders only the flag itself; the test saw stale <code>x</code> dozens of times.</li><li>Plain gives no cross-thread ordering at all, and the JIT may even hoist the read.</li><li>Acquire needs a matching release write. With an opaque write, the data can still arrive late.</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3 · Order & sharing" data-answer="2">
+  <p class="q">Two threads update two different fields and get slower than one thread. The likely cause is…</p>
+  <div class="opts"><button>A hidden lock inside every AtomicLong</button><button>The JIT compiler refusing to compile</button><button>Both fields sharing one cache line</button><button>Too little heap for two threads</button></div>
+  <p class="why">Cores own whole cache lines, so two writers on one line keep stealing it from each other: false sharing. Pad or space the fields a line apart.</p>
+  <ol class="whyopts"><li>Atomics compile to hardware instructions, with no lock involved.</li><li>The loops were warmed up and compiled; the slowdown is in the memory system.</li><li>Different variables, one line: each write invalidates the other core's copy.</li><li>Two longs need no heap to speak of. Memory size isn't the problem here.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3 · Order & sharing" data-answer="1">
+  <p class="q">When is <code>AtomicLong</code> the better choice over <code>LongAdder</code>?</p>
+  <div class="opts"><button>When many threads update one statistic often</button><button>When you must act on exact values</button><button>When memory use doesn't matter at all</button><button>When the counter is never read back</button></div>
+  <p class="why"><code>LongAdder.sum()</code> isn't an atomic snapshot, and it has no compare-and-set. To decide something from the current value, you need one variable you can read and CAS.</p>
+  <ol class="whyopts"><li>That's exactly where <code>LongAdder</code> wins: high contention, read occasionally.</li><li>Checks like "is the balance enough?" need an exact value and a CAS, which only <code>AtomicLong</code> has.</li><li>If memory doesn't matter, <code>LongAdder</code>'s extra cells cost nothing, so that favours it.</li><li>A counter nobody reads is the ideal <code>LongAdder</code> workload.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p4" data-title="Final exercise"><h2>A lock-free bounded stack</h2><span class="t">~20 min</span></div>
+
+<p>Build <code>BoundedStack&lt;T&gt;(capacity)</code> from a blank file in both languages, then test it three ways.</p>
+<ol>
+  <li><b>The structure.</b> Treiber's stack, but <code>push</code> returns <code>false</code> when the stack is full. The trick: store the size <em>in each node</em> (<code>Node(value, next, size)</code>), so the "is it full?" decision and the update use the same snapshot, and one CAS changes both. A separate size counter would need two CASes, and other threads could slip in between them.</li>
+  <li><b>Litmus tests, jcstress-style.</b> Two actor threads race over an array of 10,000 fresh stacks per batch, a million in all, and you count every outcome. (a) Capacity 1, both push: exactly one may win. (b) Capacity 2 holding <code>[0]</code>: one pops while the other pushes 5. Label each outcome ACCEPTABLE or FORBIDDEN.</li>
+  <li><b>Randomized stress.</b> 2,000 rounds from a seeded <code>Random</code>: a random capacity, 2–4 threads, random programs of pushes (unique values) and pops, started together on a <code>CyclicBarrier</code>. Afterwards, check: never over capacity, the size field matches what's really there, nothing popped twice, nothing lost, nothing invented.</li>
+  <li><b>Contention benchmark</b> against a <code>synchronized</code> <code>ArrayDeque</code> stack: 1, 2, 4 and 8 threads each doing 1 million push+pop pairs, median of 3.</li>
+</ol>
+<pre class="out">two pushes race for the last slot (capacity 1): r1, r2, top
+  false, true, 2            570129  ACCEPTABLE
+  true, false, 1            429871  ACCEPTABLE
+pop races push on [0] (capacity 2): popped, pushed, what's left
+  0, true, size 1 [5]       163884  ACCEPTABLE
+  5, true, size 1 [0]       836116  ACCEPTABLE
+randomized stress: 2000 rounds, 0 failed
+threads  lock-free  synchronized   (median ms, threads x 1M push+pop)
+      1          9            10
+      2        147           131
+      4        745           774
+      8       2789           739</pre>
+<p class="note"><b>Do the tests have teeth?</b> I seeded a classic bug: reading the size with a separate <code>size()</code> call <em>before</em> reading <code>top</code>, a check-then-act gap. The litmus test caught it at once: 5,652 runs of <code>true, true, 1</code> and 9,058 of <code>true, true, 2</code>, both FORBIDDEN, out of a million. Two pushes both "won" the last slot. The randomized stress test reported <b>0 failed</b> in 2,000 rounds: its threads rarely collided inside that tiny window. Random stress finds bugs only when the timing lines up, which is why jcstress-style tests hammer one small race millions of times.</p>
+<p><b>Reading the benchmark.</b> With one thread both are about 9–10 ms. With 8 threads all fighting over one <code>top</code>, the lock-free stack was the <em>slowest</em> in both languages. Each failed CAS is wasted work that also drags the cache line between cores, while a contended lock lets one thread run and parks the rest. (The Java run's synchronized column was noisier: 275 ms at 4 threads, 1,446 at 8.) That's Part 1's point measured: lock-free buys a progress guarantee, not speed. Remedies include backing off after a failed CAS, or not having one hot spot at all, like <code>LongAdder</code>.</p>
+<div class="rating-group">
+  <div class="rating" data-id="final-kt" data-label="Final: bounded stack (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-jv" data-label="Final: bounded stack (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+</div>
+<details class="solution"><summary>Reference solutions</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · BoundedStack.kt</figcaption>
+<!--CODE:e07/BoundedStack.kt--></figure>
+    <figure class="java"><figcaption>JAVA · BoundedStack.java</figcaption>
+<!--CODE:e07/BoundedStack.java--></figure>
+  </div>
+  <p><b>Design notes:</b></p>
+  <ul>
+    <li>Both litmus outcomes of test (b) appear, in very different proportions. The ratio only tells you about scheduling. What matters is that no FORBIDDEN row ever appears.</li>
+    <li>The size lives in immutable nodes, so <code>size()</code> is one volatile read and always matches some real state of the stack. Compare <code>ConcurrentLinkedQueue.size()</code>, which has to walk the list.</li>
+    <li>The full run takes tens of seconds on my machine, mostly the 8-thread benchmark. Shrink the rounds while you develop.</li>
+  </ul>
+</details>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p4"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="1">
+  <p class="q">A teammate proposes replacing a <code>synchronized</code> queue with a hand-written lock-free one "for speed". Your first response?</p>
+  <div class="opts"><button>Agree, since lock-free is always faster</button><button>Measure it, and try ConcurrentLinkedQueue first</button><button>Refuse, since lock-free code never works</button><button>Agree, but add volatile everywhere instead</button></div>
+  <p class="why">Lock-free gives a progress guarantee, not guaranteed speed: the final measured it losing at 8 threads. The JDK already ships a tested Michael–Scott queue.</p>
+  <ol class="whyopts"><li>The final's benchmark shows a lock-free stack losing to a lock under heavy contention.</li><li>Measure the real workload, and use the JDK's proven implementation before writing your own.</li><li>It works when done carefully, as the stress tests in this lesson showed.</li><li><code>volatile</code> gives visibility, not atomic read-modify-write, so it can't replace the queue's CASes.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="3">
+  <p class="q">A concurrency test passed 10 million times on your laptop. What does that show?</p>
+  <div class="opts"><button>The code is now proven correct</button><button>The code is correct on x86</button><button>The bug simply needs more threads</button><button>Only that this race wasn't seen</button></div>
+  <p class="why">Concurrency tests are probabilistic: the seeded bug slipped past 2,000 stress rounds, and plain-mode reordering showed up only some runs. Passing tests raise confidence; the argument (linearization points, happens-before) is what proves it.</p>
+  <ol class="whyopts"><li>Tests can only find bugs. The seeded bug passed 2,000 stress rounds.</li><li>A different CPU model can expose reorderings your machine never shows, and the JIT may reorder anywhere.</li><li>More threads may help, but the claim is still unproven either way.</li><li>Passing shows only that this run didn't hit the interleaving. Correctness needs an argument.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="0">
+  <p class="q">L27's deadlock needed two locks taken in opposite orders. Can a lock-free stack deadlock?</p>
+  <div class="opts"><button>No, nobody ever waits on another</button><button>Yes, if two threads push together</button><button>Yes, whenever the CAS fails twice</button><button>Only when it's full and empty</button></div>
+  <p class="why">Deadlock needs threads holding resources while waiting for each other. A CAS loop holds nothing: a failed CAS just retries, and some thread always succeeds.</p>
+  <ol class="whyopts"><li>No thread holds anything while it retries, so there's no cycle of waiting.</li><li>Simultaneous pushes cause retries, and one of them always succeeds.</li><li>A failed CAS means another thread succeeded. That's progress, not a stall.</li><li>A stack can't be full and empty at once, and neither state makes anyone wait.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>Define lock-free and wait-free in one sentence each, and say which a CAS loop is.</li>
+    <li>Draw the ABA interleaving on a three-node stack, and give two ways to prevent it.</li>
+    <li>Write Treiber's <code>push</code> and <code>pop</code> from memory, in both languages.</li>
+    <li>Explain why the Michael–Scott enqueue needs helping, in two sentences.</li>
+    <li>Plain, opaque, release/acquire, volatile: which one publishes an object safely, and what did the test count for the other two?</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary source for this lesson</b>
+  Herlihy, Shavit, Luchangco and Spear, <a href="https://shop.elsevier.com/books/the-art-of-multiprocessor-programming/herlihy/978-0-12-415950-1"><em>The Art of Multiprocessor Programming</em></a> (2nd ed., 2020): the standard text on progress guarantees, linearizability and lock-free structures. Then the 9-page paper behind <code>ConcurrentLinkedQueue</code>, Michael and Scott's <a href="https://www.cs.rochester.edu/u/scott/papers/1996_PODC_queues.pdf">"Simple, Fast, and Practical Non-Blocking and Blocking Concurrent Queue Algorithms"</a> (PODC 1996), and Doug Lea's <a href="https://gee.cs.oswego.edu/dl/html/j9mm.html"><em>Using JDK 9 Memory Order Modes</em></a> for the four access modes. To test real concurrent Java code, use <a href="https://github.com/openjdk/jcstress">jcstress</a>.
+</div>
+
+<p><b>Reference sheet:</b> <a href="../reference/concurrency.html">Concurrency</a>.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "how does <code>ConcurrentHashMap</code> avoid locking on reads?" or "what's an elimination backoff stack?" are exactly the right kind.</p>
+
+<div class="lesson-nav">
+  <a href="0028-executors-and-virtual-threads.html">← L28 · Executors &amp; Virtual Threads</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

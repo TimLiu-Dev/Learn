@@ -1,9 +1,50 @@
 /**
- * Interactive In-Browser Swift Practice Playground
- * Connects to local serve.py (http://127.0.0.1:8000/api/run) for real Swift 6 compiler execution.
- * Includes progressive hints, reset functionality, and offline fallback.
+ * Interactive In-Browser Swift 6 Practice Playground
+ * - Connects to local serve.py (/api/run or http://127.0.0.1:8000/api/run)
+ * - Autosaves drafts to localStorage so navigation never wipes code
+ * - Syncs lesson completion directly with index.html's progress tracker
  */
 document.addEventListener('DOMContentLoaded', () => {
+  const PROGRESS_STORAGE_KEY = 'ios_curriculum_progress';
+  const completeButtons = document.querySelectorAll('.complete-lesson-btn');
+
+  function getProgressMap() {
+    try {
+      return JSON.parse(localStorage.getItem(PROGRESS_STORAGE_KEY) || '{}');
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function setLessonCompleted(lessonCheckId, completed) {
+    if (!lessonCheckId) return;
+    try {
+      const state = getProgressMap();
+      state[lessonCheckId] = completed;
+      localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(state));
+    } catch (e) {}
+    syncCompleteButtons();
+  }
+
+  function syncCompleteButtons() {
+    const state = getProgressMap();
+    completeButtons.forEach((btn) => {
+      const chkId = btn.getAttribute('data-lesson-id');
+      const isDone = Boolean(chkId && state[chkId]);
+      btn.classList.toggle('completed', isDone);
+      btn.innerText = isDone ? '✅ Lesson Completed' : '☐ Mark Lesson Complete';
+    });
+  }
+
+  completeButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const chkId = btn.getAttribute('data-lesson-id');
+      const state = getProgressMap();
+      setLessonCompleted(chkId, !state[chkId]);
+    });
+  });
+  syncCompleteButtons();
+
   const playgrounds = document.querySelectorAll('.practice-playground');
 
   playgrounds.forEach((pg, pgIdx) => {
@@ -13,13 +54,37 @@ document.addEventListener('DOMContentLoaded', () => {
     const terminalOutput = pg.querySelector('.terminal-output');
     const statusIndicator = pg.querySelector('.status-indicator');
     const hintButtons = pg.querySelectorAll('.hint-btn');
-    const hintItems = pg.querySelectorAll('.hint-item');
     const exercisePath = pg.getAttribute('data-exercise-path') || '';
+    const pgId = pg.id || `pg-${pgIdx}`;
+    const draftKey = `ios_pg_draft_${pgId}`;
+    const lessonCheckId = pgId.startsWith('pg-') ? `chk-${pgId.slice(3)}` : '';
 
     if (!editor) return;
 
-    // Cache initial starter code
     const initialCode = editor.value;
+
+    // Restore autosaved draft if present
+    try {
+      const savedDraft = localStorage.getItem(draftKey);
+      if (savedDraft !== null && savedDraft !== initialCode) {
+        editor.value = savedDraft;
+        if (statusIndicator) {
+          statusIndicator.className = 'status-indicator waiting';
+          statusIndicator.innerText = '💾 Draft Restored';
+        }
+      }
+    } catch (e) {}
+
+    // Autosave on edits
+    editor.addEventListener('input', () => {
+      try {
+        if (editor.value === initialCode) {
+          localStorage.removeItem(draftKey);
+        } else {
+          localStorage.setItem(draftKey, editor.value);
+        }
+      } catch (e) {}
+    });
 
     // Support Tab key inside the editor
     editor.addEventListener('keydown', (e) => {
@@ -29,6 +94,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const end = editor.selectionEnd;
         editor.value = editor.value.substring(0, start) + '    ' + editor.value.substring(end);
         editor.selectionStart = editor.selectionEnd = start + 4;
+        editor.dispatchEvent(new Event('input'));
       }
     });
 
@@ -37,6 +103,9 @@ document.addEventListener('DOMContentLoaded', () => {
       resetBtn.addEventListener('click', () => {
         if (confirm('Reset your code to the original starter challenge?')) {
           editor.value = initialCode;
+          try {
+            localStorage.removeItem(draftKey);
+          } catch (e) {}
           if (statusIndicator) {
             statusIndicator.className = 'status-indicator waiting';
             statusIndicator.innerText = 'Reset to Starter';
@@ -57,13 +126,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (targetHint) {
           const isCurrentlyVisible = targetHint.style.display === 'block';
-          if (isCurrentlyVisible) {
-            targetHint.style.display = 'none';
-            btn.classList.remove('active');
-          } else {
-            targetHint.style.display = 'block';
-            btn.classList.add('active');
-          }
+          targetHint.style.display = isCurrentlyVisible ? 'none' : 'block';
+          btn.classList.toggle('active', !isCurrentlyVisible);
         }
       });
     });
@@ -73,7 +137,6 @@ document.addEventListener('DOMContentLoaded', () => {
       runBtn.addEventListener('click', async () => {
         const userCode = editor.value;
 
-        // UI state update
         runBtn.disabled = true;
         const originalBtnText = runBtn.innerHTML;
         runBtn.innerHTML = '⏳ Compiling...';
@@ -83,15 +146,18 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (terminalOutput) {
           terminalOutput.className = 'terminal-output';
-          terminalOutput.innerText = 'Compiling and running assertions against Swift 6 compiler...\n';
+          terminalOutput.innerText = 'Compiling and running assertions against Swift 6 (-swift-version 6)...\n';
         }
 
-        // Try local compiler server first
+        const endpoint = window.location.protocol.startsWith('http')
+          ? '/api/run'
+          : 'http://127.0.0.1:8000/api/run';
+
         try {
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 14000);
+          const timeoutId = setTimeout(() => controller.abort(), 28000);
 
-          const response = await fetch('http://127.0.0.1:8000/api/run', {
+          const response = await fetch(endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ code: userCode }),
@@ -114,6 +180,9 @@ document.addEventListener('DOMContentLoaded', () => {
               terminalOutput.className = 'terminal-output success';
               terminalOutput.innerText = result.output;
             }
+            if (lessonCheckId) {
+              setLessonCompleted(lessonCheckId, true);
+            }
           } else {
             if (statusIndicator) {
               statusIndicator.className = 'status-indicator error';
@@ -125,7 +194,6 @@ document.addEventListener('DOMContentLoaded', () => {
             }
           }
         } catch (err) {
-          // Fallback if local server is unreachable
           handleOfflineExecution(userCode, terminalOutput, statusIndicator, exercisePath);
         } finally {
           runBtn.disabled = false;
@@ -136,12 +204,12 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   function handleOfflineExecution(userCode, terminalOutput, statusIndicator, exercisePath) {
-    let msg = `⚠️ Local Swift Compiler Server not connected.\n\n`;
+    let msg = `⚠️ Local Swift 6 Compiler Server not connected.\n\n`;
     msg += `To enable live in-browser Swift 6 compilation:\n`;
     msg += `  1. In your terminal, run: python3 serve.py\n`;
-    msg += `  2. Open lessons via: http://localhost:8000/lessons/...\n\n`;
+    msg += `  2. Open lessons via: http://127.0.0.1:8000/lessons/...\n\n`;
     msg += `Or verify this exercise directly in your terminal:\n`;
-    msg += `  swift ${exercisePath || 'exercises/.../practice.swift'}\n\n`;
+    msg += `  swift -swift-version 6 -module-cache-path /tmp/clang-module-cache ${exercisePath || 'exercises/.../practice.swift'}\n\n`;
     msg += `─────────────────────────────────────────────────────────────\n`;
     msg += `🔍 Quick Static Code Inspection:\n`;
 
@@ -154,14 +222,14 @@ document.addEventListener('DOMContentLoaded', () => {
         statusIndicator.innerText = '⚠️ Incomplete';
       }
       msg += `• Detected unfinished TODOs or fatalError stubs in your code.\n`;
-      msg += `• Make sure to replace all TODO sections before running assertions!`;
+      msg += `• Replace all TODO sections before running assertions.`;
     } else {
       if (statusIndicator) {
         statusIndicator.className = 'status-indicator waiting';
         statusIndicator.innerText = 'Ready in Terminal';
       }
       msg += `• No obvious TODO markers found!\n`;
-      msg += `• Execute in terminal to verify assertions with the Swift 6 compiler.`;
+      msg += `• Execute in terminal or start serve.py to verify with Swift 6.`;
     }
 
     if (terminalOutput) {

@@ -1,47 +1,49 @@
-# Senior Object-Oriented Design Mastery (2027 Edition)
+# Senior Object-Oriented & Low-Level Design Mastery (2027 Edition)
 
-> Complete end-to-end interactive training platform designed specifically to pass **Senior Staff & Principal Developer Object-Oriented Design (OOD) / Low-Level Design (LLD)** interviews at Mid-Tech (e.g., Stripe, Datadog, Shopify, Airbnb) and Big-Tech (e.g., Meta, Google, Uber, Netflix, Apple) companies in 2027.
+> Complete end-to-end `/teach` interactive training workspace engineered for **Senior, Staff & Principal Object-Oriented Design (OOD) / Low-Level Design (LLD)** interviews at Mid-Tech (Stripe, Datadog, Shopify, Airbnb, DoorDash, Figma) and Big-Tech (Meta, Google, Uber, Netflix, Apple, Amazon) in 2027.
 
 ---
 
 ## 🚀 Quick Start
 
-Open any lesson directly in your web browser:
-- **Master Plan & Interactive Legend**: Open [`index.html`](index.html)
-- **Course Mission & Scope**: [`MISSION.md`](MISSION.md)
-- **High-Trust Knowledge & Communities**: [`RESOURCES.md`](RESOURCES.md)
-- **Canonical Architecture Glossary**: [`GLOSSARY.md`](GLOSSARY.md)
-- **Quick Reference Materials**:
-  - [Senior OOD 2027 Ultimate Interview Cheat Sheet](reference/senior-ood-cheatsheet.html)
-  - [Polyglot Senior OOD Guide (Java, Python, C++, Go, TypeScript)](reference/polyglot-ood-guide.html)
-- **Part 1: Mid-Tech Bar**
-  - Module 1: [Modern OOD Foundations & Value Objects](lessons/lesson-1.html)
-  - Module 2: [The S.O.L.I.D. Audit & Open-Closed Strategy](lessons/lesson-2.html)
-  - Module 3: [Behavioral State Machines & Transition Guards](lessons/lesson-3.html)
-  - Module 4: [Concurrency-Safe In-Memory Object Design](lessons/lesson-4.html)
-  - Module 5: [Mid-Tech Flagship Case Studies: Parking Garage & Dispatch](lessons/lesson-5.html)
-- **Part 2: Big-Tech Bar**
-  - Module 6: [Bridging OOD & Distributed Systems: Aggregates & Outbox](lessons/lesson-6.html)
-  - Module 7: [High-Throughput Rate Limiting & Token Buckets](lessons/lesson-7.html)
-  - Module 8: [Extensible Multi-Tenant Plugin & Pipeline Architecture](lessons/lesson-8.html)
-  - Module 9: [Big-Tech Flagship Case Studies: Ride Matcher & Sagas](lessons/lesson-9.html)
-- **Part 3: The Resume Capstone Project**
-  - Capstone: [NexusFlow: Resilient Distributed-Aware Workflow Engine](lessons/capstone.html)
+Open [`index.html`](index.html) directly in any modern browser (zero build steps or servers required), or serve locally:
 
-No build tools, Node.js servers, or external packages are required! The test runner, progressive hints, code editor, and quiz engines run 100% client-side in any modern web browser.
-
-Alternatively, you can serve locally via Python:
 ```bash
 python3 -m http.server 8080
 ```
-Then visit `http://localhost:8080` in your browser.
+
+### Core Workspace Files
+- **Interactive Master Plan & Progress Dashboard**: [`index.html`](index.html)
+- **Mission & Success Criteria**: [`MISSION.md`](MISSION.md)
+- **Curated Primary Sources & Communities**: [`RESOURCES.md`](RESOURCES.md)
+- **Active Mastery Glossary**: [`GLOSSARY.md`](GLOSSARY.md)
+- **Learner Profile & Preferences**: [`NOTES.md`](NOTES.md)
+- **Printable Reference Sheets**:
+  - [2027 Senior/Staff OOD & AI-Refactor Interview Cheat Sheet](reference/senior-ood-cheatsheet.html)
+  - [Polyglot Senior OOD Guide (Kotlin 2.3 • Python 3.14 • Java 25 LTS)](reference/polyglot-ood-guide.html)
+  - [Canonical OOD & LLD Architecture Glossary](reference/glossary.html)
 
 ---
 
-## 🛠️ Feature Highlights in Every Lesson
-1. **Senior Theory & 2027 Evolution**: High-signal explanations contrasting junior anti-patterns with senior designs.
-2. **Interactive Practice Studio**: In-browser code editor with real-time test execution.
-3. **Automated Assertion Suite**: Verifies domain invariants, edge cases, immutability, and defensive copying.
-4. **Progressive Hints**: Hint 1 (Architectural idea) → Hint 2 (Algorithmic guard) → Reveal Official Solution.
-5. **Interactive Multiple-Choice Quizzes**: Diagnostic senior questions with deep explanations of why the right answer is correct and why each distractor is flawed.
-6. **45-Minute Interview Playbook**: Step-by-step interview time management, verbal scripts, and disqualification traps.
+## 📚 15-Module End-to-End Curriculum
+
+### Track 1: Mid-Tech OOD Craftsmanship Bar
+1. [`0001` — Rich Domain Models, Value Objects & Invariant Encapsulation](lessons/0001-rich-domain-models-and-value-objects.html)
+2. [`0002` — The S.O.L.I.D. Audit & Priority Strategy Registries](lessons/0002-solid-refactor-and-strategy-registries.html)
+3. [`0003` — Compositional Patterns: Composite Trees, Specifications & Command Undo](lessons/0003-compositional-patterns-composite-command-specification.html)
+4. [`0004` — Behavioral Finite State Machines & Transition Guards](lessons/0004-behavioral-state-machines-and-guards.html)
+5. [`0005` — Concurrency-Safe Objects, Leases & Deadlock-Free Lock Ordering](lessons/0005-concurrency-safe-objects-and-lock-ordering.html)
+6. [`0006` — Case Study Workshop: O(1) Parking Garage & LOOK Elevator Dispatcher](lessons/0006-case-study-parking-garage-and-elevator.html)
+7. [`0007` — Case Study Workshop: Expiring Seat & Cart Inventory Holds](lessons/0007-case-study-expiring-inventory-and-seat-holds.html)
+8. [`0008` — 45-Min Mid-Tech Mock Interview: Split Expense Ledger & AI Code Audit](lessons/0008-mock-interview-midtech-vending-and-split-ledger.html)
+
+### Track 2: Big-Tech Distributed-Aware LLD Bar
+9. [`0009` — High-Speed In-Memory O(1) LRU + TTL Cache Engine](lessons/0009-in-memory-lru-ttl-cache-engine.html)
+10. [`0010` — Aggregate Roots, Optimistic Locking & Transactional Outbox](lessons/0010-aggregates-optimistic-locking-and-outbox.html)
+11. [`0011` — Multi-Tenant Token Bucket Rate Limiter & Bounded Eviction](lessons/0011-high-throughput-rate-limiting-and-token-buckets.html)
+12. [`0012` — Multi-Tenant Interceptor Pipelines & Single-Probe Circuit Breakers](lessons/0012-multi-tenant-pipelines-and-circuit-breakers.html)
+13. [`0013` — Case Study Workshop: Geospatial Ride Matcher & Observer Dispatch](lessons/0013-case-study-geospatial-ride-matcher-and-dispatch.html)
+14. [`0014` — 45-Min Big-Tech Mock Interview: Priority Delayed Job Scheduler & DLQ](lessons/0014-mock-interview-bigtech-pubsub-and-job-scheduler.html)
+
+### Track 3: Resume & Staff Deep-Dive Capstone
+15. [`0015` — Capstone: NexusFlow Resilient Workflow & Saga Orchestrator](lessons/0015-capstone-nexusflow-workflow-orchestrator.html)

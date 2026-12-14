@@ -1,0 +1,5 @@
+CREATE TABLE l (k INTEGER);
+CREATE TABLE r (k INTEGER);
+INSERT INTO l VALUES (1), (NULL), (2);
+INSERT INTO r VALUES (1), (1), (NULL), (3);
+SELECT count(*) FROM l JOIN r ON l.k = r.k;
