@@ -335,10 +335,62 @@
       case 'vim':
       case 'vi':
       case 'nano': {
+        const cCmds = [];
+        const fileArgs = [];
+        for (let i = 0; i < args.length; i++) {
+          if (args[i] === '-c' && args[i + 1]) {
+            cCmds.push(args[++i]);
+          } else if (!args[i].startsWith('-')) {
+            fileArgs.push(args[i]);
+          }
+        }
+        const target = fileArgs[0];
+        if (!target) {
+          return {
+            stdout: `${cmd === 'nano' ? 'GNU nano 8.0' : 'VIM - Vi IMproved 9.1'}: pass a file path (e.g., ${cmd} ~/app.env)\n`,
+            stderr: '',
+            exitCode: 0
+          };
+        }
+        if (cCmds.length > 0 && cmd !== 'nano') {
+          const existing = shell.resolveNode(target, true);
+          if (existing && existing.node.type === 'dir') {
+            return { stdout: '', stderr: `vim: ${target} is a directory\n`, exitCode: 1 };
+          }
+          let buf = existing ? existing.node.content : '';
+          let shouldWrite = false;
+          for (const ex of cCmds) {
+            const t = ex.trim();
+            const sub = t.match(/^(%)?s(.)(.*?)\2(.*?)\2([gi]*)$/);
+            if (sub) {
+              const fl = (sub[5].includes('g') ? 'g' : '') + (sub[5].includes('i') ? 'i' : '');
+              const re = new RegExp(sub[3], fl);
+              const lines = splitLinesKeep(buf);
+              const nextLines = sub[1]
+                ? lines.map((ln) => ln.replace(re, sub[4]))
+                : lines.map((ln, idx) => (idx === 0 ? ln.replace(re, sub[4]) : ln));
+              buf = nextLines.length ? nextLines.join('\n') + '\n' : '';
+            } else if (t === 'w' || t === 'wq' || t === 'wq!' || t === 'x') {
+              shouldWrite = true;
+            }
+          }
+          if (shouldWrite) {
+            const w = shell.writeFile(target, buf, false);
+            if (w.error) {
+              return { stdout: '', stderr: `vim: E212: Can't open file for writing: ${w.error}\n`, exitCode: 1 };
+            }
+          }
+          return { stdout: '', stderr: '', exitCode: 0 };
+        }
         return {
-          stdout: `[${cmd}] Interactive full-screen editor mode is simulated in Lesson Labs.\nUse 'cat', 'echo >', or 'sed -i' in the shell, or use the Interactive Vim Drill above.\n`,
+          stdout: '',
           stderr: '',
-          exitCode: 0
+          exitCode: 0,
+          editor: {
+            editor: cmd === 'nano' ? 'nano' : 'vim',
+            path: target,
+            asRoot: shell.user === 'root'
+          }
         };
       }
       case 'sort': {
@@ -424,15 +476,30 @@
       case 'tee': {
         const append = flags.has('a');
         for (const f of pos) {
-          shell.writeFile(f, stdin || '', append);
+          if (f === '/dev/null') continue;
+          const w = shell.writeFile(f, stdin || '', append);
+          if (w.error) {
+            return { stdout: '', stderr: `tee: ${w.error}\n`, exitCode: 1 };
+          }
         }
         return { stdout: stdin || '', stderr: '', exitCode: 0 };
       }
       case 'sed': {
-        const inPlace = flags.has('i');
-        const quiet = flags.has('n');
-        const expr = pos[0];
-        const files = pos.slice(1);
+        let inPlace = flags.has('i');
+        let bakSuffix = '';
+        const cleanArgs = [];
+        for (const a of args) {
+          if (a.startsWith('-i') && a.length > 2) {
+            inPlace = true;
+            bakSuffix = a.slice(2);
+          } else {
+            cleanArgs.push(a);
+          }
+        }
+        const parsedSed = shell.parseFlags(cleanArgs);
+        const quiet = parsedSed.flags.has('n');
+        const expr = parsedSed.pos[0];
+        const files = parsedSed.pos.slice(1);
         if (!expr) return { stdout: '', stderr: 'sed: missing expression\n', exitCode: 1 };
         const sub = parseSedExpr(expr);
         const printRange = expr.match(/^(\d+),(\d+)p$/);
@@ -466,10 +533,138 @@
           const res = shell.resolveNode(fp, true);
           if (!res || res.node.type !== 'file') return { stdout: '', stderr: `sed: can't read ${fp}: No such file\n`, exitCode: 2 };
           const result = transform(res.node.content);
-          if (inPlace) res.node.content = result;
-          else allOut += result;
+          if (inPlace) {
+            if (!shell.canWritePath(fp).ok) {
+              return { stdout: '', stderr: `sed: couldn't open temporary file for ${fp}: Permission denied\n`, exitCode: 4 };
+            }
+            if (bakSuffix) shell.writeFile(fp + bakSuffix, res.node.content, false);
+            res.node.content = result;
+          } else {
+            allOut += result;
+          }
         }
         return { stdout: inPlace ? '' : allOut, stderr: '', exitCode: 0 };
+      }
+      case 'jq': {
+        const rawOut = flags.has('r');
+        const compact = flags.has('c');
+        let filter = '.';
+        let fileList = [];
+        if (pos.length > 0) {
+          filter = pos[0];
+          fileList = pos.slice(1);
+        }
+        const data = readInputLines(shell, fileList, stdin);
+        if (!data.ok) return { stdout: '', stderr: `jq: ${data.err}`, exitCode: 2 };
+        const rawText = (data.text || '').trim();
+        if (!rawText) return { stdout: '', stderr: '', exitCode: 0 };
+
+        let inputs = [];
+        try {
+          inputs = [JSON.parse(rawText)];
+        } catch (_) {
+          // Parse newline-delimited JSON (JSON Lines / journalctl -o json)
+          for (const ln of splitLinesKeep(rawText)) {
+            if (!ln.trim()) continue;
+            try {
+              inputs.push(JSON.parse(ln));
+            } catch (err) {
+              return { stdout: '', stderr: `jq: parse error: ${err.message}\n`, exitCode: 4 };
+            }
+          }
+        }
+
+        const getPath = (obj, dotPath) => {
+          if (!dotPath || dotPath === '.') return obj;
+          const clean = dotPath.replace(/^\./, '');
+          const segs = clean.split('.').filter(Boolean);
+          let cur = obj;
+          for (const s of segs) {
+            if (cur === null || cur === undefined) return null;
+            cur = cur[s];
+          }
+          return cur === undefined ? null : cur;
+        };
+
+        const applyStage = (items, stageRaw) => {
+          const st = stageRaw.trim();
+          const next = [];
+          for (const item of items) {
+            if (st === '.') {
+              next.push(item);
+            } else if (st === '.[]') {
+              if (Array.isArray(item)) next.push(...item);
+              else if (item && typeof item === 'object') next.push(...Object.values(item));
+            } else if (st.endsWith('[]')) {
+              const arr = getPath(item, st.slice(0, -2));
+              if (Array.isArray(arr)) next.push(...arr);
+            } else if (st === 'length') {
+              if (Array.isArray(item) || typeof item === 'string') next.push(item.length);
+              else if (item && typeof item === 'object') next.push(Object.keys(item).length);
+              else next.push(0);
+            } else if (st === 'keys') {
+              if (item && typeof item === 'object') next.push(Object.keys(item).sort());
+            } else if (st.startsWith('select(') && st.endsWith(')')) {
+              const expr = st.slice(7, -1).trim();
+              const cmp = expr.match(/^(\.[A-Za-z0-9_.]+)\s*(==|!=|>=|<=|>|<)\s*(.+)$/);
+              if (cmp) {
+                const lv = getPath(item, cmp[1]);
+                const op = cmp[2];
+                let rv = cmp[3].trim();
+                if ((rv.startsWith('"') && rv.endsWith('"')) || (rv.startsWith("'") && rv.endsWith("'"))) {
+                  rv = rv.slice(1, -1);
+                } else if (rv === 'true') rv = true;
+                else if (rv === 'false') rv = false;
+                else if (rv === 'null') rv = null;
+                else if (!isNaN(Number(rv))) rv = Number(rv);
+                let pass = false;
+                if (op === '==') pass = lv === rv;
+                else if (op === '!=') pass = lv !== rv;
+                else if (op === '>=') pass = Number(lv) >= Number(rv);
+                else if (op === '<=') pass = Number(lv) <= Number(rv);
+                else if (op === '>') pass = Number(lv) > Number(rv);
+                else if (op === '<') pass = Number(lv) < Number(rv);
+                if (pass) next.push(item);
+              } else if (expr.startsWith('.')) {
+                if (getPath(item, expr)) next.push(item);
+              }
+            } else if (st.startsWith('{') && st.endsWith('}')) {
+              const objOut = {};
+              const pairs = st.slice(1, -1).split(',');
+              for (const p of pairs) {
+                const kv = p.split(':').map((x) => x.trim());
+                if (kv.length === 2) {
+                  const key = kv[0].replace(/^["']|["']$/g, '');
+                  objOut[key] = getPath(item, kv[1]);
+                } else if (kv[0].startsWith('.')) {
+                  const k = kv[0].slice(1);
+                  objOut[k] = getPath(item, kv[0]);
+                }
+              }
+              next.push(objOut);
+            } else if (st.includes(',')) {
+              for (const subF of st.split(',')) {
+                next.push(getPath(item, subF.trim()));
+              }
+            } else if (st.startsWith('.')) {
+              next.push(getPath(item, st));
+            } else {
+              next.push(item);
+            }
+          }
+          return next;
+        };
+
+        let results = inputs;
+        for (const stage of filter.split('|')) {
+          results = applyStage(results, stage);
+        }
+
+        const formatted = results.map((v) => {
+          if (rawOut && typeof v === 'string') return v;
+          return compact ? JSON.stringify(v) : JSON.stringify(v, null, 2);
+        });
+        return { stdout: formatted.length ? formatted.join('\n') + '\n' : '', stderr: '', exitCode: 0 };
       }
       case 'awk': {
         let sep = null;
@@ -521,6 +716,7 @@
         for (const t of targets) {
           const res = shell.resolveNode(t, true);
           if (!res) return { stdout: '', stderr: `chmod: cannot access '${t}': No such file or directory\n`, exitCode: 1 };
+          if (!shell.canWritePath(t).ok) return { stdout: '', stderr: `chmod: changing permissions of '${t}': Operation not permitted\n`, exitCode: 1 };
           if (/^[0-7]{3,4}$/.test(modeSpec)) {
             res.node.mode = octalToMode(modeSpec, res.node.type === 'dir');
           } else {
@@ -535,6 +731,7 @@
         for (const t of pos.slice(1)) {
           const res = shell.resolveNode(t, false);
           if (!res) return { stdout: '', stderr: `chown: cannot access '${t}': No such file or directory\n`, exitCode: 1 };
+          if (shell.user !== 'root' && !shell.canWritePath(t).ok) return { stdout: '', stderr: `chown: changing ownership of '${t}': Operation not permitted\n`, exitCode: 1 };
           if (owner) res.node.owner = owner;
           if (grp) res.node.group = grp;
         }
@@ -550,6 +747,7 @@
         if (pos.length < 2) return { stdout: '', stderr: 'ln: missing file operand\n', exitCode: 1 };
         const target = pos[0];
         const linkName = pos[1];
+        if (!shell.canWritePath(linkName).ok) return { stdout: '', stderr: `ln: failed to create link '${linkName}': Permission denied\n`, exitCode: 1 };
         const p = shell.resolveParent(linkName);
         if (!p) return { stdout: '', stderr: `ln: failed to create link '${linkName}': No such file or directory\n`, exitCode: 1 };
         if (sym) {
@@ -557,7 +755,7 @@
         } else {
           const src = shell.resolveNode(target, true);
           if (!src || src.node.type === 'dir') return { stdout: '', stderr: `ln: ${target}: hard link not allowed\n`, exitCode: 1 };
-          p.parent.children[p.name] = src.node; // shared object reference simulates shared inode!
+          p.parent.children[p.name] = src.node;
         }
         return { stdout: '', stderr: '', exitCode: 0 };
       }
@@ -574,6 +772,7 @@
         const target = pos[pos.length - 1];
         const r = shell.resolveNode(target, true);
         if (!r) return { stdout: '', stderr: `setfacl: ${target}: No such file or directory\n`, exitCode: 1 };
+        if (!shell.canWritePath(target).ok) return { stdout: '', stderr: `setfacl: ${target}: Operation not permitted\n`, exitCode: 1 };
         r.node.acl = r.node.acl || [];
         if (spec) r.node.acl.push(spec);
         return { stdout: '', stderr: '', exitCode: 0 };
@@ -585,15 +784,23 @@
         return { stdout: `${u} : ${info.groups.join(' ')}\n`, stderr: '', exitCode: 0 };
       }
       case 'useradd': {
-        const uname = pos[pos.length - 1];
+        if (shell.user !== 'root') return { stdout: '', stderr: 'useradd: Permission denied.\n', exitCode: 1 };
+        let shellPath = '/bin/bash';
+        const remaining = [];
+        for (let i = 0; i < args.length; i++) {
+          if (args[i] === '-s' && args[i + 1]) { shellPath = args[++i]; }
+          else if (!args[i].startsWith('-')) remaining.push(args[i]);
+        }
+        const uname = remaining[remaining.length - 1];
         if (!uname) return { stdout: '', stderr: 'useradd: missing username\n', exitCode: 2 };
         const uid = 1001 + Object.keys(shell.users).length;
         shell.users[uname] = { uid, gid: uid, groups: [uname] };
         const pNode = shell.resolveNode('/etc/passwd', true);
-        if (pNode) pNode.node.content += `${uname}:x:${uid}:${uid}::/home/${uname}:${args.includes('/usr/sbin/nologin') ? '/usr/sbin/nologin' : '/bin/bash'}\n`;
+        if (pNode) pNode.node.content += `${uname}:x:${uid}:${uid}::/home/${uname}:${shellPath}\n`;
         return { stdout: '', stderr: '', exitCode: 0 };
       }
       case 'usermod': {
+        if (shell.user !== 'root') return { stdout: '', stderr: 'usermod: Permission denied.\n', exitCode: 1 };
         const gIdx = args.indexOf('-aG');
         const uname = pos[pos.length - 1];
         if (gIdx !== -1 && args[gIdx + 1] && shell.users[uname]) {
@@ -603,14 +810,38 @@
         }
         return { stdout: '', stderr: '', exitCode: 0 };
       }
-      case 'sudo': {
-        if (args.length === 0) return { stdout: '', stderr: 'usage: sudo command...\n', exitCode: 1 };
-        if (args[0] === '-l') {
-          return { stdout: `User ${shell.user} may run the following commands on ${shell.host}:\n    (ALL : ALL) ALL\n`, stderr: '', exitCode: 0 };
+      case 'sudo':
+      case 'run0': {
+        if (args.length === 0) {
+          return cmd === 'run0'
+            ? { stdout: '[run0] systemd v259 SUID-free transient privilege elevation ready (pass a command).\n', stderr: '', exitCode: 0 }
+            : { stdout: '', stderr: 'usage: sudo command...\n', exitCode: 1 };
         }
+        if (cmd === 'sudo' && args[0] === '-l') {
+          return { stdout: `User ${shell.user} may run the following commands on ${shell.host} (sudo-rs 0.2.8):\n    (ALL : ALL) ALL\n`, stderr: '', exitCode: 0 };
+        }
+        let targetUser = 'root';
+        let idx = 0;
+        while (idx < args.length) {
+          if ((args[idx] === '-u' || args[idx] === '--user') && args[idx + 1]) {
+            targetUser = args[idx + 1];
+            idx += 2;
+          } else if (args[idx].startsWith('--user=')) {
+            targetUser = args[idx].slice(7);
+            idx++;
+          } else if (args[idx] === '-E' || args[idx] === '-n') {
+            idx++;
+          } else if (args[idx] === '--') {
+            idx++;
+            break;
+          } else {
+            break;
+          }
+        }
+        if (idx >= args.length) return { stdout: '', stderr: `${cmd}: missing command\n`, exitCode: 1 };
         const prevUser = shell.user;
-        shell.user = 'root';
-        const res = shell.executePipeline(args.join(' '));
+        shell.user = targetUser;
+        const res = shell.dispatch(args[idx], args.slice(idx + 1), stdin);
         shell.user = prevUser;
         return res;
       }
@@ -621,6 +852,10 @@
         const idx = shell.processes.findIndex((p) => p.pid === pid);
         if (idx === -1) return { stdout: '', stderr: `bash: kill: (${target}) - No such process\n`, exitCode: 1 };
         shell.processes.splice(idx, 1);
+        if (pid === 1120 && shell.openDeletedFiles.length > 0) {
+          shell.openDeletedFiles = [];
+          if (shell.mounts[1]) { shell.mounts[1].used = '1.2G'; shell.mounts[1].avail = '18.8G'; shell.mounts[1].pct = '6%'; }
+        }
         return { stdout: '', stderr: '', exitCode: 0 };
       }
       case 'pkill': {
@@ -631,10 +866,15 @@
       }
       case 'nice':
       case 'renice':
+      case 'ionice':
       case 'nohup': {
         if (cmd === 'nohup' && args.length > 0) return { stdout: `nohup: appending output to 'nohup.out'\n`, stderr: '', exitCode: 0 };
+        if (cmd === 'ionice') return { stdout: 'best-effort: prio 4 (I/O scheduling class updated)\n', stderr: '', exitCode: 0 };
         return { stdout: `${cmd}: priority adjusted successfully\n`, stderr: '', exitCode: 0 };
       }
+      case 'jobs': return { stdout: '[1]+  Running                 sleep 120 &\n', stderr: '', exitCode: 0 };
+      case 'bg':
+      case 'fg': return { stdout: `sleep 120 (${cmd === 'bg' ? 'resumed in background' : 'brought to foreground'})\n`, stderr: '', exitCode: 0 };
       case 'top': {
         const lines = [
           'top - 00:45:00 up 4:07,  1 user,  load average: 1.42, 0.98, 0.74',
@@ -649,6 +889,8 @@
         const sub = pos[0] || 'list-units';
         const unit = pos[1];
         if (sub === 'daemon-reload') return { stdout: '', stderr: '', exitCode: 0 };
+        if (sub === 'soft-reboot') return { stdout: '[systemd] Soft-rebooting userspace in 1.8s (kernel 6.8.0-45-generic stays live)...\n', stderr: '', exitCode: 0 };
+        if (sub === '--failed' || flags.has('failed')) return { stdout: '0 loaded units listed.\n', stderr: '', exitCode: 0 };
         if (sub === 'list-units' || sub === 'list-timers') {
           const rows = Object.entries(shell.services)
             .filter(([k]) => sub === 'list-timers' ? k.endsWith('.timer') : true)
@@ -669,7 +911,16 @@
           }
         }
         const svc = shell.services[unit];
-        if (sub === 'start' || sub === 'restart') { svc.active = 'active'; svc.sub = 'running'; return { stdout: '', stderr: '', exitCode: 0 }; }
+        if (sub === 'start' || sub === 'restart' || sub === 'reload') {
+          svc.active = 'active';
+          svc.sub = 'running';
+          svc.restarted = true;
+          if (unit === 'aegis-api.service' && sub !== 'start') {
+            shell.openDeletedFiles = [];
+            if (shell.mounts[1]) { shell.mounts[1].used = '1.2G'; shell.mounts[1].avail = '18.8G'; shell.mounts[1].pct = '6%'; }
+          }
+          return { stdout: '', stderr: '', exitCode: 0 };
+        }
         if (sub === 'stop') { svc.active = 'inactive'; svc.sub = 'dead'; return { stdout: '', stderr: '', exitCode: 0 }; }
         if (sub === 'enable') {
           svc.enabled = 'enabled';
@@ -694,12 +945,76 @@
       case 'journalctl': {
         let uFilter = null;
         let pFilter = null;
+        let outFmt = 'short';
         for (let i = 0; i < args.length; i++) {
           if (args[i] === '-u' && args[i + 1]) uFilter = args[++i].replace('.service', '');
           else if (args[i] === '-p' && args[i + 1]) pFilter = args[++i];
+          else if (args[i] === '-o' && args[i + 1]) outFmt = args[++i];
         }
         const rows = shell.journal.filter((j) => (!uFilter || j.unit === uFilter) && (!pFilter || j.prio === pFilter));
+        if (outFmt === 'json' || outFmt === 'json-pretty') {
+          const space = outFmt === 'json-pretty' ? 2 : 0;
+          const jsonLines = rows.map((r) => JSON.stringify({
+            __REALTIME_TIMESTAMP: '1765958412000000',
+            _HOSTNAME: shell.host,
+            SYSLOG_IDENTIFIER: r.unit,
+            PRIORITY: r.prio,
+            MESSAGE: r.msg
+          }, null, space));
+          return { stdout: jsonLines.join('\n') + '\n', stderr: '', exitCode: 0 };
+        }
         return { stdout: rows.map((r) => `Nov 15 00:40:12 ${shell.host} ${r.unit}[${shell.pid}]: [${r.prio.toUpperCase()}] ${r.msg}`).join('\n') + '\n', stderr: '', exitCode: 0 };
+      }
+      case 'systemd-analyze': {
+        const sub = pos[0] || 'time';
+        if (sub === 'security') {
+          const targetUnit = pos[1] || 'aegis-api.service';
+          const uf = shell.resolveNode(`/etc/systemd/system/${targetUnit}`, true);
+          const hardened = uf && uf.node.content.includes('ProtectSystem=strict');
+          return {
+            stdout: hardened
+              ? `→ Overall exposure level for ${targetUnit}: 1.8 SAFE 🟢 (ProtectSystem=strict, DynamicUser/Capabilities active)\n`
+              : `→ Overall exposure level for ${targetUnit}: 6.4 MEDIUM 🟡 (add ProtectSystem=strict, PrivateTmp=yes, DynamicUser=yes)\n`,
+            stderr: '',
+            exitCode: 0
+          };
+        }
+        if (sub === 'blame') {
+          return { stdout: '1.240s cloud-init.service\n0.412s systemd-networkd-wait-online.service\n0.185s aegis-api.service\n', stderr: '', exitCode: 0 };
+        }
+        return { stdout: 'Startup finished in 1.120s (firmware) + 0.840s (loader) + 1.410s (kernel) + 2.310s (userspace) = 5.680s\n', stderr: '', exitCode: 0 };
+      }
+      case 'systemd-run': {
+        return { stdout: 'Running timer as unit: run-u42.timer\nWill run service as unit: run-u42.service\n', stderr: '', exitCode: 0 };
+      }
+      case 'systemd-cryptenroll': {
+        return { stdout: 'New TPM2 token enrolled as key slot 1 on LUKS2 volume (PCR 7+11 bound).\n', stderr: '', exitCode: 0 };
+      }
+      case 'coredumpctl': {
+        const sub = pos[0] || 'list';
+        if (sub === 'info') {
+          return {
+            stdout: '           PID: 4912 (aegis-worker)\n        Signal: 11 (SEGV)\n     Executable: /usr/local/bin/aegis-worker\n       Storage: /var/lib/systemd/coredump/core.aegis-worker.zst\n       Message: Stack trace of thread 4912:\n                #0  0x000055a1f2 parse_telemetry_batch (aegis-worker + 0x14f2)\n                #1  0x000055a110 main (aegis-worker + 0x1110)\n',
+            stderr: '',
+            exitCode: 0
+          };
+        }
+        return {
+          stdout: 'TIME                         PID  UID  GID SIG     COREFILE PRESENT EXE\nThu 2026-12-17 00:12:04 CST 4912  990  990 SIGSEGV present          /usr/local/bin/aegis-worker\n',
+          stderr: '',
+          exitCode: 0
+        };
+      }
+      case 'bootc': {
+        const sub = pos[0] || 'status';
+        if (sub === 'upgrade' || sub === 'switch') {
+          return { stdout: `Staging bootable OCI OS image ${pos[1] || 'quay.io/aegis/rhel10-bootc:2027.1'} -> queued for next soft-reboot/reboot.\n`, stderr: '', exitCode: 0 };
+        }
+        return {
+          stdout: '● Booted image: quay.io/aegis/rhel10-bootc:2027.0\n  Digest: sha256:9f84c2e1b8a04d1f...\n  Rollback image: quay.io/aegis/rhel10-bootc:2026.12\n',
+          stderr: '',
+          exitCode: 0
+        };
       }
       case 'crontab': {
         if (flags.has('l')) return { stdout: shell.cronJobs.join('\n') + '\n', stderr: '', exitCode: 0 };
@@ -720,11 +1035,46 @@
         };
       }
       case 'apt':
+      case 'apt-get':
       case 'apt-cache':
-      case 'dpkg': {
+      case 'apt-mark':
+      case 'dpkg':
+      case 'dnf':
+      case 'yum':
+      case 'rpm': {
         const sub = pos[0];
         if (cmd === 'dpkg' && (flags.has('l') || sub === '-l')) {
           return { stdout: Object.entries(shell.packages).map(([k, v]) => `ii  ${k.padEnd(16)} ${v.padEnd(20)} amd64`).join('\n') + '\n', stderr: '', exitCode: 0 };
+        }
+        if (cmd === 'rpm') {
+          if (flags.has('q') && flags.has('a')) {
+            return { stdout: Object.entries(shell.packages).map(([k, v]) => `${k}-${v}.el10.x86_64`).join('\n') + '\n', stderr: '', exitCode: 0 };
+          }
+          if (flags.has('q') && flags.has('f') && pos[0]) {
+            return { stdout: `coreutils-9.5-4.el10.x86_64 (${pos[0]})\n`, stderr: '', exitCode: 0 };
+          }
+          return { stdout: Object.entries(shell.packages).map(([k, v]) => `${k}-${v}.el10.x86_64`).join('\n') + '\n', stderr: '', exitCode: 0 };
+        }
+        if (cmd === 'apt-mark') {
+          shell.heldPackages = shell.heldPackages || [];
+          if (sub === 'hold' && pos[1]) {
+            if (!shell.heldPackages.includes(pos[1])) shell.heldPackages.push(pos[1]);
+            return { stdout: `${pos[1]} set on hold.\n`, stderr: '', exitCode: 0 };
+          }
+          if (sub === 'showhold') {
+            return { stdout: shell.heldPackages.length ? shell.heldPackages.join('\n') + '\n' : '', stderr: '', exitCode: 0 };
+          }
+          return { stdout: '', stderr: '', exitCode: 0 };
+        }
+        if (cmd === 'dnf' || cmd === 'yum') {
+          if (sub === 'install' && pos[1]) {
+            shell.packages[pos[1]] = '1.0.0-1.el10';
+            return { stdout: `Installed:\n  ${pos[1]}-1.0.0-1.el10.x86_64\nComplete!\n`, stderr: '', exitCode: 0 };
+          }
+          if (sub === 'check-update') {
+            return { stdout: 'Last metadata expiration check: 0:04:12 ago. All packages up to date (RHEL/Rocky 10).\n', stderr: '', exitCode: 0 };
+          }
+          return { stdout: `Installed RPM packages: ${Object.keys(shell.packages).join(', ')}\n`, stderr: '', exitCode: 0 };
         }
         if (sub === 'update') return { stdout: 'Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease\nReading package lists... Done\n', stderr: '', exitCode: 0 };
         if (sub === 'install' && pos[1]) {
@@ -737,29 +1087,59 @@
         return { stdout: `Installed packages: ${Object.keys(shell.packages).join(', ')}\n`, stderr: '', exitCode: 0 };
       }
       case 'tar': {
-        const flagChars = args.filter((a) => a.startsWith('-')).join('');
-        if (flagChars.includes('c')) {
-          const outArc = pos[0];
-          const src = pos[1];
+        let mode = null;
+        let archiveFile = null;
+        let changeDir = '.';
+        const remaining = [];
+        for (let i = 0; i < args.length; i++) {
+          const a = args[i];
+          if (a === '--create') mode = 'c';
+          else if (a === '--list') mode = 't';
+          else if (a === '--extract' || a === '--get') mode = 'x';
+          else if (a === '--zstd' || a === '--gzip' || a === '--xz') { /* compression flag */ }
+          else if (a === '-C' && args[i + 1]) { changeDir = args[++i]; }
+          else if (a === '-f' && args[i + 1]) { archiveFile = args[++i]; }
+          else if (a.startsWith('-') && !a.startsWith('--')) {
+            const fl = a.slice(1);
+            if (fl.includes('c')) mode = 'c';
+            else if (fl.includes('x')) mode = 'x';
+            else if (fl.includes('t')) mode = 't';
+            if (fl.includes('f') && args[i + 1] && !args[i + 1].startsWith('-')) {
+              archiveFile = args[++i];
+            }
+          } else if (i === 0 && /^[ctx][vzfJ]*$/.test(a)) {
+            if (a.includes('c')) mode = 'c';
+            else if (a.includes('x')) mode = 'x';
+            else if (a.includes('t')) mode = 't';
+            if (a.includes('f') && args[i + 1]) archiveFile = args[++i];
+          } else {
+            remaining.push(a);
+          }
+        }
+        if (!archiveFile && remaining.length > 0) {
+          archiveFile = remaining.shift();
+        }
+        if (mode === 'c') {
+          const src = remaining[0];
           const srcRes = src ? shell.resolveNode(src, true) : null;
-          if (!outArc || !srcRes) return { stdout: '', stderr: 'tar: invalid archive arguments\n', exitCode: 2 };
+          if (!archiveFile || !srcRes) return { stdout: '', stderr: 'tar: invalid archive arguments\n', exitCode: 2 };
           const manifest = JSON.stringify({ root: srcRes.name, node: srcRes.node });
-          shell.writeFile(outArc, `TARGZ::${manifest}`, false);
+          const w = shell.writeFile(archiveFile, `TARGZ::${manifest}`, false);
+          if (w.error) return { stdout: '', stderr: `tar: ${w.error}\n`, exitCode: 2 };
           return { stdout: '', stderr: '', exitCode: 0 };
         }
-        if (flagChars.includes('t') && pos[0]) {
-          const r = shell.resolveNode(pos[0], true);
-          if (!r) return { stdout: '', stderr: `tar: ${pos[0]}: Cannot open\n`, exitCode: 2 };
-          return { stdout: `${pos[0]} contents verified (valid archive)\n`, stderr: '', exitCode: 0 };
+        if (mode === 't' && archiveFile) {
+          const r = shell.resolveNode(archiveFile, true);
+          if (!r) return { stdout: '', stderr: `tar: ${archiveFile}: Cannot open\n`, exitCode: 2 };
+          return { stdout: `${archiveFile} contents verified (valid archive)\n`, stderr: '', exitCode: 0 };
         }
-        if (flagChars.includes('x') && pos[0]) {
-          const r = shell.resolveNode(pos[0], true);
-          if (!r) return { stdout: '', stderr: `tar: ${pos[0]}: Cannot open\n`, exitCode: 2 };
+        if (mode === 'x' && archiveFile) {
+          const r = shell.resolveNode(archiveFile, true);
+          if (!r) return { stdout: '', stderr: `tar: ${archiveFile}: Cannot open\n`, exitCode: 2 };
+          if (!shell.canWritePath(changeDir).ok) return { stdout: '', stderr: `tar: ${changeDir}: Permission denied\n`, exitCode: 2 };
           if (r.node.content.startsWith('TARGZ::')) {
             const parsed = JSON.parse(r.node.content.slice(7));
-            const cIdx = args.indexOf('-C');
-            const destDir = cIdx !== -1 && args[cIdx + 1] ? args[cIdx + 1] : '.';
-            const dRes = shell.resolveNode(destDir, true);
+            const dRes = shell.resolveNode(changeDir, true);
             if (dRes && dRes.node.type === 'dir') dRes.node.children[parsed.root] = parsed.node;
           }
           return { stdout: '', stderr: '', exitCode: 0 };
@@ -791,11 +1171,63 @@
         return { stdout: `4.0K\t${target}\n`, stderr: '', exitCode: 0 };
       }
       case 'lsblk': {
+        if (flags.has('J') || flags.has('json')) {
+          return {
+            stdout: JSON.stringify({
+              blockdevices: [
+                { name: 'vda', size: '60G', type: 'disk', children: [
+                  { name: 'vda1', size: '1G', type: 'part', mountpoints: ['/boot'] },
+                  { name: 'vda2', size: '59G', type: 'part', children: [
+                    { name: 'vg0-root', size: '30G', type: 'lvm', mountpoints: ['/'] },
+                    { name: 'vg0-aegis_data', size: '20G', type: 'lvm', mountpoints: ['/var/lib/aegis'] }
+                  ]}
+                ]}
+              ]
+            }, null, 2) + '\n',
+            stderr: '',
+            exitCode: 0
+          };
+        }
         return {
           stdout: 'NAME               MAJ:MIN RM  SIZE RO TYPE MOUNTPOINTS\nvda                252:0    0   60G  0 disk \n├─vda1             252:1    0    1G  0 part /boot\n└─vda2             252:2    0   59G  0 part \n  ├─vg0-root       253:0    0   30G  0 lvm  /\n  └─vg0-aegis_data 253:1    0   20G  0 lvm  /var/lib/aegis\n',
           stderr: '',
           exitCode: 0
         };
+      }
+      case 'truncate': {
+        const target = pos[pos.length - 1];
+        if (!target) return { stdout: '', stderr: 'truncate: missing file operand\n', exitCode: 1 };
+        if (target === '/proc/1120/fd/7') {
+          if (shell.user !== 'root') return { stdout: '', stderr: 'truncate: cannot open \'/proc/1120/fd/7\' for writing: Permission denied\n', exitCode: 1 };
+          shell.openDeletedFiles = [];
+          if (shell.mounts[1]) { shell.mounts[1].used = '1.2G'; shell.mounts[1].avail = '18.8G'; shell.mounts[1].pct = '6%'; }
+          const fdNode = shell.resolveNode('/proc/1120/fd/7', true);
+          if (fdNode) fdNode.node.content = '';
+          return { stdout: '', stderr: '', exitCode: 0 };
+        }
+        const w = shell.writeFile(target, '', false);
+        if (w.error) return { stdout: '', stderr: `truncate: ${w.error}\n`, exitCode: 1 };
+        return { stdout: '', stderr: '', exitCode: 0 };
+      }
+      case 'lvcreate': {
+        const nIdx = args.indexOf('-n');
+        const snapName = nIdx !== -1 && args[nIdx + 1] ? args[nIdx + 1] : 'snap_aegis';
+        shell.lvs.push({ lv: snapName, vg: 'vg0', attr: 'swi-a-s---', size: '2.00g' });
+        return { stdout: `  Logical volume "${snapName}" created.\n`, stderr: '', exitCode: 0 };
+      }
+      case 'mdadm': {
+        return { stdout: '/dev/md0:\n           Raid Level : raid1\n        Active Devices : 2\n                 State : clean\n    Number   Major   Minor   RaidDevice State\n       0     259        1        0      active sync   /dev/nvme0n1p1\n       1     259        2        1      active sync   /dev/nvme1n1p1\n', stderr: '', exitCode: 0 };
+      }
+      case 'parted':
+      case 'sfdisk':
+      case 'fdisk': {
+        return { stdout: 'Disk /dev/vda: 60 GiB, Disklabel type: gpt\nDevice     Start       End   Sectors Size Type\n/dev/vda1   2048   2099199   2097152   1G EFI System\n/dev/vda2 2099200 125829086 123729887  59G Linux LVM\n', stderr: '', exitCode: 0 };
+      }
+      case 'swapon': {
+        return { stdout: 'NAME       TYPE      SIZE USED PRIO\n/dev/zram0 partition   2G   0B  100\n', stderr: '', exitCode: 0 };
+      }
+      case 'zramctl': {
+        return { stdout: 'NAME       ALGORITHM DISKSIZE DATA COMPR TOTAL STREAMS MOUNTPOINT\n/dev/zram0 zstd            2G   0B    0B    0B       4 [SWAP]\n', stderr: '', exitCode: 0 };
       }
       case 'mount': {
         if (pos.length === 0) return { stdout: shell.mounts.map((m) => `${m.dev} on ${m.target} type ${m.fs} (rw,relatime)`).join('\n') + '\n', stderr: '', exitCode: 0 };
@@ -860,6 +1292,19 @@
       case 'udevadm': return { stdout: 'DEVPATH=/devices/pci0000:00/0000:00:03.0/net/eth0\nSUBSYSTEM=net\nID_NET_DRIVER=virtio_net\n', stderr: '', exitCode: 0 };
       case 'ip': {
         const sub = pos[0] || 'addr';
+        if (flags.has('j') || flags.has('json')) {
+          if (sub.startsWith('r')) {
+            return { stdout: JSON.stringify([{ dst: 'default', gateway: '10.20.0.1', dev: 'eth0', prefsrc: '10.20.0.45' }, { dst: '10.20.0.0/24', dev: 'eth0', prefsrc: '10.20.0.45' }]) + '\n', stderr: '', exitCode: 0 };
+          }
+          return {
+            stdout: JSON.stringify([
+              { ifindex: 1, ifname: 'lo', operstate: 'UNKNOWN', addr_info: [{ family: 'inet', local: '127.0.0.1', prefixlen: 8 }] },
+              { ifindex: 2, ifname: 'eth0', operstate: 'UP', addr_info: [{ family: 'inet', local: '10.20.0.45', prefixlen: 24 }] }
+            ]) + '\n',
+            stderr: '',
+            exitCode: 0
+          };
+        }
         if (sub.startsWith('r')) {
           return { stdout: 'default via 10.20.0.1 dev eth0 proto dhcp src 10.20.0.45 metric 100\n10.20.0.0/24 dev eth0 proto kernel scope link src 10.20.0.45\n', stderr: '', exitCode: 0 };
         }
@@ -870,11 +1315,42 @@
         };
       }
       case 'ss': {
+        if (flags.has('s')) {
+          return { stdout: 'Total: 148\nTCP:   24 (estab 14, closed 6, orphaned 0, timewait 5)\n', stderr: '', exitCode: 0 };
+        }
+        if (flags.has('a') && !flags.has('l')) {
+          return {
+            stdout: 'State      Recv-Q Send-Q Local Address:Port  Peer Address:Port\nLISTEN     0      128          0.0.0.0:22         0.0.0.0:*\nLISTEN     0      511          0.0.0.0:443        0.0.0.0:*\nLISTEN     0      128        127.0.0.1:8443       0.0.0.0:*\nESTAB      0      0         10.20.0.45:22      10.20.0.14:54122\nTIME-WAIT  0      0         10.20.0.45:443     10.20.0.88:49210\nCLOSE-WAIT 1      0          127.0.0.1:8443     127.0.0.1:38812\n',
+            stderr: '',
+            exitCode: 0
+          };
+        }
         return {
           stdout: 'Netid State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process\ntcp   LISTEN 0      128          0.0.0.0:22         0.0.0.0:*     users:(("sshd",pid=902,fd=3))\ntcp   LISTEN 0      511          0.0.0.0:443        0.0.0.0:*     users:(("nginx",pid=1205,fd=6))\ntcp   LISTEN 0      128        127.0.0.1:8443       0.0.0.0:*     users:(("aegis-api",pid=1120,fd=8))\n',
           stderr: '',
           exitCode: 0
         };
+      }
+      case 'nmcli': {
+        return { stdout: 'DEVICE  TYPE      STATE                   CONNECTION\neth0    ethernet  connected               System eth0\nwg0     wireguard connected (externally)  wg0\nlo      loopback  connected (externally)  lo\n', stderr: '', exitCode: 0 };
+      }
+      case 'netplan': {
+        return { stdout: 'Online state: online\n● 2: eth0 ethernet UP (networkd: eth0)\n     Addresses: 10.20.0.45/24\n     Routes: default via 10.20.0.1 (dhcp)\n', stderr: '', exitCode: 0 };
+      }
+      case 'sshd': {
+        if (flags.has('t')) return { stdout: '', stderr: '', exitCode: 0 };
+        if (flags.has('T')) {
+          return { stdout: 'permitrootlogin no\npasswordauthentication no\npubkeyauthentication yes\nkexalgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256\n', stderr: '', exitCode: 0 };
+        }
+        return { stdout: '', stderr: '', exitCode: 0 };
+      }
+      case 'certbot': {
+        return { stdout: 'Found the following certs:\n  Certificate Name: aegis.internal\n    Domains: aegis.internal ingest.aegisops.internal\n    Expiry Date: 2027-03-15 00:00:00+00:00 (VALID: 88 days)\n', stderr: '', exitCode: 0 };
+      }
+      case 'update-ca-certificates':
+      case 'update-ca-trust': {
+        if (shell.user !== 'root') return { stdout: '', stderr: `${cmd}: Permission denied\n`, exitCode: 1 };
+        return { stdout: 'Updating certificates in /etc/ssl/certs...\n1 added, 0 removed; done.\n', stderr: '', exitCode: 0 };
       }
       case 'ping': {
         const host = pos[pos.length - 1] || '127.0.0.1';
@@ -904,10 +1380,23 @@
         return { stdout: `[${cmd}] Simulated encrypted transfer/session completed cleanly (0 errors).\n`, stderr: '', exitCode: 0 };
       }
       case 'nft': {
+        if (shell.user !== 'root') return { stdout: '', stderr: 'nft: Operation not permitted (you must be root)\n', exitCode: 1 };
+        const fIdx = args.indexOf('-f');
+        if (fIdx !== -1 && args[fIdx + 1]) {
+          const cf = shell.resolveNode(args[fIdx + 1], true);
+          if (!cf || cf.node.type !== 'file') return { stdout: '', stderr: `nft: File not found: ${args[fIdx + 1]}\n`, exitCode: 1 };
+          if (!flags.has('c')) {
+            shell.nftRules = splitLinesKeep(cf.node.content);
+          }
+          return { stdout: '', stderr: '', exitCode: 0 };
+        }
         if (args.join(' ').includes('list ruleset')) {
+          if (flags.has('j')) {
+            return { stdout: JSON.stringify({ nftables: shell.nftRules }) + '\n', stderr: '', exitCode: 0 };
+          }
           return { stdout: shell.nftRules.join('\n') + '\n', stderr: '', exitCode: 0 };
         }
-        shell.nftRules.push(`# added: ${args.join(' ')}`);
+        shell.nftRules.push(`  # rule: ${args.join(' ')}`);
         return { stdout: '', stderr: '', exitCode: 0 };
       }
       case 'ufw': {
@@ -937,6 +1426,9 @@
       }
       case 'bash':
       case 'sh': {
+        if (args[0] === '-c' && args[1]) {
+          return shell.execute(args[1]);
+        }
         if (!pos[0]) return { stdout: '', stderr: '', exitCode: 0 };
         const r = shell.resolveNode(pos[0], true);
         if (!r || r.node.type !== 'file') return { stdout: '', stderr: `${cmd}: ${pos[0]}: No such file or directory\n`, exitCode: 127 };
@@ -1059,6 +1551,51 @@
     }
   }
 
+  function mountVimDrill(container) {
+    if (!container || !global.LinuxLab) return;
+    const drillFs = () => {
+      const root = global.LinuxLab.buildDefaultFS();
+      const home = root.children.home.children['android-dev'];
+      home.children['gateway.conf'] = global.LinuxLab.vfsFile(
+        '# Aegis Edge Gateway\nupstream_host=staging.local\nlog_mode=debug\nobsolete_flag=true\n',
+        'android-dev', 'android-dev'
+      );
+      return root;
+    };
+    const wrap = document.createElement('div');
+    wrap.className = 'card';
+    wrap.style.borderColor = 'rgba(56, 189, 248, 0.4)';
+    wrap.innerHTML = `
+      <div class="badge-row" style="margin-bottom:0.5rem;">
+        <span class="badge badge-cyan">Interactive Vim Modal Drill</span>
+        <span class="badge badge-muted">Normal / Insert / :Command Modes</span>
+      </div>
+      <h3 style="margin:0 0 0.4rem;">Practice Modal Vim Directly in Your Browser</h3>
+      <p style="color:var(--text-secondary); font-size:0.9rem; margin:0 0 0.75rem;">
+        Click <strong>Open ~/gateway.conf in Vim</strong> below (or type <code>vim ~/gateway.conf</code>). Try: <kbd>/</kbd><code>staging</code> to search, <kbd>:</kbd><code>%s/staging.local/prod.aegis.internal/g</code> to replace, <kbd>dd</kbd> on <code>obsolete_flag</code>, <kbd>u</kbd> to undo, and <kbd>:</kbd><code>wq</code> to save &amp; exit!
+      </p>
+      <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.75rem;">
+        <button type="button" class="btn btn-sm btn-primary" data-drill="open-vim">Open ~/gateway.conf in Vim</button>
+        <button type="button" class="btn btn-sm" data-drill="open-nano">Open in Nano</button>
+        <button type="button" class="btn btn-sm" data-drill="cat-file">cat ~/gateway.conf</button>
+      </div>
+      <div data-drill="term"></div>
+    `;
+    container.innerHTML = '';
+    container.appendChild(wrap);
+    const term = global.LinuxLab.mountTerminal(wrap.querySelector('[data-drill="term"]'), {
+      title: 'vim-drill: android-dev@linux-lab-01',
+      fsFactory: drillFs,
+      banner: 'Interactive Modal Editor Ready — Click "Open ~/gateway.conf in Vim" or type "vim ~/gateway.conf".'
+    });
+    wrap.querySelector('[data-drill="open-vim"]').addEventListener('click', () => term.run('vim ~/gateway.conf'));
+    wrap.querySelector('[data-drill="open-nano"]').addEventListener('click', () => term.run('nano ~/gateway.conf'));
+    wrap.querySelector('[data-drill="cat-file"]').addEventListener('click', () => term.run('cat ~/gateway.conf'));
+  }
+
   global.LinuxLabExtInit = initShellState;
   global.LinuxLabExtDispatch = extDispatch;
+  if (global.LinuxLab) {
+    global.LinuxLab.mountVimDrill = mountVimDrill;
+  }
 })(window);

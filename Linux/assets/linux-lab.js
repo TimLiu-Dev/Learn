@@ -12,6 +12,14 @@
      1. Progress Persistence (localStorage)
      ------------------------------------------------------------------------ */
   const ProgressStore = {
+    _quizKeyMap: {},
+    registerQuizKeys(lessonId, quizSpecs) {
+      const map = {};
+      (quizSpecs || []).forEach((q) => {
+        if (q && q.id !== undefined) map[q.id] = q.correctIndex;
+      });
+      this._quizKeyMap[lessonId] = map;
+    },
     load() {
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
@@ -32,13 +40,16 @@
     getLesson(lessonId) {
       const data = this.load();
       if (!data.lessons[lessonId]) {
-        data.lessons[lessonId] = { labsPassed: [], quizAnswers: {}, completed: false };
+        data.lessons[lessonId] = { labsPassed: [], quizAnswers: {}, quizChoices: {}, quizCorrectCount: 0, completed: false };
+      }
+      if (!data.lessons[lessonId].quizChoices) {
+        data.lessons[lessonId].quizChoices = Object.assign({}, data.lessons[lessonId].quizAnswers || {});
       }
       return data.lessons[lessonId];
     },
     markLabPassed(lessonId, labId) {
       const data = this.load();
-      const lesson = data.lessons[lessonId] || { labsPassed: [], quizAnswers: {}, completed: false };
+      const lesson = data.lessons[lessonId] || { labsPassed: [], quizAnswers: {}, quizChoices: {}, quizCorrectCount: 0, completed: false };
       if (!lesson.labsPassed.includes(labId)) {
         lesson.labsPassed.push(labId);
       }
@@ -46,17 +57,31 @@
       this.save(data);
       return lesson;
     },
-    recordQuizAnswer(lessonId, qId, optionIndex) {
+    recordQuizAnswer(lessonId, qId, optionIndex, isCorrect) {
       const data = this.load();
-      const lesson = data.lessons[lessonId] || { labsPassed: [], quizAnswers: {}, completed: false };
-      lesson.quizAnswers[qId] = optionIndex;
+      const lesson = data.lessons[lessonId] || { labsPassed: [], quizAnswers: {}, quizChoices: {}, quizCorrectCount: 0, completed: false };
+      lesson.quizChoices = lesson.quizChoices || {};
+      lesson.quizAnswers = lesson.quizAnswers || {};
+      lesson.quizChoices[qId] = optionIndex;
+
+      const keyMap = this._quizKeyMap[lessonId];
+      const correct = (keyMap && keyMap[qId] !== undefined)
+        ? optionIndex === keyMap[qId]
+        : Boolean(isCorrect);
+
+      if (correct) {
+        lesson.quizAnswers[qId] = optionIndex;
+      } else {
+        delete lesson.quizAnswers[qId];
+      }
+      lesson.quizCorrectCount = Object.keys(lesson.quizAnswers).length;
       data.lessons[lessonId] = lesson;
       this.save(data);
       return lesson;
     },
     setLessonCompleted(lessonId, completed) {
       const data = this.load();
-      const lesson = data.lessons[lessonId] || { labsPassed: [], quizAnswers: {}, completed: false };
+      const lesson = data.lessons[lessonId] || { labsPassed: [], quizAnswers: {}, quizChoices: {}, quizCorrectCount: 0, completed: false };
       lesson.completed = Boolean(completed);
       data.lessons[lessonId] = lesson;
       this.save(data);
@@ -133,6 +158,10 @@
         ),
         shells: f('/bin/sh\n/bin/bash\n/usr/bin/bash\n/bin/rbash\n'),
         fstab: f('# /etc/fstab: static file system information.\nUUID=a1b2c3d4-01 / ext4 defaults,errors=remount-ro 0 1\n'),
+        systemd: d({
+          system: d({})
+        }),
+        'sysctl.d': d({}),
         'app-server': d({
           'app.conf': f(
             '# Production API Gateway Config\nservice_name=build-telemetry-api\nbind_address=127.0.0.1\nlisten_port=8443\nworkers=4\nlog_level=info\n'
@@ -184,7 +213,18 @@
         version: f('Linux version 6.8.0-45-generic (buildd@lcy02-amd64-044) (x86_64-linux-gnu-gcc-13 (Ubuntu 13.2.0-23ubuntu4) 13.2.0)\n'),
         cpuinfo: f('processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz\ncpu cores\t: 4\n'),
         meminfo: f('MemTotal:        8192000 kB\nMemFree:         1420312 kB\nMemAvailable:    4850200 kB\nBuffers:          312000 kB\nCached:          3117888 kB\nSwapTotal:       2097152 kB\nSwapFree:        2097152 kB\n'),
-        uptime: f('14820.42 58102.11\n')
+        uptime: f('14820.42 58102.11\n'),
+        mdstat: f('Personalities : [raid1] [raid10]\nmd0 : active raid1 nvme1n1p1[1] nvme0n1p1[0]\n      20955136 blocks super 1.2 [2/2] [UU]\nunused devices: <none>\n'),
+        pressure: d({
+          cpu: f('some avg10=1.42 avg60=0.88 avg300=0.61 total=1842100\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'),
+          memory: f('some avg10=4.15 avg60=2.10 avg300=0.95 total=4910200\nfull avg10=0.82 avg60=0.31 avg300=0.10 total=912400\n'),
+          io: f('some avg10=2.30 avg60=1.12 avg300=0.54 total=2819400\nfull avg10=0.45 avg60=0.18 avg300=0.07 total=541200\n')
+        }),
+        '1120': d({
+          fd: d({
+            '7': f('[deleted open file /var/log/aegis/debug.log - 18432000000 bytes]\n', 'aegis', 'aegis')
+          })
+        })
       }),
       root: d({}, 'root', 'root', 'drwx------'),
       run: d({
@@ -246,6 +286,14 @@
             ),
             'access.log': f(
               '10.20.0.14 - - [15/Nov/2026:00:01:02 +0000] "GET /healthz HTTP/1.1" 200 15\n'
+            )
+          }),
+          aegis: d({
+            'telemetry.jsonl': f(
+              '{"ts":"2026-12-17T00:01:02Z","service":"aegis-api","status":200,"latency_ms":14,"device":"Pixel-9"}\n' +
+              '{"ts":"2026-12-17T00:01:05Z","service":"aegis-api","status":503,"latency_ms":420,"device":"Galaxy-S26"}\n' +
+              '{"ts":"2026-12-17T00:01:09Z","service":"auth-proxy","status":500,"latency_ms":310,"device":"Pixel-9"}\n' +
+              '{"ts":"2026-12-17T00:01:12Z","service":"aegis-api","status":200,"latency_ms":19,"device":"OnePlus-13"}\n'
             )
           })
         })
@@ -432,7 +480,36 @@
       return { parent: pRes.node, parentPath: pRes.path, name, fullPath: abs };
     }
 
+    canWritePath(rawPath) {
+      if (this.user === 'root') return { ok: true };
+      const abs = this.normalizePath(rawPath);
+      if (abs === '/dev/null' || abs === '/dev/zero') return { ok: true };
+      if (abs === '/proc' || abs.startsWith('/proc/') || abs === '/sys' || abs.startsWith('/sys/')) {
+        return { ok: false };
+      }
+      const existing = this.resolveNode(abs, false);
+      if (abs === this.home || abs.startsWith(this.home + '/')) {
+        if (existing && existing.node.owner === 'root') return { ok: false };
+        return { ok: true };
+      }
+      if (existing) {
+        const writable = existing.node.owner === this.user || Boolean(existing.node.mode && existing.node.mode[8] === 'w');
+        return { ok: writable };
+      }
+      const p = this.resolveParent(abs);
+      if (!p) return { ok: true };
+      const parentWritable = p.parent.owner === this.user || Boolean(p.parent.mode && p.parent.mode[8] === 'w');
+      return { ok: parentWritable };
+    }
+
     writeFile(rawPath, content, append) {
+      const perm = this.canWritePath(rawPath);
+      if (!perm.ok) {
+        return {
+          error: `${rawPath}: Permission denied (redirection '>' runs as '${this.user}'; pipe to 'sudo tee ${append ? '-a ' : ''}${rawPath}' instead)`,
+          permDenied: true
+        };
+      }
       const existing = this.resolveNode(rawPath, true);
       if (existing) {
         if (existing.node.type === 'dir') return { error: `Is a directory: ${rawPath}` };
@@ -520,6 +597,26 @@
         });
     }
 
+    stripComments(line) {
+      let quote = null;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (quote) {
+          if (ch === quote) quote = null;
+          else if (quote === '"' && ch === '\\' && i + 1 < line.length) i++;
+        } else {
+          if (ch === "'" || ch === '"') {
+            quote = ch;
+          } else if (ch === '\\' && i + 1 < line.length) {
+            i++;
+          } else if (ch === '#' && (i === 0 || /[\s|;&()]/.test(line[i - 1]))) {
+            return line.slice(0, i).trimEnd();
+          }
+        }
+      }
+      return line;
+    }
+
     tokenizeSegment(seg) {
       const tokens = [];
       let cur = '';
@@ -548,19 +645,33 @@
               cur = '';
               hadQuotes = false;
             }
-          } else if (ch === '>' && cur === '2' && !hadQuotes) {
-            if (seg.startsWith('>&1', i)) {
-              tokens.push({ value: '2>&1', quoted: false });
-              cur = '';
+          } else if (ch === '>' && (cur === '2' || cur === '1') && !hadQuotes) {
+            const fdNum = cur;
+            cur = '';
+            if (seg.startsWith('>&1', i) && fdNum === '2') {
+              tokens.push({ value: '2>&1', op: true });
+              i += 2;
+            } else if (seg.startsWith('>&2', i) && fdNum === '1') {
+              tokens.push({ value: '1>&2', op: true });
               i += 2;
             } else if (seg[i + 1] === '>') {
-              tokens.push({ value: '2>>', op: true });
-              cur = '';
+              tokens.push({ value: fdNum === '2' ? '2>>' : '>>', op: true });
               i++;
             } else {
-              tokens.push({ value: '2>', op: true });
-              cur = '';
+              tokens.push({ value: fdNum === '2' ? '2>' : '>', op: true });
             }
+          } else if (ch === '&' && seg[i + 1] === '>' && !hadQuotes && !cur) {
+            if (seg[i + 2] === '>') {
+              tokens.push({ value: '&>>', op: true });
+              i += 2;
+            } else {
+              tokens.push({ value: '&>', op: true });
+              i++;
+            }
+          } else if (ch === '>' && seg.startsWith('>&2', i)) {
+            if (cur) { tokens.push({ value: cur, quoted: hadQuotes }); cur = ''; hadQuotes = false; }
+            tokens.push({ value: '1>&2', op: true });
+            i += 2;
           } else if (ch === '>' && seg[i + 1] === '>') {
             if (cur) { tokens.push({ value: cur, quoted: hadQuotes }); cur = ''; hadQuotes = false; }
             tokens.push({ value: '>>', op: true });
@@ -617,21 +728,25 @@
     }
 
     execute(rawInput) {
-      const line = (rawInput || '').trim();
+      const origLine = (rawInput || '').trim();
+      if (!origLine) return { stdout: '', stderr: '', exitCode: 0 };
+      this.history.push(origLine);
+      const line = this.stripComments(origLine).trim();
       if (!line) return { stdout: '', stderr: '', exitCode: 0 };
-      this.history.push(line);
 
-      const chains = this.splitTopLevel(line, ['&&', ';']);
+      const chains = this.splitTopLevel(line, ['&&', '||', ';']);
       let allOut = '';
       let allErr = '';
       let lastCode = 0;
       let cleared = false;
+      let editorReq = null;
 
       for (let i = 0; i < chains.length; i++) {
         const segment = chains[i].text;
         if (!segment) continue;
         const res = this.executePipeline(segment);
         if (res.clear) cleared = true;
+        if (res.editor) editorReq = res.editor;
         if (res.stdout) allOut += res.stdout;
         if (res.stderr) allErr += res.stderr;
         lastCode = res.exitCode;
@@ -640,51 +755,64 @@
         if (chains[i].sep === '&&' && lastCode !== 0) {
           break;
         }
+        if (chains[i].sep === '||' && lastCode === 0) {
+          break;
+        }
       }
-      return { stdout: allOut, stderr: allErr, exitCode: lastCode, clear: cleared };
+      return { stdout: allOut, stderr: allErr, exitCode: lastCode, clear: cleared, editor: editorReq };
     }
 
     executePipeline(pipelineStr) {
-      const stages = this.splitTopLevel(pipelineStr, ['|']).map((s) => s.text).filter(Boolean);
+      const stageParts = this.splitTopLevel(pipelineStr, ['|&', '|']).filter((s) => Boolean(s.text));
       let stdin = '';
       let totalErr = '';
       let exitCode = 0;
       let cleared = false;
+      let editorReq = null;
 
-      for (let i = 0; i < stages.length; i++) {
-        const res = this.executeSingle(stages[i], stdin);
+      for (let i = 0; i < stageParts.length; i++) {
+        const isPiped = i < stageParts.length - 1;
+        const mergeStderr = stageParts[i].sep === '|&';
+        const cmdText = mergeStderr ? `${stageParts[i].text} 2>&1` : stageParts[i].text;
+        const res = this.executeSingle(cmdText, stdin, isPiped);
         if (res.clear) cleared = true;
+        if (res.editor) editorReq = res.editor;
         if (res.stderr) totalErr += res.stderr;
         stdin = res.stdout || '';
         exitCode = res.exitCode;
       }
-      return { stdout: stdin, stderr: totalErr, exitCode, clear: cleared };
+      return { stdout: stdin, stderr: totalErr, exitCode, clear: cleared, editor: editorReq };
     }
 
-    executeSingle(cmdStr, stdin) {
+    executeSingle(cmdStr, stdin, isPiped) {
       const rawTokens = this.tokenizeSegment(cmdStr);
       if (rawTokens.length === 0) return { stdout: '', stderr: '', exitCode: 0 };
 
-      // Extract redirections
-      let stdoutFile = null;
-      let stdoutAppend = false;
-      let stderrFile = null;
-      let stderrToStdout = false;
+      // True left-to-right POSIX File Descriptor table (FD 1 & FD 2)
+      let fd1 = { type: isPiped ? 'pipe' : 'term_out' };
+      let fd2 = { type: 'term_err' };
       const args = [];
 
       for (let i = 0; i < rawTokens.length; i++) {
         const tok = rawTokens[i];
-        if (!tok.quoted && tok.value === '2>&1') {
-          stderrToStdout = true;
+        if (tok.op && tok.value === '2>&1') {
+          fd2 = Object.assign({}, fd1);
+        } else if (tok.op && tok.value === '1>&2') {
+          fd1 = Object.assign({}, fd2);
         } else if (tok.op && (tok.value === '>' || tok.value === '>>')) {
           const target = rawTokens[++i];
           if (!target) return { stdout: '', stderr: 'bash: syntax error near unexpected token `newline\'\n', exitCode: 2 };
-          stdoutFile = this.expandVars(target.value);
-          stdoutAppend = tok.value === '>>';
-        } else if (tok.op && tok.value === '2>') {
+          fd1 = { type: 'file', path: this.expandVars(target.value), append: tok.value === '>>' };
+        } else if (tok.op && (tok.value === '2>' || tok.value === '2>>')) {
           const target = rawTokens[++i];
           if (!target) return { stdout: '', stderr: 'bash: syntax error near unexpected token `newline\'\n', exitCode: 2 };
-          stderrFile = this.expandVars(target.value);
+          fd2 = { type: 'file', path: this.expandVars(target.value), append: tok.value === '2>>' };
+        } else if (tok.op && (tok.value === '&>' || tok.value === '&>>')) {
+          const target = rawTokens[++i];
+          if (!target) return { stdout: '', stderr: 'bash: syntax error near unexpected token `newline\'\n', exitCode: 2 };
+          const dest = { type: 'file', path: this.expandVars(target.value), append: tok.value === '&>>' };
+          fd1 = dest;
+          fd2 = Object.assign({}, dest);
         } else {
           const v = tok.quoted ? tok.value : this.expandVars(tok.value);
           if (tok.quoted) {
@@ -700,6 +828,22 @@
       }
 
       if (args.length === 0) return { stdout: '', stderr: '', exitCode: 0 };
+
+      // Pre-validate output file redirections BEFORE running command (matches real shell open() order!)
+      const openedFiles = new Set();
+      for (const fd of [fd1, fd2]) {
+        if (fd.type === 'file' && fd.path !== '/dev/null') {
+          const norm = this.normalizePath(fd.path);
+          if (!openedFiles.has(norm)) {
+            const wCheck = this.writeFile(fd.path, '', fd.append);
+            if (wCheck.error) {
+              return { stdout: '', stderr: `bash: ${wCheck.error}\n`, exitCode: 1 };
+            }
+            openedFiles.add(norm);
+          }
+        }
+      }
+
       let cmd = args[0];
       let rest = args.slice(1);
       let res;
@@ -711,38 +855,32 @@
         res = this.dispatch(cmd, rest, stdin || '');
       }
 
-      let out = res.stdout || '';
-      let err = res.stderr || '';
+      const rawOut = res.stdout || '';
+      const rawErr = res.stderr || '';
+      let finalOut = '';
+      let finalErr = '';
 
-      if (stderrToStdout && err) {
-        out += err;
-        err = '';
-      }
-
-      if (stdoutFile) {
-        if (stdoutFile === '/dev/null') {
-          out = '';
-        } else {
-          const w = this.writeFile(stdoutFile, out, stdoutAppend);
-          if (w.error) {
-            err += `bash: ${w.error}\n`;
-            return { stdout: '', stderr: err, exitCode: 1, clear: res.clear };
+      const routeChunk = (chunk, fd) => {
+        if (!chunk) return null;
+        if (fd.type === 'pipe' || fd.type === 'term_out') {
+          finalOut += chunk;
+        } else if (fd.type === 'term_err') {
+          finalErr += chunk;
+        } else if (fd.type === 'file') {
+          if (fd.path !== '/dev/null') {
+            const w = this.writeFile(fd.path, chunk, true);
+            if (w.error) return `bash: ${w.error}\n`;
           }
-          out = '';
         }
-      }
+        return null;
+      };
 
-      if (stderrFile) {
-        if (stderrFile === '/dev/null') {
-          err = '';
-        } else {
-          const w2 = this.writeFile(stderrFile, err, false);
-          if (w2.error) err += `bash: ${w2.error}\n`;
-          else err = '';
-        }
-      }
+      const err1 = routeChunk(rawOut, fd1);
+      if (err1) { finalErr += err1; return { stdout: '', stderr: finalErr, exitCode: 1, clear: res.clear, editor: res.editor }; }
+      const err2 = routeChunk(rawErr, fd2);
+      if (err2) { finalErr += err2; return { stdout: finalOut, stderr: finalErr, exitCode: 1, clear: res.clear, editor: res.editor }; }
 
-      return { stdout: out, stderr: err, exitCode: res.exitCode || 0, clear: res.clear };
+      return { stdout: finalOut, stderr: finalErr, exitCode: res.exitCode || 0, clear: res.clear, editor: res.editor };
     }
 
     dispatch(cmd, args, stdin) {
@@ -1112,6 +1250,11 @@
 
       for (const raw of pos) {
         const abs = this.normalizePath(raw);
+        if (!this.canWritePath(abs).ok) {
+          err += `mkdir: cannot create directory '${raw}': Permission denied (use 'sudo mkdir ...')\n`;
+          code = 1;
+          continue;
+        }
         if (parents) {
           const parts = abs.split('/').filter(Boolean);
           let curr = this.root;
@@ -1149,6 +1292,11 @@
       let err = '';
       let code = 0;
       for (const raw of pos) {
+        if (!this.canWritePath(raw).ok) {
+          err += `touch: cannot touch '${raw}': Permission denied\n`;
+          code = 1;
+          continue;
+        }
         const res = this.resolveNode(raw, true);
         if (res) {
           res.node.mtime = 'Nov 15 00:45';
@@ -1183,6 +1331,14 @@
           code = 1;
           continue;
         }
+        const checkTarget = (destRes && destRes.node.type === 'dir')
+          ? this.normalizePath(destRaw) + '/' + srcRes.name
+          : destRaw;
+        if (!this.canWritePath(checkTarget).ok) {
+          err += `cp: cannot create '${checkTarget}': Permission denied\n`;
+          code = 1;
+          continue;
+        }
         const cloned = cloneNode(srcRes.node);
         if (destRes && destRes.node.type === 'dir') {
           destRes.node.children[srcRes.name] = cloned;
@@ -1212,6 +1368,14 @@
       for (const srcRaw of sources) {
         const srcRes = this.resolveNode(srcRaw, false);
         if (!srcRes || !srcRes.parent) { err += `mv: cannot stat '${srcRaw}': No such file or directory\n`; code = 1; continue; }
+        const checkTarget = (destRes && destRes.node.type === 'dir')
+          ? this.normalizePath(destRaw) + '/' + srcRes.name
+          : destRaw;
+        if (!this.canWritePath(srcRaw).ok || !this.canWritePath(checkTarget).ok) {
+          err += `mv: cannot move '${srcRaw}' to '${destRaw}': Permission denied\n`;
+          code = 1;
+          continue;
+        }
         const node = srcRes.node;
         if (destRes && destRes.node.type === 'dir') {
           delete srcRes.parent.children[srcRes.name];
@@ -1245,6 +1409,11 @@
         const res = this.resolveNode(raw, false);
         if (!res) {
           if (!force) { err += `rm: cannot remove '${raw}': No such file or directory\n`; code = 1; }
+          continue;
+        }
+        if (!this.canWritePath(raw).ok) {
+          err += `rm: cannot remove '${raw}': Permission denied\n`;
+          code = 1;
           continue;
         }
         if (res.node.type === 'dir' && !recursive) {
@@ -1439,23 +1608,40 @@
     }
 
     cmdPs(args) {
+      if (global.LinuxLabExtInit) global.LinuxLabExtInit(this);
       const joined = args.join(' ');
-      if (joined.includes('-p')) {
+      const pIdx = args.indexOf('-p');
+      if (pIdx !== -1 && args[pIdx + 1]) {
+        const targetPid = parseInt(args[pIdx + 1], 10);
+        const found = (this.processes || []).find((p) => p.pid === targetPid);
+        if (!found && targetPid !== this.pid) {
+          return { stdout: '    PID TTY          TIME CMD\n', stderr: '', exitCode: 1 };
+        }
+        const cmdName = found ? found.cmd.replace(/^-/, '').split(/\s+/)[0].split('/').pop() : 'bash';
         return {
-          stdout: `    PID TTY          TIME CMD\n   ${this.pid} pts/0    00:00:00 bash\n`,
+          stdout: `    PID TTY          TIME CMD\n   ${targetPid} pts/0    00:00:00 ${cmdName}\n`,
           stderr: '',
           exitCode: 0
         };
       }
+      const rows = ['USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND'];
+      const procs = this.processes || [
+        { pid: 1, user: 'root', cpu: '0.0', mem: '0.1', stat: 'Ss', cmd: '/sbin/init' },
+        { pid: this.pid, user: this.user, cpu: '0.0', mem: '0.1', stat: 'Ss', cmd: '-bash' }
+      ];
+      procs.forEach((p) => {
+        const tty = p.pid === this.pid ? 'pts/0' : '?';
+        const vsz = p.pid === 4821 ? '5124000' : '168940';
+        const rss = p.pid === 4821 ? '4612000' : '12912';
+        rows.push(
+          `${p.user.slice(0, 10).padEnd(10)} ${String(p.pid).padStart(5)} ${String(p.cpu).padStart(4)} ${String(p.mem).padStart(4)} ${vsz.padStart(7)} ${rss.padStart(6)} ${tty.padEnd(8)} ${p.stat.padEnd(4)} 00:10   0:01 ${p.cmd}`
+        );
+      });
+      rows.push(
+        `${this.user.slice(0, 10).padEnd(10)}  1402  0.0  0.0   11300   3800 pts/0    R+   00:45   0:00 ps${joined ? ' ' + joined : ''}`
+      );
       return {
-        stdout: [
-          'USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND',
-          'root           1  0.0  0.1 168940 12912 ?        Ss   00:00   0:02 /sbin/init',
-          'root         512  0.0  0.1  21420  9440 ?        Ss   00:00   0:00 /lib/systemd/systemd-resolved',
-          'root         902  0.0  0.0  15420  6200 ?        Ss   00:09   0:00 sshd: android-dev [priv]',
-          `android+    ${this.pid}  0.0  0.0  10240  5120 pts/0    Ss   00:10   0:00 -bash`,
-          'android+    1402  0.0  0.0  11300  3800 pts/0    R+   00:45   0:00 ps ' + joined
-        ].join('\n') + '\n',
+        stdout: rows.join('\n') + '\n',
         stderr: '',
         exitCode: 0
       };
@@ -1497,6 +1683,7 @@
           </div>
         </div>
         <div class="terminal-screen" tabindex="0"></div>
+        <div class="term-editor-mount"></div>
         <div class="terminal-input-row">
           <span class="term-prompt">${shell.user}@${shell.host}:<span class="term-path">${escapeHtml(shell.displayPath())}</span>$</span>
           <input type="text" class="terminal-input" placeholder="Type a Linux command (e.g., uname -a, ls -la, help)..." autocomplete="off" spellcheck="false" />
@@ -1505,9 +1692,263 @@
     `;
 
     const screen = container.querySelector('.terminal-screen');
+    const editorMount = container.querySelector('.term-editor-mount');
+    const inputRow = container.querySelector('.terminal-input-row');
     const input = container.querySelector('.terminal-input');
     const promptEl = container.querySelector('.term-prompt');
     const resetBtn = container.querySelector('.term-reset-btn');
+
+    function openInlineEditor(edSpec) {
+      if (!editorMount) return;
+      const isNano = edSpec.editor === 'nano';
+      const filePath = edSpec.path;
+      const existing = shell.resolveNode(filePath, true);
+      if (existing && existing.node.type === 'dir') {
+        const errEl = document.createElement('div');
+        errEl.className = 'term-line term-err';
+        errEl.textContent = `${edSpec.editor}: ${filePath} is a directory`;
+        screen.appendChild(errEl);
+        return;
+      }
+      const initialText = existing ? existing.node.content : '';
+      let vimMode = isNano ? 'INSERT' : 'NORMAL';
+      let undoStack = [initialText];
+      let pendingD = false;
+
+      inputRow.style.display = 'none';
+      editorMount.innerHTML = `
+        <div class="term-editor">
+          <div class="term-editor-header">
+            <span><strong>${isNano ? 'GNU nano 8.0' : 'VIM - Vi IMproved 9.1'}</strong> &middot; <code>${escapeHtml(filePath)}</code>${edSpec.asRoot ? ' <span class="badge badge-amber">root</span>' : ''}</span>
+            <div style="display:flex; gap:0.35rem; flex-wrap:wrap;">
+              ${isNano
+                ? `<button type="button" class="btn btn-sm btn-success" data-ed="nano-save">^O Save</button>
+                   <button type="button" class="btn btn-sm" data-ed="nano-exit">^X Exit</button>`
+                : `<button type="button" class="btn btn-sm" data-ed="vim-esc">Esc (Normal)</button>
+                   <button type="button" class="btn btn-sm" data-ed="vim-ins">i (Insert)</button>
+                   <button type="button" class="btn btn-sm btn-success" data-ed="vim-wq">:wq</button>
+                   <button type="button" class="btn btn-sm" data-ed="vim-qbang">:q!</button>`
+              }
+            </div>
+          </div>
+          <textarea class="term-editor-textarea ${isNano ? 'vim-insert' : 'vim-normal'}" spellcheck="false"></textarea>
+          <div class="term-editor-status">
+            <span class="vim-mode-pill ${isNano ? 'vim-mode-insert' : 'vim-mode-normal'}" data-ed="mode-pill">${isNano ? 'NANO EDIT' : '-- NORMAL --'}</span>
+            <span data-ed="status-msg" style="color:var(--text-secondary);">${isNano ? 'Ctrl+O to write, Ctrl+X to exit' : 'Press i to insert, Esc for Normal, dd delete line, u undo, :wq save'}</span>
+          </div>
+          ${isNano ? '' : `
+          <div class="term-editor-cmdrow" data-ed="cmd-row" style="display:none;">
+            <span style="color:var(--accent-cyan);" data-ed="cmd-prefix">:</span>
+            <input type="text" class="term-editor-cmdinput" data-ed="cmd-input" placeholder="wq | q! | %s/old/new/g" autocomplete="off" spellcheck="false" />
+          </div>`}
+        </div>
+      `;
+
+      const ta = editorMount.querySelector('.term-editor-textarea');
+      const pill = editorMount.querySelector('[data-ed="mode-pill"]');
+      const msgEl = editorMount.querySelector('[data-ed="status-msg"]');
+      const cmdRow = editorMount.querySelector('[data-ed="cmd-row"]');
+      const cmdPrefix = editorMount.querySelector('[data-ed="cmd-prefix"]');
+      const cmdInput = editorMount.querySelector('[data-ed="cmd-input"]');
+
+      ta.value = initialText;
+      ta.readOnly = !isNano;
+
+      function setMsg(text, isErr) {
+        msgEl.textContent = text;
+        msgEl.style.color = isErr ? 'var(--accent-rose)' : 'var(--text-secondary)';
+      }
+
+      function setVimMode(next) {
+        vimMode = next;
+        pendingD = false;
+        if (next === 'NORMAL') {
+          ta.readOnly = true;
+          ta.className = 'term-editor-textarea vim-normal';
+          pill.className = 'vim-mode-pill vim-mode-normal';
+          pill.textContent = '-- NORMAL --';
+          if (cmdRow) cmdRow.style.display = 'none';
+          ta.focus();
+        } else if (next === 'INSERT') {
+          undoStack.push(ta.value);
+          ta.readOnly = false;
+          ta.className = 'term-editor-textarea vim-insert';
+          pill.className = 'vim-mode-pill vim-mode-insert';
+          pill.textContent = '-- INSERT --';
+          if (cmdRow) cmdRow.style.display = 'none';
+          ta.focus();
+        } else if (next === 'COMMAND' && cmdRow && cmdInput) {
+          ta.readOnly = true;
+          pill.className = 'vim-mode-pill vim-mode-command';
+          pill.textContent = '-- COMMAND --';
+          cmdRow.style.display = 'flex';
+          cmdInput.value = '';
+          cmdInput.focus();
+        }
+      }
+
+      function saveBuffer() {
+        const prevUser = shell.user;
+        if (edSpec.asRoot) shell.user = 'root';
+        const content = ta.value.endsWith('\n') || ta.value === '' ? ta.value : ta.value + '\n';
+        const w = shell.writeFile(filePath, content, false);
+        shell.user = prevUser;
+        if (w.error) {
+          setMsg(`E212: Can't open file for writing (${filePath} requires sudo)`, true);
+          return false;
+        }
+        setMsg(`"${filePath}" written (${content.split('\n').length - 1}L, ${content.length}B)`, false);
+        if (options.onCommand) options.onCommand(shell);
+        return true;
+      }
+
+      function closeEditor(note) {
+        editorMount.innerHTML = '';
+        inputRow.style.display = 'flex';
+        if (note) {
+          const infoEl = document.createElement('div');
+          infoEl.className = 'term-line term-info';
+          infoEl.textContent = note;
+          screen.appendChild(infoEl);
+          screen.scrollTop = screen.scrollHeight;
+        }
+        input.focus();
+      }
+
+      function runExCommand(rawEx) {
+        const ex = rawEx.trim();
+        if (!ex) { setVimMode('NORMAL'); return; }
+        if (ex === 'w') { saveBuffer(); setVimMode('NORMAL'); return; }
+        if (ex === 'wq' || ex === 'x' || ex === 'wq!') {
+          if (saveBuffer()) closeEditor(`[vim] Saved and closed ${filePath}`);
+          else setVimMode('NORMAL');
+          return;
+        }
+        if (ex === 'q') {
+          if (ta.value !== initialText) {
+            setMsg('E37: No write since last change (add ! to override: :q!)', true);
+            setVimMode('NORMAL');
+          } else {
+            closeEditor(`[vim] Closed ${filePath}`);
+          }
+          return;
+        }
+        if (ex === 'q!') {
+          closeEditor(`[vim] Quit ${filePath} without saving`);
+          return;
+        }
+        const subMatch = ex.match(/^(%)?s(.)(.*?)\2(.*?)\2([gi]*)$/);
+        if (subMatch) {
+          undoStack.push(ta.value);
+          const allLines = Boolean(subMatch[1]);
+          const flags = (subMatch[5].includes('g') ? 'g' : '') + (subMatch[5].includes('i') ? 'i' : '');
+          const re = new RegExp(subMatch[3], flags);
+          if (allLines) {
+            ta.value = ta.value.split('\n').map((ln) => ln.replace(re, subMatch[4])).join('\n');
+          } else {
+            const pos = ta.selectionStart || 0;
+            const before = ta.value.slice(0, pos);
+            const lineIdx = before.split('\n').length - 1;
+            const lines = ta.value.split('\n');
+            lines[lineIdx] = (lines[lineIdx] || '').replace(re, subMatch[4]);
+            ta.value = lines.join('\n');
+          }
+          setMsg(`Applied substitution :${ex}`, false);
+          setVimMode('NORMAL');
+          return;
+        }
+        setMsg(`E492: Not an editor command: ${ex}`, true);
+        setVimMode('NORMAL');
+      }
+
+      if (isNano) {
+        ta.addEventListener('keydown', (e) => {
+          if (e.ctrlKey && e.key.toLowerCase() === 'o') { e.preventDefault(); saveBuffer(); }
+          else if (e.ctrlKey && e.key.toLowerCase() === 'x') { e.preventDefault(); closeEditor(`[nano] Exited ${filePath}`); }
+        });
+        editorMount.querySelector('[data-ed="nano-save"]').addEventListener('click', saveBuffer);
+        editorMount.querySelector('[data-ed="nano-exit"]').addEventListener('click', () => closeEditor(`[nano] Exited ${filePath}`));
+        ta.focus();
+      } else {
+        ta.addEventListener('keydown', (e) => {
+          if (vimMode === 'INSERT') {
+            if (e.key === 'Escape') { e.preventDefault(); setVimMode('NORMAL'); setMsg('Returned to Normal mode', false); }
+            return;
+          }
+          if (vimMode !== 'NORMAL') return;
+          if (e.key === 'i' || e.key === 'a') {
+            e.preventDefault();
+            setVimMode('INSERT');
+            setMsg('-- INSERT -- (press Esc to return to Normal mode)', false);
+          } else if (e.key === 'o') {
+            e.preventDefault();
+            const pos = ta.selectionStart || 0;
+            const nl = ta.value.indexOf('\n', pos);
+            const insertAt = nl === -1 ? ta.value.length : nl;
+            undoStack.push(ta.value);
+            ta.value = ta.value.slice(0, insertAt) + '\n' + ta.value.slice(insertAt);
+            ta.selectionStart = ta.selectionEnd = insertAt + 1;
+            setVimMode('INSERT');
+          } else if (e.key === ':' || e.key === '/') {
+            e.preventDefault();
+            cmdPrefix.textContent = e.key;
+            setVimMode('COMMAND');
+          } else if (e.key === 'u') {
+            e.preventDefault();
+            if (undoStack.length > 0) {
+              ta.value = undoStack.pop();
+              setMsg('Undid last change', false);
+            }
+          } else if (e.key === 'd') {
+            e.preventDefault();
+            if (pendingD) {
+              pendingD = false;
+              undoStack.push(ta.value);
+              const pos = ta.selectionStart || 0;
+              const lineIdx = ta.value.slice(0, pos).split('\n').length - 1;
+              const lines = ta.value.split('\n');
+              lines.splice(lineIdx, 1);
+              ta.value = lines.join('\n');
+              setMsg('1 line deleted (dd)', false);
+            } else {
+              pendingD = true;
+              setMsg('d... (press d again for dd delete line)', false);
+            }
+          } else if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab', 'Shift', 'Meta', 'Control', 'Alt'].includes(e.key)) {
+            pendingD = false;
+          }
+        });
+
+        cmdInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            setVimMode('NORMAL');
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            if (cmdPrefix.textContent === '/') {
+              const pat = cmdInput.value;
+              const idx = ta.value.indexOf(pat);
+              setVimMode('NORMAL');
+              if (idx !== -1) {
+                ta.focus();
+                ta.setSelectionRange(idx, idx + pat.length);
+                setMsg(`Found /${pat}`, false);
+              } else {
+                setMsg(`E486: Pattern not found: ${pat}`, true);
+              }
+            } else {
+              runExCommand(cmdInput.value);
+            }
+          }
+        });
+
+        editorMount.querySelector('[data-ed="vim-esc"]').addEventListener('click', () => setVimMode('NORMAL'));
+        editorMount.querySelector('[data-ed="vim-ins"]').addEventListener('click', () => setVimMode('INSERT'));
+        editorMount.querySelector('[data-ed="vim-wq"]').addEventListener('click', () => runExCommand('wq'));
+        editorMount.querySelector('[data-ed="vim-qbang"]').addEventListener('click', () => runExCommand('q!'));
+        ta.focus();
+      }
+    }
 
     function updatePrompt() {
       promptEl.innerHTML = `${escapeHtml(shell.user)}@${escapeHtml(shell.host)}:<span class="term-path">${escapeHtml(shell.displayPath())}</span>$`;
@@ -1547,6 +1988,9 @@
             errEl.textContent = res.stderr.replace(/\n$/, '');
             screen.appendChild(errEl);
           }
+        }
+        if (res.editor) {
+          openInlineEditor(res.editor);
         }
         histIdx = shell.history.length;
       }
@@ -1610,6 +2054,8 @@
       shell = new LinuxShell(options.fsFactory ? options.fsFactory() : buildDefaultFS());
       histIdx = -1;
       screen.innerHTML = '';
+      if (editorMount) editorMount.innerHTML = '';
+      if (inputRow) inputRow.style.display = 'flex';
       appendBanner();
       updatePrompt();
       if (options.onReset) options.onReset(shell);
@@ -1791,13 +2237,16 @@
      8. Diagnostic Multiple-Choice Quiz Controller
      ------------------------------------------------------------------------ */
   function initQuizzes(lessonId, quizSpecs, onProgressChange) {
+    ProgressStore.registerQuizKeys(lessonId, quizSpecs);
     const progress = ProgressStore.getLesson(lessonId);
 
     quizSpecs.forEach((q, idx) => {
       const mount = document.getElementById(q.mountId);
       if (!mount) return;
       const letters = ['A', 'B', 'C', 'D'];
-      const savedChoice = progress.quizAnswers[q.id];
+      const savedChoice = (progress.quizChoices && progress.quizChoices[q.id] !== undefined)
+        ? progress.quizChoices[q.id]
+        : progress.quizAnswers[q.id];
 
       const codeHtml = q.code ? `<pre class="quiz-code">${escapeHtml(q.code)}</pre>` : '';
       const optionsHtml = q.options.map((opt, optIdx) => `
@@ -1847,7 +2296,7 @@
       optionBtns.forEach((btn) => {
         btn.addEventListener('click', () => {
           const chosen = parseInt(btn.getAttribute('data-opt'), 10);
-          ProgressStore.recordQuizAnswer(lessonId, q.id, chosen);
+          ProgressStore.recordQuizAnswer(lessonId, q.id, chosen, chosen === q.correctIndex);
           revealAnswer(chosen);
           if (onProgressChange) onProgressChange();
         });
