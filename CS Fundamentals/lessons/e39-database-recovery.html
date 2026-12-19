@@ -1,0 +1,2416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E39 · Database Recovery: WAL and ARIES by Hand</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  /* keep code in table headers as typed (th is uppercased by course.css) */
+  .cmds th code { text-transform: none; letter-spacing: 0; }
+</style>
+</head>
+<body data-lesson="e39">
+<main>
+
+<div class="kicker">Elective E39 · Databases &amp; data · take after L56 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>Database Recovery: WAL and ARIES by Hand</h1>
+<p class="subtitle">What a database does so that "COMMIT OK" survives a power cut and a half-finished transaction doesn't. You'll learn the two rules every write-ahead log obeys, then build ARIES, the recovery algorithm behind most real databases, and crash it at every single step to prove it works.</p>
+
+<div class="lesson-meta">
+  <span><b>~95–110 min</b> · warm-up + 3 parts + final</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<p class="note"><b>Optional elective.</b> No core lesson depends on it. It assumes L56 (append-only logs, CRCs, <code>fsync</code> and group commit, recovery by scanning), L36 (transactions, ACID, commit and rollback) and L35 (B-tree pages). E21 (MVCC) is a good companion but not needed.</p>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  A page-based key-value store with ARIES recovery: LSNs, CLRs, fuzzy checkpoints, and analysis, redo and undo. A seeded harness crashes it before every step of 200 random workloads, crashes it again during recovery, and checks that every acknowledged commit survives and nothing else does. The correct store has 0 failures; three one-line bugs each fail hundreds of runs.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · Steal, force and the write-ahead rule</a><span class="t">20 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · LSNs, CLRs and checkpoints</a><span class="t">20 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · ARIES restart: analysis, redo, undo</a><span class="t">25 min</span></li>
+  <li data-part="p4"><a href="#p4">Final exercise: a crash-tested store</a><span class="t">20 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e39/</code>. Every output on this page comes from a real run (JDK 26.0.1, Kotlin 2.4.20). Nothing touches a real disk: the "disk" and the "stable log" are objects that survive a simulated crash, and the buffer pool is an object that doesn't. That's what lets us crash before <em>every</em> step, deterministically, and replay any failure from its seed, which no <code>kill -9</code> test can do (<a href="0056-storage-engines-and-other-data-models.html#p2">L56</a> did the real thing once; this lesson does the model thousands of times).</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L36 and L56</h2><span class="t">~5 min</span></div>
+<div class="warmup">
+  <div class="label">From memory: no peeking</div>
+  <ol>
+    <li>Why does <code>FileChannel.write</code> returning not mean the bytes are on disk? What call makes them durable?</li>
+    <li>L56's store recovered after <code>kill -9</code> by scanning its log. What did it do with a half-written record at the end?</li>
+  </ol>
+</div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="0">
+  <p class="q">In L56, a CRC32 on every log record let recovery…</p>
+  <div class="opts"><button>Detect a torn tail</button><button>Compress the log file</button><button>Encrypt each stored value</button><button>Skip the fsync call</button></div>
+  <p class="why">A crash mid-append leaves a partial record whose checksum doesn't match, so recovery stops there and truncates (<a href="0056-storage-engines-and-other-data-models.html#p2">L56</a>). Real write-ahead logs do the same.</p>
+  <ol class="whyopts"><li>A partial record fails its checksum, so recovery knows exactly where the valid log ends.</li><li>A CRC is a few bytes of error detection; it makes nothing smaller.</li><li>CRC32 is not cryptographic and hides nothing.</li><li>The checksum detects damage; only <code>force</code>/<code>fsync</code> makes bytes durable.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="2">
+  <p class="q">Group commit makes durable commits cheaper by…</p>
+  <div class="opts"><button>Skipping fsync for small writes</button><button>Writing pages instead of logs</button><button>Sharing one fsync across commits</button><button>Committing before the data arrives</button></div>
+  <p class="why">Several transactions append their commit records, then one forced write makes them all durable. L56 measured it; L36's batched inserts were the same effect.</p>
+  <ol class="whyopts"><li>Skipping the flush for any commit would break durability for that commit.</li><li>The log is the cheap, sequential thing to write; pages are scattered.</li><li>One expensive flush is amortised over every commit waiting for it.</li><li>A commit must not be acknowledged before its log record is durable. Part 1 shows why.</li></ol>
+</div>
+<div class="quiz" data-id="w-3" data-group="Warm-up" data-answer="1">
+  <p class="q">In ACID, the A and the D promise…</p>
+  <div class="opts"><button>Always available; data is distributed</button><button>All or nothing; survives crashes</button><button>Atomic reads; durable indexes only</button><button>Async commits; delayed disk writes</button></div>
+  <p class="why">Atomicity: a transaction's changes happen entirely or not at all. Durability: once committed, they survive failures (<a href="0036-transactions-and-jdbc.html#p1">L36</a>). Recovery is the machinery behind exactly these two letters.</p>
+  <ol class="whyopts"><li>Availability belongs to CAP and system design, not to ACID.</li><li>Atomicity is all-or-nothing; durability means a commit outlives a crash.</li><li>Atomicity covers every write of the transaction, not only reads.</li><li>Asynchronous commit trades durability away; it isn't what D means.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>Steal, force and the write-ahead rule</h2><span class="t">~20 min</span></div>
+
+<p>A database changes pages in memory, in its <dfn>buffer pool</dfn>, and writes them to disk later. A crash loses memory and keeps the disk. CMU's 15-445 notes name the two jobs that recovery may have to do: "UNDO: The process of removing the effects of an incomplete or aborted transaction" and "REDO: The process of re-applying the effects of a committed transaction for durability" (<a href="https://15445.courses.cs.cmu.edu/fall2025/notes/21-logging.pdf">CMU 15-445 Fall 2025, <em>Database Logging</em></a>). Which jobs you need depends on two policy choices, defined in the ARIES paper:</p>
+<ul>
+  <li><b>Steal.</b> "If a page modified by a transaction is allowed to be written to the permanent database on nonvolatile storage before that transaction commits, then the steal policy is said to be followed." Stolen pages can hold uncommitted data, so you need <b>undo</b>.</li>
+  <li><b>Force.</b> "If a transaction is not allowed to commit until all pages modified by it are written to the permanent version of the database, then a force policy is said to be in effect. Otherwise, a no-force policy is said to be in effect." Under no-force, a committed change may exist only in memory at the crash, so you need <b>redo</b>. (Both quotes: Mohan et al., <a href="https://cs.stanford.edu/people/chrismre/cs345/rl/aries.pdf"><em>ARIES</em></a>, ACM TODS 17(1), 1992, §1 Introduction.)</li>
+</ul>
+<table class="cmds">
+  <tr><th></th><th>FORCE</th><th>NO-FORCE</th></tr>
+  <tr><td>NO-STEAL</td><td>no undo, no redo; slow commits, every write set must fit in memory</td><td>redo only</td></tr>
+  <tr><td>STEAL</td><td>undo only</td><td><b>undo and redo</b>; fastest at run time</td></tr>
+</table>
+<p>CMU's notes: "Most DBMSs employ the NO-FORCE + STEAL policy due to its superior runtime performance." The price is that the log must carry both a <em>before</em> image (for undo) and an <em>after</em> image (for redo) of every change, and two ordering rules keep it honest:</p>
+<ol>
+  <li><b>Write-ahead.</b> "The WAL protocol asserts that the log records representing changes to some data must already be on stable storage before the changed data is allowed to replace the previous version of that data on nonvolatile storage" (ARIES §1). Otherwise a stolen page could hold a change with no undo information anywhere.</li>
+  <li><b>Force the log at commit.</b> "A transaction is not considered committed until all its log records have been written to stable storage" (CMU, <em>Database Logging</em>). The pages can wait; the log can't.</li>
+</ol>
+<p>The program below runs a two-transaction script on a store where every key is its own page. It counts every step (append a record, flush the log, write a page, acknowledge a commit), then crashes before step 1, before step 2, … and after the last, recovers each time, and checks the result against an oracle: exactly the writes of transactions whose COMMIT reached the stable log, with no acknowledged commit missing. It does that for the correct protocol and for four broken ones.</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Policies.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.TreeMap
+
+// One page per key. The disk and the flushed part of the log survive a crash; the buffer pool does not.
+sealed interface Rec { val tx: Int }
+data class Update(override val tx: Int, val key: String, val before: Int, val after: Int) : Rec
+data class Commit(override val tx: Int) : Rec
+
+data class Mode(val name: String, val walRule: Boolean = true, val flushBeforeAck: Boolean = true,
+                val redo: Boolean = true, val undo: Boolean = true)
+
+class Crash : RuntimeException()
+
+class Db(private val mode: Mode, private val crashAt: Int) {
+    val disk = TreeMap(mapOf("a" to 0, "b" to 0))
+    val log = mutableListOf&lt;Rec&gt;()
+    var flushed = 0                                    // log[0 until flushed] is on disk
+    val acked = mutableSetOf&lt;Int&gt;()                    // commits we told the client about
+    val trace = mutableListOf&lt;String&gt;()
+    private val buffer = TreeMap(disk)
+    private var steps = 0
+
+    private fun step(what: String) {                   // crashAt = k: crash just before step k
+        if (++steps == crashAt) throw Crash()
+        trace += "%2d  %s".format(steps, what)
+    }
+    fun write(tx: Int, key: String, value: Int) {
+        step("T$tx log update $key: ${buffer[key]}→$value")
+        log += Update(tx, key, buffer.getValue(key), value); buffer[key] = value
+    }
+    fun commit(tx: Int) {
+        step("T$tx log COMMIT"); log += Commit(tx)
+        if (mode.flushBeforeAck) { flushLog(); step("T$tx ack to client"); acked += tx }
+        else { step("T$tx ack to client"); acked += tx; flushLog() }
+    }
+    private fun flushLog() {
+        if (flushed == log.size) return
+        step("flush log through record ${log.size}"); flushed = log.size
+    }
+    fun flushPage(key: String) {
+        if (mode.walRule) flushLog()                   // write-ahead: log first, then the page
+        step("write page $key=${buffer[key]} to disk"); disk[key] = buffer.getValue(key)
+    }
+}
+
+fun workload(db: Db) {
+    db.write(1, "a", 10)
+    db.commit(1)
+    db.write(2, "b", 20)
+    db.flushPage("b")                                  // STEAL: T2 hasn't committed
+    db.write(2, "a", 15)
+    db.flushPage("a")
+    db.commit(2)
+}
+
+fun recover(mode: Mode, disk: Map&lt;String, Int&gt;, log: List&lt;Rec&gt;): TreeMap&lt;String, Int&gt; {
+    val d = TreeMap(disk)
+    val winners = log.filterIsInstance&lt;Commit&gt;().map { it.tx }.toSet()
+    val updates = log.filterIsInstance&lt;Update&gt;()
+    if (mode.redo) for (u in updates) if (mode.undo || u.tx in winners) d[u.key] = u.after
+    if (mode.undo) for (u in updates.asReversed()) if (u.tx !in winners) d[u.key] = u.before
+    return d
+}
+
+fun expected(log: List&lt;Rec&gt;): TreeMap&lt;String, Int&gt; {        // the oracle: committed writes only
+    val winners = log.filterIsInstance&lt;Commit&gt;().map { it.tx }.toSet()
+    val m = TreeMap(mapOf("a" to 0, "b" to 0))
+    for (u in log.filterIsInstance&lt;Update&gt;()) if (u.tx in winners) m[u.key] = u.after
+    return m
+}
+
+fun main() {
+    val modes = listOf(
+        Mode("WAL, undo + redo"), Mode("no undo", undo = false), Mode("no redo", redo = false),
+        Mode("page before log", walRule = false), Mode("ack before flush", flushBeforeAck = false))
+    val full = Db(modes[0], 0).also { workload(it) }
+    full.trace.forEach(::println)
+    val points = full.trace.size + 1
+    println("crash points: $points (before each step, and after the last)")
+    for (mode in modes) {
+        var ok = 0; var firstBad = ""
+        for (k in 1..points) {
+            val db = Db(mode, k)
+            try { workload(db) } catch (_: Crash) { }
+            val stable = db.log.take(db.flushed)
+            val got = recover(mode, db.disk, stable); val want = expected(stable)
+            val lost = db.acked.filter { tx -&gt; stable.none { it is Commit &amp;&amp; it.tx == tx } }
+            if (got == want &amp;&amp; lost.isEmpty()) ok++
+            else if (firstBad.isEmpty())
+                firstBad = "crash at $k: got $got want $want" + if (lost.isEmpty()) "" else ", acked T${lost.joinToString()} lost"
+        }
+        println("%-17s %2d/%d ok  %s".format(mode.name, ok, points, firstBad).trimEnd())
+    }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Policies.java</figcaption>
+<pre><code class="language-java">import java.util.*;
+
+// One page per key. The disk and the flushed part of the log survive a crash; the buffer pool does not.
+public class Policies {
+    sealed interface Rec permits Update, Commit { int tx(); }
+    record Update(int tx, String key, int before, int after) implements Rec {}
+    record Commit(int tx) implements Rec {}
+
+    record Mode(String name, boolean walRule, boolean flushBeforeAck, boolean redo, boolean undo) {}
+
+    static class Crash extends RuntimeException {}
+
+    static class Db {
+        final TreeMap&lt;String, Integer&gt; disk = new TreeMap&lt;&gt;(Map.of("a", 0, "b", 0));
+        final List&lt;Rec&gt; log = new ArrayList&lt;&gt;();
+        int flushed = 0;                                   // log.subList(0, flushed) is on disk
+        final Set&lt;Integer&gt; acked = new LinkedHashSet&lt;&gt;();  // commits we told the client about
+        final List&lt;String&gt; trace = new ArrayList&lt;&gt;();
+        private final TreeMap&lt;String, Integer&gt; buffer = new TreeMap&lt;&gt;(disk);
+        private final Mode mode; private final int crashAt;
+        private int steps = 0;
+
+        Db(Mode mode, int crashAt) { this.mode = mode; this.crashAt = crashAt; }
+
+        private void step(String what) {                   // crashAt = k: crash just before step k
+            if (++steps == crashAt) throw new Crash();
+            trace.add(String.format("%2d  %s", steps, what));
+        }
+        void write(int tx, String key, int value) {
+            step("T" + tx + " log update " + key + ": " + buffer.get(key) + "→" + value);
+            log.add(new Update(tx, key, buffer.get(key), value)); buffer.put(key, value);
+        }
+        void commit(int tx) {
+            step("T" + tx + " log COMMIT"); log.add(new Commit(tx));
+            if (mode.flushBeforeAck()) { flushLog(); step("T" + tx + " ack to client"); acked.add(tx); }
+            else { step("T" + tx + " ack to client"); acked.add(tx); flushLog(); }
+        }
+        private void flushLog() {
+            if (flushed == log.size()) return;
+            step("flush log through record " + log.size()); flushed = log.size();
+        }
+        void flushPage(String key) {
+            if (mode.walRule()) flushLog();                // write-ahead: log first, then the page
+            step("write page " + key + "=" + buffer.get(key) + " to disk"); disk.put(key, buffer.get(key));
+        }
+    }
+
+    static void workload(Db db) {
+        db.write(1, "a", 10);
+        db.commit(1);
+        db.write(2, "b", 20);
+        db.flushPage("b");                                 // STEAL: T2 hasn't committed
+        db.write(2, "a", 15);
+        db.flushPage("a");
+        db.commit(2);
+    }
+
+    static Set&lt;Integer&gt; winners(List&lt;Rec&gt; log) {
+        Set&lt;Integer&gt; w = new HashSet&lt;&gt;();
+        for (Rec r : log) if (r instanceof Commit c) w.add(c.tx());
+        return w;
+    }
+
+    static List&lt;Update&gt; updates(List&lt;Rec&gt; log) {
+        List&lt;Update&gt; us = new ArrayList&lt;&gt;();
+        for (Rec r : log) if (r instanceof Update u) us.add(u);
+        return us;
+    }
+
+    static TreeMap&lt;String, Integer&gt; recover(Mode mode, Map&lt;String, Integer&gt; disk, List&lt;Rec&gt; log) {
+        TreeMap&lt;String, Integer&gt; d = new TreeMap&lt;&gt;(disk);
+        Set&lt;Integer&gt; winners = winners(log);
+        List&lt;Update&gt; updates = updates(log);
+        if (mode.redo()) for (Update u : updates) if (mode.undo() || winners.contains(u.tx())) d.put(u.key(), u.after());
+        if (mode.undo()) for (Update u : updates.reversed()) if (!winners.contains(u.tx())) d.put(u.key(), u.before());
+        return d;
+    }
+
+    static TreeMap&lt;String, Integer&gt; expected(List&lt;Rec&gt; log) {   // the oracle: committed writes only
+        Set&lt;Integer&gt; winners = winners(log);
+        TreeMap&lt;String, Integer&gt; m = new TreeMap&lt;&gt;(Map.of("a", 0, "b", 0));
+        for (Update u : updates(log)) if (winners.contains(u.tx())) m.put(u.key(), u.after());
+        return m;
+    }
+
+    public static void main(String[] args) {
+        List&lt;Mode&gt; modes = List.of(
+            new Mode("WAL, undo + redo", true, true, true, true), new Mode("no undo", true, true, true, false),
+            new Mode("no redo", true, true, false, true), new Mode("page before log", false, true, true, true),
+            new Mode("ack before flush", true, false, true, true));
+        Db full = new Db(modes.get(0), 0);
+        workload(full);
+        full.trace.forEach(System.out::println);
+        int points = full.trace.size() + 1;
+        System.out.println("crash points: " + points + " (before each step, and after the last)");
+        for (Mode mode : modes) {
+            int ok = 0; String firstBad = "";
+            for (int k = 1; k &lt;= points; k++) {
+                Db db = new Db(mode, k);
+                try { workload(db); } catch (Crash e) { }
+                List&lt;Rec&gt; stable = db.log.subList(0, db.flushed);
+                var got = recover(mode, db.disk, stable); var want = expected(stable);
+                Set&lt;Integer&gt; winners = winners(stable);
+                List&lt;String&gt; lost = new ArrayList&lt;&gt;();
+                for (int tx : db.acked) if (!winners.contains(tx)) lost.add(String.valueOf(tx));
+                if (got.equals(want) &amp;&amp; lost.isEmpty()) ok++;
+                else if (firstBad.isEmpty())
+                    firstBad = "crash at " + k + ": got " + got + " want " + want
+                        + (lost.isEmpty() ? "" : ", acked T" + String.join(", ", lost) + " lost");
+            }
+            System.out.println(String.format("%-17s %2d/%d ok  %s", mode.name(), ok, points, firstBad).stripTrailing());
+        }
+    }
+}</code></pre></figure>
+</div>
+<pre class="out"> 1  T1 log update a: 0→10
+ 2  T1 log COMMIT
+ 3  flush log through record 2
+ 4  T1 ack to client
+ 5  T2 log update b: 0→20
+ 6  flush log through record 3
+ 7  write page b=20 to disk
+ 8  T2 log update a: 10→15
+ 9  flush log through record 4
+10  write page a=15 to disk
+11  T2 log COMMIT
+12  flush log through record 5
+13  T2 ack to client
+crash points: 14 (before each step, and after the last)
+WAL, undo + redo  14/14 ok
+no undo            9/14 ok  crash at 8: got {a=10, b=20} want {a=10, b=0}
+no redo            8/14 ok  crash at 4: got {a=0, b=0} want {a=10, b=0}
+page before log   10/14 ok  crash at 7: got {a=10, b=20} want {a=10, b=0}
+ack before flush  12/14 ok  crash at 4: got {a=0, b=0} want {a=0, b=0}, acked T1 lost</pre>
+<p>Both languages print exactly these lines. Each broken mode numbers its own steps, so "crash at 7" means before that mode's seventh step.</p>
+<ul>
+  <li><b>No undo</b> (a redo-only log with STEAL): step 7 wrote T2's uncommitted <code>b=20</code> to disk, and nothing can take it back.</li>
+  <li><b>No redo</b> (NO-FORCE without redo): T1 committed at step 3, but its page was never written, so <code>a</code> comes back as 0.</li>
+  <li><b>Page before log</b>: the page with <code>b=20</code> hit the disk while its log record was still in memory. Undo information that never reached disk can't be used.</li>
+  <li><b>Ack before flush</b>: the client heard "committed" and the log record was lost. The state is consistent, and the promise is broken, which is why the oracle checks acknowledgements too.</li>
+</ul>
+<p>The correct mode passed all 14 crash points. Note how recovery works: first <em>redo everything</em> in the log, winners and losers, then <em>undo the losers</em>, newest first. ARIES calls the first half "repeating history", and Part 3 shows why it's simpler than redoing only winners.</p>
+<p class="note"><b>Bridge.</b> PostgreSQL's manual says the same in one sentence: "WAL's central concept is that changes to data files (where tables and indexes reside) must be written only after those changes have been logged", and so "we do not need to flush data pages to disk on every transaction commit" (<a href="https://www.postgresql.org/docs/current/wal-intro.html">PostgreSQL: Write-Ahead Logging</a>). With default settings, when your Spring service's <code>@Transactional</code> method returns, the database's commit has done this log flush. SQLite, which Android ships, has a WAL mode too; L56 looked inside it.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> <code>Mode("no undo", undo = false)</code> uses named and default arguments, so each broken mode states only what's different; Java's record needs all five booleans in order, and the reader has to count. <code>filterIsInstance&lt;Commit&gt;()</code> and <code>asReversed()</code> replace Java's <code>instanceof</code> loops and <code>reversed()</code>. <code>Db(...).also { workload(it) }</code> builds and runs in one expression. The one thing Java says more clearly here is <code>sealed interface Rec permits Update, Commit</code>: the list of record types is written out.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: NO-STEAL + FORCE</div>
+  <ol>
+    <li>Add a <code>Mode("no-steal force", redo = false, undo = false)</code> and make the workload honour it: <code>flushPage</code> refuses a page holding uncommitted data, and <code>commit</code> writes all the transaction's pages before the COMMIT record. Does it pass all crash points?</li>
+    <li>Now crash between writing T1's page and writing its COMMIT record. Is the page on disk a problem? What does that tell you about why even FORCE systems need some log?</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>With pages written before COMMIT and recovery doing nothing, a crash after the page write but before the COMMIT leaves T1's <code>a=10</code> on disk for a transaction that never committed. To be atomic, FORCE needs the commit itself to be one atomic switch, which is what shadow paging provides (a root pointer swap), or else an undo log anyway. CMU's notes describe shadow paging as the "smarter NO-STEAL + FORCE", and list its costs: copying, expensive random-write commits and fragmentation (<em>Database Logging</em>).</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p1">
+  <div class="label">Practice · Undo/redo recovery from before and after images</div>
+<p>The disk holds whatever pages happened to be written before the crash (steal, no-force). The log is what reached stable storage. Write <code>recover</code> so the result holds exactly the committed transactions' writes.</p>
+<ul>
+  <li><b>Redo:</b> replay every update in log order (repeat history), using its <code>after</code> value.</li>
+  <li><b>Undo:</b> then roll back every transaction with no <code>Commit</code> in the log, using <code>before</code> values.</li>
+  <li>Don't change the <code>disk</code> map you are given; return a new one. Recovering twice must give the same answer as once.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">sealed interface Rec { val tx: Int }
+data class Update(override val tx: Int, val key: String, val before: Int, val after: Int) : Rec
+data class Commit(override val tx: Int) : Rec
+
+fun recover(disk: Map&lt;String, Int&gt;, log: List&lt;Rec&gt;): Map&lt;String, Int&gt; =
+    TODO("redo every update forwards, then undo the losers' updates")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class RecoverTest {
+    @Test fun `a committed write that never reached the disk is redone`() {
+        val log = listOf(Update(1, "a", 0, 10), Commit(1))
+        assertEquals(mapOf("a" to 10), recover(mapOf("a" to 0), log))
+    }
+
+    @Test fun `a stolen page from a loser is undone`() {
+        val log = listOf(Update(2, "b", 0, 20))
+        assertEquals(mapOf("b" to 0), recover(mapOf("b" to 20), log))
+    }
+
+    @Test fun `a loser that wrote one key twice goes back to the very first value`() {
+        val log = listOf(Update(2, "a", 0, 1), Update(2, "a", 1, 2))
+        assertEquals("undo must run newest first", mapOf("a" to 0), recover(mapOf("a" to 2), log))
+    }
+
+    @Test fun `winners and losers in one log`() {
+        val log = listOf(Update(1, "a", 0, 10), Update(2, "b", 0, 20), Commit(1), Update(2, "a", 10, 15), Update(3, "c", 0, 30), Commit(3))
+        val disk = mapOf("a" to 15, "b" to 0, "c" to 0)
+        assertEquals(mapOf("a" to 10, "b" to 0, "c" to 30), recover(disk, log))
+    }
+
+    @Test fun `recovering twice gives the same answer, and the input is untouched`() {
+        val log = listOf(Update(1, "a", 0, 10), Commit(1), Update(2, "a", 10, 11))
+        val disk = mapOf("a" to 11)
+        val once = recover(disk, log)
+        assertEquals(once, recover(once, log))
+        assertEquals("don't modify the caller's map", mapOf("a" to 11), disk)
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    sealed interface Rec permits Update, Commit { int tx(); }
+    record Update(int tx, String key, int before, int after) implements Rec {}
+    record Commit(int tx) implements Rec {}
+
+    static Map&lt;String, Integer&gt; recover(Map&lt;String, Integer&gt; disk, List&lt;Rec&gt; log) {
+        throw new UnsupportedOperationException("TODO: redo every update forwards, then undo the losers' updates");
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("a committed write that never reached the disk is redone", Map.of("a", 10),
+            () -&gt; recover(Map.of("a", 0), List.of(new Update(1, "a", 0, 10), new Commit(1))));
+        check("a stolen page from a loser is undone", Map.of("b", 0),
+            () -&gt; recover(Map.of("b", 20), List.of(new Update(2, "b", 0, 20))));
+        check("a loser that wrote one key twice goes back to the very first value", Map.of("a", 0),
+            () -&gt; recover(Map.of("a", 2), List.of(new Update(2, "a", 0, 1), new Update(2, "a", 1, 2))));
+        check("winners and losers in one log", Map.of("a", 10, "b", 0, "c", 30), () -&gt; recover(
+            Map.of("a", 15, "b", 0, "c", 0),
+            List.of(new Update(1, "a", 0, 10), new Update(2, "b", 0, 20), new Commit(1), new Update(2, "a", 10, 15),
+                    new Update(3, "c", 0, 30), new Commit(3))));
+        check("recovering twice gives the same answer", "true", () -&gt; {
+            List&lt;Rec&gt; log = List.of(new Update(1, "a", 0, 10), new Commit(1), new Update(2, "a", 10, 11));
+            Map&lt;String, Integer&gt; once = recover(Map.of("a", 11), log);
+            return String.valueOf(once.equals(recover(once, log)));
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>Start from a copy: <code>disk.toMutableMap()</code>. The winners are the transactions with a <code>Commit</code> record: <code>log.filterIsInstance&lt;Commit&gt;().map { it.tx }.toSet()</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>Redo is one loop over the updates in log order, writing <code>after</code>, for every transaction, winners and losers alike. Undo is a second loop that only touches losers and writes <code>before</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>The undo loop must go backwards: <code>updates.asReversed()</code>. If a loser changed <code>a</code> from 0 to 1 and then from 1 to 2, going forwards ends on 1. In Java, <code>List.reversed()</code> needs Java 21; on 17, loop with an index from the end.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">sealed interface Rec { val tx: Int }
+data class Update(override val tx: Int, val key: String, val before: Int, val after: Int) : Rec
+data class Commit(override val tx: Int) : Rec
+
+fun recover(disk: Map&lt;String, Int&gt;, log: List&lt;Rec&gt;): Map&lt;String, Int&gt; {
+    val d = disk.toMutableMap()
+    val winners = log.filterIsInstance&lt;Commit&gt;().map { it.tx }.toSet()
+    val updates = log.filterIsInstance&lt;Update&gt;()
+    for (u in updates) d[u.key] = u.after                                   // redo: repeat history
+    for (u in updates.asReversed()) if (u.tx !in winners) d[u.key] = u.before   // undo: newest first
+    return d
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    sealed interface Rec permits Update, Commit { int tx(); }
+    record Update(int tx, String key, int before, int after) implements Rec {}
+    record Commit(int tx) implements Rec {}
+
+    static Map&lt;String, Integer&gt; recover(Map&lt;String, Integer&gt; disk, List&lt;Rec&gt; log) {
+        Map&lt;String, Integer&gt; d = new HashMap&lt;&gt;(disk);
+        Set&lt;Integer&gt; winners = new HashSet&lt;&gt;();
+        List&lt;Update&gt; updates = new ArrayList&lt;&gt;();
+        for (Rec r : log) {
+            if (r instanceof Commit c) winners.add(c.tx());
+            if (r instanceof Update u) updates.add(u);
+        }
+        for (Update u : updates) d.put(u.key(), u.after());                      // redo: repeat history
+        for (int i = updates.size() - 1; i &gt;= 0; i--) {                          // undo: newest first
+            Update u = updates.get(i);
+            if (!winners.contains(u.tx())) d.put(u.key(), u.before());
+        }
+        return d;
+    }
+
+    // CHECKS
+    public static void main(String[] args) {
+        check("a committed write that never reached the disk is redone", Map.of("a", 10),
+            () -&gt; recover(Map.of("a", 0), List.of(new Update(1, "a", 0, 10), new Commit(1))));
+        check("a stolen page from a loser is undone", Map.of("b", 0),
+            () -&gt; recover(Map.of("b", 20), List.of(new Update(2, "b", 0, 20))));
+        check("a loser that wrote one key twice goes back to the very first value", Map.of("a", 0),
+            () -&gt; recover(Map.of("a", 2), List.of(new Update(2, "a", 0, 1), new Update(2, "a", 1, 2))));
+        check("winners and losers in one log", Map.of("a", 10, "b", 0, "c", 30), () -&gt; recover(
+            Map.of("a", 15, "b", 0, "c", 0),
+            List.of(new Update(1, "a", 0, 10), new Update(2, "b", 0, 20), new Commit(1), new Update(2, "a", 10, 15),
+                    new Update(3, "c", 0, 30), new Commit(3))));
+        check("recovering twice gives the same answer", "true", () -&gt; {
+            List&lt;Rec&gt; log = List.of(new Update(1, "a", 0, 10), new Commit(1), new Update(2, "a", 10, 11));
+            Map&lt;String, Integer&gt; once = recover(Map.of("a", 11), log);
+            return String.valueOf(once.equals(recover(once, log)));
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> After the redo loop the state is exactly "every logged update applied", whatever the disk held, so it no longer matters which pages were stolen or forced. The undo loop then peels the losers off newest first, and each step restores precisely the value that the step before it saw. Every write sets a value rather than adding to one, so running the whole thing again changes nothing: recovery is idempotent, which matters because the machine can crash during recovery too.</p>
+<p><b>Common mistake.</b> Undoing oldest first. With two writes to one key, the last undo applied is the <em>second</em> write's before image, so <code>a</code> ends at 1, a value that no correct history ever produced.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1 · WAL" data-answer="0">
+  <p class="q">A database uses a STEAL policy. So after a crash it must be able to…</p>
+  <div class="opts"><button>Undo uncommitted changes on disk</button><button>Redo every aborted transaction twice</button><button>Skip the log after commit</button><button>Force pages at each commit</button></div>
+  <p class="why">STEAL lets a dirty page with uncommitted changes reach the disk, so recovery may have to remove them: "Steal implies that during normal or restart rollback, some undo work might have to be performed" (ARIES §1).</p>
+  <ol class="whyopts"><li>A stolen page can hold a loser's change, which only undo can remove.</li><li>Redo is about committed work under NO-FORCE, and redoing twice changes nothing.</li><li>The log is what makes undo possible at all.</li><li>That's the FORCE policy, which is about commits, not about stolen pages.</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1 · WAL" data-answer="3">
+  <p class="q">Why must a page's log records reach disk <em>before</em> the page does?</p>
+  <div class="opts"><button>Pages are bigger than log records</button><button>The log is always stored separately</button><button>It makes the page writes sequential</button><button>Undo information must reach disk first</button></div>
+  <p class="why">If the page lands first and the system crashes, the disk holds a change whose before image exists only in lost memory. The "page before log" mode failed exactly there.</p>
+  <ol class="whyopts"><li>Size has nothing to do with it; the order protects undo information.</li><li>Where the log lives doesn't matter; the order of the writes does.</li><li>Page writes stay random. The <em>log</em> is the sequential part.</li><li>Then any stolen change can always be undone after a crash.</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1 · WAL" data-answer="1">
+  <div class="q"><p>Java. A loser wrote <code>a</code> twice; recovery undoes it like this. What prints?</p>
+<pre><code class="language-java">import java.util.*;
+
+public class UndoOrder {
+    record Update(int tx, String key, int before, int after) {}
+
+    public static void main(String[] args) {
+        // T2 never committed, and both its writes reached the disk (steal).
+        List&lt;Update&gt; log = List.of(new Update(2, "a", 0, 1), new Update(2, "a", 1, 2));
+        Map&lt;String, Integer&gt; disk = new HashMap&lt;&gt;(Map.of("a", 2));
+        for (Update u : log) disk.put(u.key(), u.before());     // "undo" the loser
+        System.out.println("a=" + disk.get("a"));
+    }
+}</code></pre></div>
+  <div class="opts"><button>Prints a=0</button><button>Prints a=1</button><button>Prints a=2</button><button>Throws exception</button></div>
+  <p class="why">The loop restores before images oldest first, so the last thing it writes is the second update's before image, 1. Undo must run newest first to end at 0.</p>
+  <ol class="whyopts"><li>That's the right answer, and it needs the loop reversed.</li><li>The final write is <code>before = 1</code> from the second update.</li><li>Both updates are undone; the disk's 2 is overwritten.</li><li><code>HashMap.put</code> on an existing key just replaces the value.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>LSNs, CLRs and checkpoints</h2><span class="t">~20 min</span></div>
+
+<p>Part 1's recovery replayed the whole log and assumed one key per page. Real systems have many records per page, logs measured in gigabytes, and transactions that abort while running. <dfn>ARIES</dfn> ("Algorithm for Recovery and Isolation Exploiting Semantics", developed at IBM for DB2, Mohan et al. 1992) handles all of it with a few numbers. CMU's notes summarise its three ideas: write-ahead logging with STEAL + NO-FORCE, "Repeating History During Redo", and "Logging Changes During Undo" (<a href="https://15445.courses.cs.cmu.edu/fall2025/notes/22-recovery.pdf">CMU 15-445 Fall 2025, <em>Database Crash Recovery</em></a>).</p>
+<table class="cmds">
+  <tr><th>Name</th><th>Where</th><th>Meaning (CMU, Table 1)</th></tr>
+  <tr><td><code>LSN</code></td><td>every log record</td><td>a unique, increasing log sequence number</td></tr>
+  <tr><td><code>prevLSN</code></td><td>every record</td><td>the same transaction's previous record: a linked list per transaction</td></tr>
+  <tr><td><code>pageLSN</code></td><td>each page</td><td>"Newest update to page x"</td></tr>
+  <tr><td><code>flushedLSN</code></td><td>memory</td><td>"Last LSN in log on disk"</td></tr>
+  <tr><td><code>recLSN</code></td><td>dirty page table</td><td>"Oldest update to page x since it was last flushed"</td></tr>
+  <tr><td><code>lastLSN</code></td><td>active transaction table</td><td>the transaction's newest record</td></tr>
+  <tr><td><code>MasterRecord</code></td><td>disk</td><td>"LSN of latest checkpoint"</td></tr>
+</table>
+<p>With these, the write-ahead rule becomes one comparison: before writing page <em>i</em>, flush the log until "pageLSN<sub>i</sub> ≤ flushedLSN" (CMU, Figure 1). Three more pieces complete normal processing:</p>
+<ul>
+  <li><b>Commit.</b> Append COMMIT, flush the log through it, acknowledge, and later append TXN-END. TXN-END records "do not need to be flushed immediately" (CMU).</li>
+  <li><b>Abort with CLRs.</b> Walk the transaction's prevLSN chain backwards, undo each update, and log each undo as a <dfn>compensation log record</dfn> (CLR). A CLR has "all the fields of an update log record plus the undoNextLSN pointer (i.e., the next-to-be-undone LSN)" (CMU). In the paper: "a CLR's update is never undone and hence CLRs are viewed as redo-only log records" (ARIES §1).</li>
+  <li><b>Fuzzy checkpoints.</b> Write CHECKPOINT-BEGIN, then CHECKPOINT-END carrying a copy of the active transaction table (ATT) and dirty page table (DPT), without stopping anyone. Once it's durable, the MasterRecord points at the BEGIN. CMU: a fuzzy checkpoint "is where the DBMS allows other transactions to continue to run. This is what ARIES uses."</li>
+</ul>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Aries.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.TreeMap
+
+// Every log record has an LSN (its position, from 1) and prev: the same transaction's previous LSN (0 = none).
+sealed interface Rec { val lsn: Int; val tx: Int; val prev: Int }
+data class Update(override val lsn: Int, override val tx: Int, override val prev: Int,
+                  val page: Int, val key: String, val before: Int, val after: Int) : Rec {
+    override fun toString() = "$lsn T$tx UPDATE P$page $key: $before→$after prev=$prev"
+}
+data class Clr(override val lsn: Int, override val tx: Int, override val prev: Int,
+               val page: Int, val key: String, val value: Int, val undoNext: Int) : Rec {
+    override fun toString() = "$lsn T$tx CLR P$page $key=$value prev=$prev undoNext=$undoNext"
+}
+data class Commit(override val lsn: Int, override val tx: Int, override val prev: Int) : Rec {
+    override fun toString() = "$lsn T$tx COMMIT prev=$prev"
+}
+data class Abort(override val lsn: Int, override val tx: Int, override val prev: Int) : Rec {
+    override fun toString() = "$lsn T$tx ABORT prev=$prev"
+}
+data class End(override val lsn: Int, override val tx: Int, override val prev: Int) : Rec {
+    override fun toString() = "$lsn T$tx END prev=$prev"
+}
+data class CkBegin(override val lsn: Int) : Rec {
+    override val tx = 0; override val prev = 0
+    override fun toString() = "$lsn CHECKPOINT-BEGIN"
+}
+data class CkEnd(override val lsn: Int, val att: Map&lt;Int, Int&gt;, val dpt: Map&lt;Int, Int&gt;) : Rec {
+    override val tx = 0; override val prev = 0
+    override fun toString() = "$lsn CHECKPOINT-END att=$att dpt=$dpt"
+}
+
+class Page(val data: TreeMap&lt;String, Int&gt;, var lsn: Int) {
+    fun copy() = Page(TreeMap(data), lsn)
+    override fun toString() = "$data pageLSN=$lsn"
+}
+
+fun pageOf(key: String) = (key[0] - 'a') / 2                  // a, b live on P0; c, d on P1
+
+class Db {
+    // Survives a crash:
+    val disk = TreeMap(mapOf(0 to Page(TreeMap(mapOf("a" to 0, "b" to 0)), 0),
+                             1 to Page(TreeMap(mapOf("c" to 0, "d" to 0)), 0)))
+    val log = mutableListOf&lt;Rec&gt;()
+    var flushedLsn = 0                                           // log records 1..flushedLsn are on disk
+    var master = 0                                               // LSN of the last complete CHECKPOINT-BEGIN
+    // Lost in a crash:
+    val pool = TreeMap&lt;Int, Page&gt;()                              // the buffer pool
+    val att = TreeMap&lt;Int, Int&gt;()                                // active transactions: tx -&gt; lastLSN
+    val dpt = TreeMap&lt;Int, Int&gt;()                                // dirty pages: page -&gt; recLSN
+
+    private fun &lt;R : Rec&gt; append(make: (lsn: Int) -&gt; R): R {
+        val r = make(log.size + 1); log += r
+        if (r.tx != 0) att[r.tx] = r.lsn
+        return r
+    }
+    private fun page(p: Int) = pool.getOrPut(p) { disk.getValue(p).copy() }
+    private fun apply(p: Int, key: String, value: Int, lsn: Int) {
+        val pg = page(p); pg.data[key] = value; pg.lsn = lsn
+        dpt.putIfAbsent(p, lsn)                                  // recLSN: first record that dirtied it
+    }
+    fun flushLog() { flushedLsn = log.size }
+
+    fun update(tx: Int, key: String, value: Int) {
+        val p = pageOf(key)
+        val r = append { Update(it, tx, att[tx] ?: 0, p, key, page(p).data.getValue(key), value) }
+        apply(p, key, value, r.lsn)
+    }
+    fun commit(tx: Int) {
+        append { Commit(it, tx, att.getValue(tx)) }
+        flushLog()                                               // durable now: safe to tell the client
+        append { End(it, tx, att.getValue(tx)) }; att.remove(tx)
+    }
+    fun abort(tx: Int) {
+        var next = append { Abort(it, tx, att.getValue(tx)) }.prev
+        while (next != 0) {                                      // walk the prev chain backwards
+            val u = log[next - 1] as Update
+            val c = append { Clr(it, tx, att.getValue(tx), u.page, u.key, u.before, undoNext = u.prev) }
+            apply(u.page, u.key, u.before, c.lsn)
+            next = u.prev
+        }
+        append { End(it, tx, att.getValue(tx)) }; att.remove(tx)
+    }
+    fun flushPage(p: Int) {
+        val pg = pool.getValue(p)
+        if (flushedLsn &lt; pg.lsn) { println("   WAL rule: pageLSN ${pg.lsn} &gt; flushedLSN $flushedLsn, flush log first"); flushLog() }
+        disk[p] = pg.copy(); dpt.remove(p)
+    }
+    fun checkpoint() {                                           // fuzzy: nobody waits
+        val begin = append { CkBegin(it) }
+        append { CkEnd(it, TreeMap(att), TreeMap(dpt)) }
+        flushLog(); master = begin.lsn
+    }
+}
+
+fun main() {
+    val db = Db()
+    db.update(1, "a", 10); db.update(2, "c", 20); db.update(1, "b", 11)
+    db.checkpoint()
+    db.update(2, "d", 21)
+    db.commit(1)
+    println("flush P1 while T2 is running (steal):"); db.flushPage(1)
+    db.update(3, "b", 30)
+    db.abort(2)
+    db.update(3, "c", 31)
+    println("flush P0:"); db.flushPage(0)
+    db.update(3, "a", 32)
+    println("before the crash: att=${db.att} dpt=${db.dpt} flushedLSN=${db.flushedLsn}")
+    db.pool.forEach { (p, pg) -&gt; println("   buffer P$p $pg") }
+    println("--- crash: the buffer pool, ATT, DPT and log records after ${db.flushedLsn} are gone ---")
+    println("master record -&gt; ${db.master}")
+    db.log.take(db.flushedLsn).forEach { println("   $it") }
+    db.disk.forEach { (p, pg) -&gt; println("   disk P$p $pg") }
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Aries.java</figcaption>
+<pre><code class="language-java">import java.util.*;
+import java.util.function.IntFunction;
+
+// Every log record has an LSN (its position, from 1) and prev: the same transaction's previous LSN (0 = none).
+public class Aries {
+    sealed interface Rec permits Update, Clr, Commit, Abort, End, CkBegin, CkEnd {
+        int lsn(); default int tx() { return 0; } default int prev() { return 0; }
+    }
+    record Update(int lsn, int tx, int prev, int page, String key, int before, int after) implements Rec {
+        public String toString() { return lsn + " T" + tx + " UPDATE P" + page + " " + key + ": " + before + "→" + after + " prev=" + prev; }
+    }
+    record Clr(int lsn, int tx, int prev, int page, String key, int value, int undoNext) implements Rec {
+        public String toString() { return lsn + " T" + tx + " CLR P" + page + " " + key + "=" + value + " prev=" + prev + " undoNext=" + undoNext; }
+    }
+    record Commit(int lsn, int tx, int prev) implements Rec {
+        public String toString() { return lsn + " T" + tx + " COMMIT prev=" + prev; }
+    }
+    record Abort(int lsn, int tx, int prev) implements Rec {
+        public String toString() { return lsn + " T" + tx + " ABORT prev=" + prev; }
+    }
+    record End(int lsn, int tx, int prev) implements Rec {
+        public String toString() { return lsn + " T" + tx + " END prev=" + prev; }
+    }
+    record CkBegin(int lsn) implements Rec {
+        public String toString() { return lsn + " CHECKPOINT-BEGIN"; }
+    }
+    record CkEnd(int lsn, Map&lt;Integer, Integer&gt; att, Map&lt;Integer, Integer&gt; dpt) implements Rec {
+        public String toString() { return lsn + " CHECKPOINT-END att=" + att + " dpt=" + dpt; }
+    }
+
+    static class Page {
+        final TreeMap&lt;String, Integer&gt; data; int lsn;
+        Page(TreeMap&lt;String, Integer&gt; data, int lsn) { this.data = data; this.lsn = lsn; }
+        Page copy() { return new Page(new TreeMap&lt;&gt;(data), lsn); }
+        public String toString() { return data + " pageLSN=" + lsn; }
+    }
+
+    static int pageOf(String key) { return (key.charAt(0) - 'a') / 2; }     // a, b live on P0; c, d on P1
+
+    static class Db {
+        // Survives a crash:
+        final TreeMap&lt;Integer, Page&gt; disk = new TreeMap&lt;&gt;(Map.of(
+            0, new Page(new TreeMap&lt;&gt;(Map.of("a", 0, "b", 0)), 0),
+            1, new Page(new TreeMap&lt;&gt;(Map.of("c", 0, "d", 0)), 0)));
+        final List&lt;Rec&gt; log = new ArrayList&lt;&gt;();
+        int flushedLsn = 0;                                      // log records 1..flushedLsn are on disk
+        int master = 0;                                          // LSN of the last complete CHECKPOINT-BEGIN
+        // Lost in a crash:
+        final TreeMap&lt;Integer, Page&gt; pool = new TreeMap&lt;&gt;();     // the buffer pool
+        final TreeMap&lt;Integer, Integer&gt; att = new TreeMap&lt;&gt;();   // active transactions: tx -&gt; lastLSN
+        final TreeMap&lt;Integer, Integer&gt; dpt = new TreeMap&lt;&gt;();   // dirty pages: page -&gt; recLSN
+
+        private &lt;R extends Rec&gt; R append(IntFunction&lt;R&gt; make) {
+            R r = make.apply(log.size() + 1); log.add(r);
+            if (r.tx() != 0) att.put(r.tx(), r.lsn());
+            return r;
+        }
+        private Page page(int p) { return pool.computeIfAbsent(p, k -&gt; disk.get(k).copy()); }
+        private void apply(int p, String key, int value, int lsn) {
+            Page pg = page(p); pg.data.put(key, value); pg.lsn = lsn;
+            dpt.putIfAbsent(p, lsn);                             // recLSN: first record that dirtied it
+        }
+        void flushLog() { flushedLsn = log.size(); }
+
+        void update(int tx, String key, int value) {
+            int p = pageOf(key);
+            int before = page(p).data.get(key);
+            Update r = append(lsn -&gt; new Update(lsn, tx, att.getOrDefault(tx, 0), p, key, before, value));
+            apply(p, key, value, r.lsn());
+        }
+        void commit(int tx) {
+            append(lsn -&gt; new Commit(lsn, tx, att.get(tx)));
+            flushLog();                                          // durable now: safe to tell the client
+            append(lsn -&gt; new End(lsn, tx, att.get(tx))); att.remove(tx);
+        }
+        void abort(int tx) {
+            int next = append(lsn -&gt; new Abort(lsn, tx, att.get(tx))).prev();
+            while (next != 0) {                                  // walk the prev chain backwards
+                Update u = (Update) log.get(next - 1);
+                Clr c = append(lsn -&gt; new Clr(lsn, tx, att.get(tx), u.page(), u.key(), u.before(), u.prev()));
+                apply(u.page(), u.key(), u.before(), c.lsn());
+                next = u.prev();
+            }
+            append(lsn -&gt; new End(lsn, tx, att.get(tx))); att.remove(tx);
+        }
+        void flushPage(int p) {
+            Page pg = pool.get(p);
+            if (flushedLsn &lt; pg.lsn) {
+                System.out.println("   WAL rule: pageLSN " + pg.lsn + " &gt; flushedLSN " + flushedLsn + ", flush log first");
+                flushLog();
+            }
+            disk.put(p, pg.copy()); dpt.remove(p);
+        }
+        void checkpoint() {                                      // fuzzy: nobody waits
+            CkBegin begin = append(CkBegin::new);
+            append(lsn -&gt; new CkEnd(lsn, new TreeMap&lt;&gt;(att), new TreeMap&lt;&gt;(dpt)));
+            flushLog(); master = begin.lsn();
+        }
+    }
+
+    public static void main(String[] args) {
+        Db db = new Db();
+        db.update(1, "a", 10); db.update(2, "c", 20); db.update(1, "b", 11);
+        db.checkpoint();
+        db.update(2, "d", 21);
+        db.commit(1);
+        System.out.println("flush P1 while T2 is running (steal):"); db.flushPage(1);
+        db.update(3, "b", 30);
+        db.abort(2);
+        db.update(3, "c", 31);
+        System.out.println("flush P0:"); db.flushPage(0);
+        db.update(3, "a", 32);
+        System.out.println("before the crash: att=" + db.att + " dpt=" + db.dpt + " flushedLSN=" + db.flushedLsn);
+        db.pool.forEach((p, pg) -&gt; System.out.println("   buffer P" + p + " " + pg));
+        System.out.println("--- crash: the buffer pool, ATT, DPT and log records after " + db.flushedLsn + " are gone ---");
+        System.out.println("master record -&gt; " + db.master);
+        db.log.subList(0, db.flushedLsn).forEach(r -&gt; System.out.println("   " + r));
+        db.disk.forEach((p, pg) -&gt; System.out.println("   disk P" + p + " " + pg));
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">flush P1 while T2 is running (steal):
+flush P0:
+   WAL rule: pageLSN 9 &gt; flushedLSN 7, flush log first
+before the crash: att={3=15} dpt={0=15, 1=11} flushedLSN=14
+   buffer P0 {a=32, b=30} pageLSN=15
+   buffer P1 {c=31, d=0} pageLSN=14
+--- crash: the buffer pool, ATT, DPT and log records after 14 are gone ---
+master record -&gt; 4
+   1 T1 UPDATE P0 a: 0→10 prev=0
+   2 T2 UPDATE P1 c: 0→20 prev=0
+   3 T1 UPDATE P0 b: 0→11 prev=1
+   4 CHECKPOINT-BEGIN
+   5 CHECKPOINT-END att={1=3, 2=2} dpt={0=1, 1=2}
+   6 T2 UPDATE P1 d: 0→21 prev=2
+   7 T1 COMMIT prev=3
+   8 T1 END prev=7
+   9 T3 UPDATE P0 b: 11→30 prev=0
+   10 T2 ABORT prev=6
+   11 T2 CLR P1 d=0 prev=10 undoNext=2
+   12 T2 CLR P1 c=0 prev=11 undoNext=0
+   13 T2 END prev=12
+   14 T3 UPDATE P1 c: 0→31 prev=9
+   disk P0 {a=10, b=30} pageLSN=9
+   disk P1 {c=20, d=21} pageLSN=6</pre>
+<p>Both languages print exactly these lines. Read the surviving log like a story:</p>
+<ul>
+  <li><b>LSN 5</b>, the checkpoint: T1 and T2 were running, and P0 and P1 were dirty since LSNs 1 and 2. Nobody waited for it.</li>
+  <li><b>Flushing P1</b> after LSN 7 was a <em>steal</em>: <code>c=20</code> and <code>d=21</code> belong to T2, which hadn't committed. No log flush was needed: the commit at 7 had already flushed past P1's pageLSN 6.</li>
+  <li><b>LSNs 10–13</b>, T2's abort: CLR 11 undoes LSN 6 and says "next, undo 2"; CLR 12 undoes LSN 2 and says "nothing left" (0). Follow <code>prev</code> instead and you'd visit 10, 6 and 2, the transaction's own history.</li>
+  <li><b>Flushing P0</b> needed the WAL rule: its pageLSN 9 was beyond flushedLSN 7, so the log went first.</li>
+  <li><b>The crash</b> lost T3's LSN 15 and every in-memory table. The disk is now a mess: P0 holds T3's uncommitted <code>b=30</code>, and P1 holds T2's <code>c=20, d=21</code>, which T2's abort undid only in memory. Part 3 repairs it.</li>
+</ul>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> <code>append { Update(it, …) }</code> passes a lambda that receives the new LSN, and the generic <code>&lt;R : Rec&gt;</code> return type means <code>append { CkBegin(it) }.lsn</code> needs no cast; Java does the same with <code>IntFunction&lt;R&gt;</code> and a method reference, <code>append(CkBegin::new)</code>. Named arguments make <code>undoNext = u.prev</code> readable at the call site. <code>getOrPut</code>, <code>putIfAbsent</code> and <code>getValue</code> map to Java's <code>computeIfAbsent</code>, <code>putIfAbsent</code> and <code>get</code>. Kotlin data classes need an explicit <code>override fun toString</code> here, just like the Java records.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: savepoints and a forgotten WAL check</div>
+  <ol>
+    <li>Add <code>rollbackTo(tx, lsn)</code>: a partial rollback that undoes the transaction's updates newer than <code>lsn</code>, writing CLRs, but no ABORT or END. Then let the transaction keep going and commit. What does the prev chain look like afterwards?</li>
+    <li>Delete the WAL check in <code>flushPage</code> and change the script so that P0 is flushed right after LSN 9. What's on disk, what's in the stable log, and what would recovery be unable to do?</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>After a partial rollback the chain runs through the CLRs, and the last CLR's <code>undoNext</code> points to the savepoint's record, so a later full abort jumps straight over the part already compensated. The ARIES title includes "Partial Rollbacks" for this reason. Without the WAL check, P0 reaches disk with <code>b=30</code> and pageLSN 9 while the stable log ends at 7: T3's update is on disk with no log record, so nothing can undo it. The final exercise's harness finds this bug in hundreds of runs.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p2">
+  <div class="label">Practice · Roll back a transaction, ARIES style</div>
+<p>A record's LSN is its position in the log, from 1. <code>prev</code> is the same transaction's previous LSN (0 = none). Write <code>abort(log, data, tx)</code> for a transaction that has only written <code>Update</code>s so far:</p>
+<ul>
+  <li>Append <code>Abort</code>, whose <code>prev</code> is the transaction's last LSN in the log.</li>
+  <li>Walk the transaction's <code>prev</code> chain backwards. For each update, restore its <code>before</code> value in <code>data</code> and append a <code>Clr</code> with <code>undoNext</code> = that update's <code>prev</code>.</li>
+  <li>Finish with <code>End</code>. Every new record's <code>prev</code> is the transaction's record just before it.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">sealed interface Rec { val lsn: Int; val tx: Int; val prev: Int }
+data class Update(override val lsn: Int, override val tx: Int, override val prev: Int, val key: String, val before: Int, val after: Int) : Rec
+data class Clr(override val lsn: Int, override val tx: Int, override val prev: Int, val key: String, val value: Int, val undoNext: Int) : Rec
+data class Abort(override val lsn: Int, override val tx: Int, override val prev: Int) : Rec
+data class End(override val lsn: Int, override val tx: Int, override val prev: Int) : Rec
+
+fun abort(log: MutableList&lt;Rec&gt;, data: MutableMap&lt;String, Int&gt;, tx: Int): Unit =
+    TODO("ABORT, then one CLR per update walking prev backwards, then END")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class AbortTest {
+    // T1 and T2 interleaved: T1 wrote a twice and b once, T2 wrote c.
+    private fun log() = mutableListOf&lt;Rec&gt;(
+        Update(1, 1, 0, "a", 0, 5), Update(2, 2, 0, "c", 0, 7), Update(3, 1, 1, "a", 5, 6), Update(4, 1, 3, "b", 0, 9))
+    private fun data() = mutableMapOf("a" to 6, "b" to 9, "c" to 7)
+
+    @Test fun `abort appends ABORT, one CLR per update, then END`() {
+        val log = log(); abort(log, data(), 1)
+        assertEquals(listOf("Abort", "Clr", "Clr", "Clr", "End"), log.drop(4).map { it::class.simpleName })
+        assertEquals("LSNs are positions", listOf(5, 6, 7, 8, 9), log.drop(4).map { it.lsn })
+    }
+
+    @Test fun `CLRs undo newest first and restore before images`() {
+        val log = log(); val data = data(); abort(log, data, 1)
+        assertEquals(listOf("b" to 0, "a" to 5, "a" to 0), log.filterIsInstance&lt;Clr&gt;().map { it.key to it.value })
+        assertEquals("T2's c is untouched", mapOf("a" to 0, "b" to 0, "c" to 7), data)
+    }
+
+    @Test fun `undoNext points at the next update still to undo`() {
+        val log = log(); abort(log, data(), 1)
+        assertEquals("CLR for 4 -&gt; 3, for 3 -&gt; 1, for 1 -&gt; 0", listOf(3, 1, 0), log.filterIsInstance&lt;Clr&gt;().map { it.undoNext })
+    }
+
+    @Test fun `prev chains the transaction's own records`() {
+        val log = log(); abort(log, data(), 1)
+        assertEquals("ABORT follows 4, then each record follows the last", listOf(4, 5, 6, 7, 8), log.drop(4).map { it.prev })
+    }
+
+    @Test fun `aborting T2 skips T1's records`() {
+        val log = log(); val data = data(); abort(log, data, 2)
+        assertEquals(listOf(2, 5, 6), log.drop(4).map { it.prev })
+        assertEquals("T1's a is untouched", 6, data["a"])
+        assertEquals(0, data["c"])
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    sealed interface Rec permits Update, Clr, Abort, End { int lsn(); int tx(); int prev(); }
+    record Update(int lsn, int tx, int prev, String key, int before, int after) implements Rec {}
+    record Clr(int lsn, int tx, int prev, String key, int value, int undoNext) implements Rec {}
+    record Abort(int lsn, int tx, int prev) implements Rec {}
+    record End(int lsn, int tx, int prev) implements Rec {}
+
+    static void abort(List&lt;Rec&gt; log, Map&lt;String, Integer&gt; data, int tx) {
+        throw new UnsupportedOperationException("TODO: ABORT, then one CLR per update walking prev backwards, then END");
+    }
+
+    // CHECKS
+    static List&lt;Rec&gt; log() {
+        return new ArrayList&lt;&gt;(List.of(new Update(1, 1, 0, "a", 0, 5), new Update(2, 2, 0, "c", 0, 7),
+                                       new Update(3, 1, 1, "a", 5, 6), new Update(4, 1, 3, "b", 0, 9)));
+    }
+    static Map&lt;String, Integer&gt; data() { return new TreeMap&lt;&gt;(Map.of("a", 6, "b", 9, "c", 7)); }
+
+    static List&lt;Object&gt; after4(List&lt;Rec&gt; log, java.util.function.Function&lt;Rec, Object&gt; f) {
+        List&lt;Object&gt; out = new ArrayList&lt;&gt;();
+        for (Rec r : log.subList(4, log.size())) out.add(f.apply(r));
+        return out;
+    }
+
+    public static void main(String[] args) {
+        check("abort appends ABORT, one CLR per update, then END", "[Abort, Clr, Clr, Clr, End] [5, 6, 7, 8, 9]", () -&gt; {
+            List&lt;Rec&gt; log = log(); abort(log, data(), 1);
+            return after4(log, r -&gt; r.getClass().getSimpleName()) + " " + after4(log, Rec::lsn);
+        });
+        check("CLRs undo newest first and restore before images", "[b=0, a=5, a=0] {a=0, b=0, c=7}", () -&gt; {
+            List&lt;Rec&gt; log = log(); Map&lt;String, Integer&gt; data = data(); abort(log, data, 1);
+            List&lt;String&gt; clrs = new ArrayList&lt;&gt;();
+            for (Rec r : log) if (r instanceof Clr c) clrs.add(c.key() + "=" + c.value());
+            return clrs + " " + data;
+        });
+        check("undoNext points at the next update still to undo", "[3, 1, 0]", () -&gt; {
+            List&lt;Rec&gt; log = log(); abort(log, data(), 1);
+            List&lt;Integer&gt; next = new ArrayList&lt;&gt;();
+            for (Rec r : log) if (r instanceof Clr c) next.add(c.undoNext());
+            return next.toString();
+        });
+        check("prev chains the transaction's own records", "[4, 5, 6, 7, 8]", () -&gt; {
+            List&lt;Rec&gt; log = log(); abort(log, data(), 1);
+            return after4(log, Rec::prev).toString();
+        });
+        check("aborting T2 skips T1's records", "[2, 5, 6] {a=6, b=9, c=0}", () -&gt; {
+            List&lt;Rec&gt; log = log(); Map&lt;String, Integer&gt; data = data(); abort(log, data, 2);
+            return after4(log, Rec::prev) + " " + data;
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>Find the transaction's newest record first: <code>log.last { it.tx == tx }.lsn</code>. The next LSN to append is always <code>log.size + 1</code>. Keep a variable <code>last</code> that you update after every append; it is the next record's <code>prev</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p>After appending <code>Abort</code>, start the walk at <code>log[last - 1].prev</code>, which is the newest update. Loop <code>while (next != 0)</code>: cast <code>log[next - 1]</code> to <code>Update</code>, restore <code>before</code>, append the CLR, then move to <code>u.prev</code>.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p>The CLR's <code>undoNext</code> is <code>u.prev</code>, the update <em>still</em> to undo, not <code>u.lsn</code>, the one you just undid. After the loop, append <code>End(log.size + 1, tx, last)</code>.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">sealed interface Rec { val lsn: Int; val tx: Int; val prev: Int }
+data class Update(override val lsn: Int, override val tx: Int, override val prev: Int, val key: String, val before: Int, val after: Int) : Rec
+data class Clr(override val lsn: Int, override val tx: Int, override val prev: Int, val key: String, val value: Int, val undoNext: Int) : Rec
+data class Abort(override val lsn: Int, override val tx: Int, override val prev: Int) : Rec
+data class End(override val lsn: Int, override val tx: Int, override val prev: Int) : Rec
+
+fun abort(log: MutableList&lt;Rec&gt;, data: MutableMap&lt;String, Int&gt;, tx: Int) {
+    var last = log.last { it.tx == tx }.lsn                      // the transaction's newest record
+    log += Abort(log.size + 1, tx, last); last = log.size
+    var next = log[last - 1].prev
+    while (next != 0) {
+        val u = log[next - 1] as Update
+        data[u.key] = u.before
+        log += Clr(log.size + 1, tx, last, u.key, u.before, undoNext = u.prev); last = log.size
+        next = u.prev
+    }
+    log += End(log.size + 1, tx, last)
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    sealed interface Rec permits Update, Clr, Abort, End { int lsn(); int tx(); int prev(); }
+    record Update(int lsn, int tx, int prev, String key, int before, int after) implements Rec {}
+    record Clr(int lsn, int tx, int prev, String key, int value, int undoNext) implements Rec {}
+    record Abort(int lsn, int tx, int prev) implements Rec {}
+    record End(int lsn, int tx, int prev) implements Rec {}
+
+    static void abort(List&lt;Rec&gt; log, Map&lt;String, Integer&gt; data, int tx) {
+        int last = 0;
+        for (Rec r : log) if (r.tx() == tx) last = r.lsn();               // the transaction's newest record
+        log.add(new Abort(log.size() + 1, tx, last)); last = log.size();
+        int next = log.get(last - 1).prev();
+        while (next != 0) {
+            Update u = (Update) log.get(next - 1);
+            data.put(u.key(), u.before());
+            log.add(new Clr(log.size() + 1, tx, last, u.key(), u.before(), u.prev())); last = log.size();
+            next = u.prev();
+        }
+        log.add(new End(log.size() + 1, tx, last));
+    }
+
+    // CHECKS
+    static List&lt;Rec&gt; log() {
+        return new ArrayList&lt;&gt;(List.of(new Update(1, 1, 0, "a", 0, 5), new Update(2, 2, 0, "c", 0, 7),
+                                       new Update(3, 1, 1, "a", 5, 6), new Update(4, 1, 3, "b", 0, 9)));
+    }
+    static Map&lt;String, Integer&gt; data() { return new TreeMap&lt;&gt;(Map.of("a", 6, "b", 9, "c", 7)); }
+
+    static List&lt;Object&gt; after4(List&lt;Rec&gt; log, java.util.function.Function&lt;Rec, Object&gt; f) {
+        List&lt;Object&gt; out = new ArrayList&lt;&gt;();
+        for (Rec r : log.subList(4, log.size())) out.add(f.apply(r));
+        return out;
+    }
+
+    public static void main(String[] args) {
+        check("abort appends ABORT, one CLR per update, then END", "[Abort, Clr, Clr, Clr, End] [5, 6, 7, 8, 9]", () -&gt; {
+            List&lt;Rec&gt; log = log(); abort(log, data(), 1);
+            return after4(log, r -&gt; r.getClass().getSimpleName()) + " " + after4(log, Rec::lsn);
+        });
+        check("CLRs undo newest first and restore before images", "[b=0, a=5, a=0] {a=0, b=0, c=7}", () -&gt; {
+            List&lt;Rec&gt; log = log(); Map&lt;String, Integer&gt; data = data(); abort(log, data, 1);
+            List&lt;String&gt; clrs = new ArrayList&lt;&gt;();
+            for (Rec r : log) if (r instanceof Clr c) clrs.add(c.key() + "=" + c.value());
+            return clrs + " " + data;
+        });
+        check("undoNext points at the next update still to undo", "[3, 1, 0]", () -&gt; {
+            List&lt;Rec&gt; log = log(); abort(log, data(), 1);
+            List&lt;Integer&gt; next = new ArrayList&lt;&gt;();
+            for (Rec r : log) if (r instanceof Clr c) next.add(c.undoNext());
+            return next.toString();
+        });
+        check("prev chains the transaction's own records", "[4, 5, 6, 7, 8]", () -&gt; {
+            List&lt;Rec&gt; log = log(); abort(log, data(), 1);
+            return after4(log, Rec::prev).toString();
+        });
+        check("aborting T2 skips T1's records", "[2, 5, 6] {a=6, b=9, c=0}", () -&gt; {
+            List&lt;Rec&gt; log = log(); Map&lt;String, Integer&gt; data = data(); abort(log, data, 2);
+            return after4(log, Rec::prev) + " " + data;
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> The <code>prev</code> chain is a linked list through the log that visits only this transaction's records, newest first, so other transactions' interleaved records are skipped for free. Each CLR records both the compensating write (for redo) and where the rollback stands (<code>undoNext</code>). In the ARIES paper's words, "the UndoNxtLSN field of the most recently written CLR keeps track of the progress of rollback": if the system crashes mid-abort, restart resumes from there instead of undoing anything twice.</p>
+<p><b>Common mistake.</b> Setting <code>undoNext</code> to the LSN of the update just undone. A restart that finds that CLR would jump back to the same update and compensate it again, writing a second CLR for it.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2 · Normal processing" data-answer="0">
+  <p class="q">A CLR's <code>undoNext</code> field tells recovery…</p>
+  <div class="opts"><button>Where the rollback should continue</button><button>Which page the CLR changed</button><button>When the transaction began running</button><button>How many CLRs came before</button></div>
+  <p class="why">It points at the next record still to undo, the predecessor of the one just compensated. The ARIES paper: it "tells the system from where to continue the rollback of the transaction, if a system failure were to interrupt the completion of the rollback".</p>
+  <ol class="whyopts"><li>It marks how far the rollback has got, so a crash never repeats undo work.</li><li>The page is in the CLR's own page field, as in an update record.</li><li>The prev chain leads back to the start; <code>undoNext</code> doesn't record it.</li><li>It's a pointer into the log, not a counter.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2 · Normal processing" data-answer="2">
+  <p class="q">The buffer pool wants to write page P to disk. Which must already hold?</p>
+  <div class="opts"><button><code>pageLSN(P) &gt; flushedLSN</code></button><button><code>recLSN(P) == pageLSN(P)</code></button><button><code>pageLSN(P) &lt;= flushedLSN</code></button><button><code>MasterRecord &gt;= pageLSN(P)</code></button></div>
+  <p class="why">Every log record that changed P, up to its newest (pageLSN), must be in the stable log first. That's the write-ahead rule as a comparison (CMU, <em>Database Crash Recovery</em>, Figure 1).</p>
+  <ol class="whyopts"><li>That's precisely the situation in which the page must <em>not</em> be written yet.</li><li>The two are equal only when one record dirtied the page; the rule doesn't need it.</li><li>The page's newest change is already on stable storage, so it can be undone or redone.</li><li>The checkpoint pointer has nothing to do with writing a single page.</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2 · Normal processing" data-answer="2">
+  <div class="q"><p>Kotlin. A rollback was interrupted by a crash. Which updates are still to undo?</p>
+<pre><code class="language-kotlin">data class R(val lsn: Int, val prev: Int, val undoNext: Int? = null)   // undoNext != null: a CLR
+
+fun main() {
+    // T1 wrote 1, 2, 3, then started rolling back: CLR 4 compensated record 3. Then the system crashed.
+    val log = listOf(R(1, 0), R(2, 1), R(3, 2), R(4, 3, undoNext = 2))
+    var next = 4
+    val undone = mutableListOf&lt;Int&gt;()
+    while (next != 0) {
+        val r = log[next - 1]
+        if (r.undoNext != null) next = r.undoNext
+        else { undone += r.lsn; next = r.prev }
+    }
+    println(undone)
+}</code></pre></div>
+  <div class="opts"><button><code>[3, 2, 1]</code></button><button><code>[4, 3, 2, 1]</code></button><button><code>[2, 1]</code></button><button><code>[1, 2]</code></button></div>
+  <p class="why">Record 4 is a CLR, so the walk jumps to its <code>undoNext</code>, 2, skipping record 3, which CLR 4 already compensated. Then 2 and 1 are undone by following <code>prev</code>.</p>
+  <ol class="whyopts"><li>Undoing 3 again would compensate it twice. That's what <code>undoNext</code> prevents.</li><li>A CLR itself is never undone: it's redo-only.</li><li>CLR 4 skips 3; then 2 and 1 follow by <code>prev</code>.</li><li>Undo always goes newest first.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>ARIES restart: analysis, redo, undo</h2><span class="t">~25 min</span></div>
+
+<p>After a crash, ARIES runs three passes. CMU's summary (<em>Database Crash Recovery</em>, §5):</p>
+<ol>
+  <li><b>Analysis.</b> Start at the checkpoint the MasterRecord points to, load its ATT and DPT, and scan forward. An END removes its transaction; any other record makes its transaction active (and a COMMIT marks it committed); an update to a page not in the DPT adds it, with recLSN = that LSN. The result: who was running at the crash, and which pages might be stale.</li>
+  <li><b>Redo.</b> "Repeat all actions starting from an appropriate point in the log (even txns that will abort)", from the smallest recLSN, including CLRs. Skip a record if its page isn't in the DPT, if its LSN is below the page's recLSN, or if the page's pageLSN on disk is already at least its LSN. Then write END for committed transactions.</li>
+  <li><b>Undo.</b> "Reverse the actions of transactions that did not commit before the crash", always taking the largest LSN among all losers next, and writing a CLR for every update undone. A CLR met on the way isn't undone; recovery jumps to its <code>undoNext</code>.</li>
+</ol>
+<p>Why redo the losers' updates, only to undo them? ARIES calls it the "paradigm of repeating history to redo all missing updates before performing the rollbacks of the loser transactions" (abstract). After redo, every page is exactly as it was at the crash, so its pageLSN tells the truth, and undo can treat a crash exactly like an ordinary abort in progress. The paper's §10 shows what goes wrong otherwise: "By not repeating history, the page-LSN is no longer a true indicator of the current state of the page."</p>
+<p>This program restarts from exactly what survived Part 2's crash, written out as data so the file runs on its own. Then it crashes the recovery itself, before each of its steps, with 20 seeds deciding when the buffer pool flushes pages, and recovers again.</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Restart.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.TreeMap
+
+// Every log record has an LSN (its position, from 1) and prev: the same transaction's previous LSN (0 = none).
+sealed interface Rec { val lsn: Int; val tx: Int; val prev: Int }
+data class Update(override val lsn: Int, override val tx: Int, override val prev: Int,
+                  val page: Int, val key: String, val before: Int, val after: Int) : Rec {
+    override fun toString() = "$lsn T$tx UPDATE P$page $key: $before→$after prev=$prev"
+}
+data class Clr(override val lsn: Int, override val tx: Int, override val prev: Int,
+               val page: Int, val key: String, val value: Int, val undoNext: Int) : Rec {
+    override fun toString() = "$lsn T$tx CLR P$page $key=$value prev=$prev undoNext=$undoNext"
+}
+data class Commit(override val lsn: Int, override val tx: Int, override val prev: Int) : Rec {
+    override fun toString() = "$lsn T$tx COMMIT prev=$prev"
+}
+data class Abort(override val lsn: Int, override val tx: Int, override val prev: Int) : Rec {
+    override fun toString() = "$lsn T$tx ABORT prev=$prev"
+}
+data class End(override val lsn: Int, override val tx: Int, override val prev: Int) : Rec {
+    override fun toString() = "$lsn T$tx END prev=$prev"
+}
+data class CkBegin(override val lsn: Int) : Rec {
+    override val tx = 0; override val prev = 0
+    override fun toString() = "$lsn CHECKPOINT-BEGIN"
+}
+data class CkEnd(override val lsn: Int, val att: Map&lt;Int, Int&gt;, val dpt: Map&lt;Int, Int&gt;) : Rec {
+    override val tx = 0; override val prev = 0
+    override fun toString() = "$lsn CHECKPOINT-END att=$att dpt=$dpt"
+}
+
+class Page(val data: TreeMap&lt;String, Int&gt;, var lsn: Int) {
+    fun copy() = Page(TreeMap(data), lsn)
+    override fun toString() = "$data pageLSN=$lsn"
+}
+
+data class Durable(val log: List&lt;Rec&gt;, val disk: Map&lt;Int, Page&gt;, val master: Int)   // what a crash leaves
+class Crash : RuntimeException()
+
+class Recovery(from: Durable, private val crashAt: Int, private val rnd: java.util.Random, private val say: (String) -&gt; Unit) {
+    val log = from.log.toMutableList()
+    var flushedLsn = log.size
+    val disk = TreeMap(from.disk.mapValues { it.value.copy() })
+    private val master = from.master
+    private val pool = TreeMap&lt;Int, Page&gt;()
+    val att = TreeMap&lt;Int, Int&gt;()                                // tx -&gt; lastLSN
+    val dpt = TreeMap&lt;Int, Int&gt;()                                // page -&gt; recLSN
+    val winners = sortedSetOf&lt;Int&gt;()                             // committed, but no END yet
+    private var steps = 0
+
+    private fun step() { if (++steps == crashAt) throw Crash() }
+    fun durable() = Durable(log.take(flushedLsn), disk.mapValues { it.value.copy() }, master)
+    private fun page(p: Int) = pool.getOrPut(p) { disk.getValue(p).copy() }
+    private fun flushLog() { if (flushedLsn &lt; log.size) { step(); flushedLsn = log.size } }
+    private fun maybeFlushPage() {                               // the buffer pool may write a page any time
+        if (pool.isEmpty() || rnd.nextInt(3) != 0) return
+        val p = pool.keys.elementAt(rnd.nextInt(pool.size))
+        if (flushedLsn &lt; pool.getValue(p).lsn) flushLog()        // still the WAL rule
+        step(); disk[p] = pool.getValue(p).copy()
+    }
+    private fun &lt;R : Rec&gt; append(make: (Int) -&gt; R): R { step(); val r = make(log.size + 1); log += r; att[r.tx] = r.lsn; return r }
+
+    fun analysis() {
+        (log.getOrNull(master) as? CkEnd)?.let { att += it.att; dpt += it.dpt }   // the record after CHECKPOINT-BEGIN
+        for (r in log.drop(maxOf(master - 1, 0))) when (r) {
+            is End -&gt; { att.remove(r.tx); winners.remove(r.tx) }
+            is CkBegin, is CkEnd -&gt; {}
+            else -&gt; {
+                att[r.tx] = r.lsn
+                if (r is Commit) winners += r.tx
+                if (r is Update) dpt.putIfAbsent(r.page, r.lsn)
+                if (r is Clr) dpt.putIfAbsent(r.page, r.lsn)
+            }
+        }
+        say("analysis: att=$att dpt=$dpt committed=$winners")
+    }
+
+    fun redo() {
+        val start = dpt.values.minOrNull() ?: (log.size + 1)    // nothing dirty: nothing to redo
+        for (r in log.drop(start - 1)) {
+            val (p, key, value) = when (r) {
+                is Update -&gt; Triple(r.page, r.key, r.after)
+                is Clr -&gt; Triple(r.page, r.key, r.value)
+                else -&gt; continue
+            }
+            val why = when {
+                p !in dpt -&gt; "P$p not dirty"
+                r.lsn &lt; dpt.getValue(p) -&gt; "LSN &lt; recLSN ${dpt[p]}"
+                page(p).lsn &gt;= r.lsn -&gt; "pageLSN ${page(p).lsn} &gt;= LSN"
+                else -&gt; null
+            }
+            if (why != null) { say("redo: skip ${r.lsn} ($why)"); continue }
+            step(); page(p).data[key] = value; page(p).lsn = r.lsn
+            say("redo: ${r.lsn} sets $key=$value on P$p")
+            maybeFlushPage()
+        }
+        for (tx in winners) { append { End(it, tx, att.getValue(tx)) }; att.remove(tx) }
+    }
+
+    fun undo() {
+        val next = TreeMap(att)                                  // loser -&gt; next LSN to undo
+        while (next.isNotEmpty()) {
+            val (tx, lsn) = next.entries.maxBy { it.value }      // always the largest LSN first
+            val n = when (val r = log[lsn - 1]) {
+                is Update -&gt; {
+                    val c = append { Clr(it, tx, att.getValue(tx), r.page, r.key, r.before, undoNext = r.prev) }
+                    page(r.page).data[r.key] = r.before; page(r.page).lsn = c.lsn
+                    say("undo: $c"); maybeFlushPage(); r.prev
+                }
+                is Clr -&gt; r.undoNext                             // already compensated: jump over it
+                else -&gt; r.prev                                   // ABORT: keep walking
+            }
+            if (n == 0) { append { End(it, tx, att.getValue(tx)) }; att.remove(tx); next.remove(tx) } else next[tx] = n
+        }
+        flushLog()
+    }
+
+    fun run() = apply { analysis(); redo(); undo() }
+    fun state(): TreeMap&lt;String, Int&gt; = TreeMap&lt;String, Int&gt;().also { m -&gt; disk.keys.forEach { m += page(it).data } }
+}
+
+fun restart(d: Durable, crashAt: Int = 0, rnd: java.util.Random = java.util.Random(0), say: (String) -&gt; Unit = {}): Recovery =
+    Recovery(d, crashAt, rnd, say).run()
+
+fun main() {
+    val log = listOf(                                            // exactly what survived Aries.kt's crash
+        Update(1, 1, 0, 0, "a", 0, 10), Update(2, 2, 0, 1, "c", 0, 20), Update(3, 1, 1, 0, "b", 0, 11),
+        CkBegin(4), CkEnd(5, mapOf(1 to 3, 2 to 2), mapOf(0 to 1, 1 to 2)),
+        Update(6, 2, 2, 1, "d", 0, 21), Commit(7, 1, 3), End(8, 1, 7), Update(9, 3, 0, 0, "b", 11, 30),
+        Abort(10, 2, 6), Clr(11, 2, 10, 1, "d", 0, 2), Clr(12, 2, 11, 1, "c", 0, 0), End(13, 2, 12),
+        Update(14, 3, 9, 1, "c", 0, 31))
+    val disk = mapOf(0 to Page(TreeMap(mapOf("a" to 10, "b" to 30)), 9), 1 to Page(TreeMap(mapOf("c" to 20, "d" to 21)), 6))
+    val crashed = Durable(log, disk, master = 4)
+
+    val r = restart(crashed, say = ::println)
+    val want = r.state()
+    println("recovered: $want")
+    r.log.drop(log.size).forEach { println("   new log record $it") }
+
+    var runs = 0; var bad = 0; var maxClrs = 0; var resumed = 0
+    for (seed in 1L..20L) {                                      // seeds decide when pages get flushed
+        var j = 0
+        while (true) {                                           // crash before step 1, 2, ... until it finishes
+            val first = Recovery(crashed, ++j, java.util.Random(seed)) {}
+            val after = try { first.run(); break } catch (_: Crash) { first.durable() }
+            val second = restart(after, rnd = java.util.Random(seed))
+            runs++
+            if (after.log.any { it is Clr &amp;&amp; it.tx == 3 }) resumed++      // T3's undo had begun and survived
+            if (second.state() != want) bad++
+            val clrs = second.log.filterIsInstance&lt;Clr&gt;().groupingBy { it.tx to it.undoNext }.eachCount()
+            maxClrs = maxOf(maxClrs, clrs.values.max())
+        }
+    }
+    println("crash during recovery, then recover again: $runs runs, $bad wrong")
+    println("$resumed runs found T3's undo half done; at most $maxClrs CLR per undone update")
+}</code></pre></figure>
+  <figure class="java"><figcaption>JAVA · Restart.java</figcaption>
+<pre><code class="language-java">import java.util.*;
+import java.util.function.*;
+
+// Every log record has an LSN (its position, from 1) and prev: the same transaction's previous LSN (0 = none).
+public class Restart {
+    sealed interface Rec permits Update, Clr, Commit, Abort, End, CkBegin, CkEnd {
+        int lsn(); default int tx() { return 0; } default int prev() { return 0; }
+    }
+    record Update(int lsn, int tx, int prev, int page, String key, int before, int after) implements Rec {
+        public String toString() { return lsn + " T" + tx + " UPDATE P" + page + " " + key + ": " + before + "→" + after + " prev=" + prev; }
+    }
+    record Clr(int lsn, int tx, int prev, int page, String key, int value, int undoNext) implements Rec {
+        public String toString() { return lsn + " T" + tx + " CLR P" + page + " " + key + "=" + value + " prev=" + prev + " undoNext=" + undoNext; }
+    }
+    record Commit(int lsn, int tx, int prev) implements Rec {
+        public String toString() { return lsn + " T" + tx + " COMMIT prev=" + prev; }
+    }
+    record Abort(int lsn, int tx, int prev) implements Rec {
+        public String toString() { return lsn + " T" + tx + " ABORT prev=" + prev; }
+    }
+    record End(int lsn, int tx, int prev) implements Rec {
+        public String toString() { return lsn + " T" + tx + " END prev=" + prev; }
+    }
+    record CkBegin(int lsn) implements Rec {
+        public String toString() { return lsn + " CHECKPOINT-BEGIN"; }
+    }
+    record CkEnd(int lsn, Map&lt;Integer, Integer&gt; att, Map&lt;Integer, Integer&gt; dpt) implements Rec {
+        public String toString() { return lsn + " CHECKPOINT-END att=" + att + " dpt=" + dpt; }
+    }
+
+    static class Page {
+        final TreeMap&lt;String, Integer&gt; data; int lsn;
+        Page(TreeMap&lt;String, Integer&gt; data, int lsn) { this.data = data; this.lsn = lsn; }
+        Page copy() { return new Page(new TreeMap&lt;&gt;(data), lsn); }
+        public String toString() { return data + " pageLSN=" + lsn; }
+    }
+
+
+    record Durable(List&lt;Rec&gt; log, Map&lt;Integer, Page&gt; disk, int master) {}  // what a crash leaves
+    static class Crash extends RuntimeException {}
+
+    static class Recovery {
+        final List&lt;Rec&gt; log; int flushedLsn;
+        final TreeMap&lt;Integer, Page&gt; disk = new TreeMap&lt;&gt;();
+        private final int master, crashAt;
+        private final Random rnd; private final Consumer&lt;String&gt; say;
+        private final TreeMap&lt;Integer, Page&gt; pool = new TreeMap&lt;&gt;();
+        final TreeMap&lt;Integer, Integer&gt; att = new TreeMap&lt;&gt;();   // tx -&gt; lastLSN
+        final TreeMap&lt;Integer, Integer&gt; dpt = new TreeMap&lt;&gt;();   // page -&gt; recLSN
+        final TreeSet&lt;Integer&gt; winners = new TreeSet&lt;&gt;();        // committed, but no END yet
+        private int steps = 0;
+
+        Recovery(Durable from, int crashAt, Random rnd, Consumer&lt;String&gt; say) {
+            log = new ArrayList&lt;&gt;(from.log()); flushedLsn = log.size();
+            from.disk().forEach((p, pg) -&gt; disk.put(p, pg.copy()));
+            master = from.master(); this.crashAt = crashAt; this.rnd = rnd; this.say = say;
+        }
+        private void step() { if (++steps == crashAt) throw new Crash(); }
+        Durable durable() {
+            TreeMap&lt;Integer, Page&gt; d = new TreeMap&lt;&gt;();
+            disk.forEach((p, pg) -&gt; d.put(p, pg.copy()));
+            return new Durable(new ArrayList&lt;&gt;(log.subList(0, flushedLsn)), d, master);
+        }
+        private Page page(int p) { return pool.computeIfAbsent(p, k -&gt; disk.get(k).copy()); }
+        private void flushLog() { if (flushedLsn &lt; log.size()) { step(); flushedLsn = log.size(); } }
+        private void maybeFlushPage() {                          // the buffer pool may write a page any time
+            if (pool.isEmpty() || rnd.nextInt(3) != 0) return;
+            int p = new ArrayList&lt;&gt;(pool.keySet()).get(rnd.nextInt(pool.size()));
+            if (flushedLsn &lt; pool.get(p).lsn) flushLog();        // still the WAL rule
+            step(); disk.put(p, pool.get(p).copy());
+        }
+        private &lt;R extends Rec&gt; R append(IntFunction&lt;R&gt; make) {
+            step(); R r = make.apply(log.size() + 1); log.add(r); att.put(r.tx(), r.lsn()); return r;
+        }
+
+        void analysis() {
+            if (master &lt; log.size() &amp;&amp; log.get(master) instanceof CkEnd e) { att.putAll(e.att()); dpt.putAll(e.dpt()); }
+            for (Rec r : log.subList(Math.max(master - 1, 0), log.size())) {
+                switch (r) {
+                    case End e -&gt; { att.remove(e.tx()); winners.remove(e.tx()); }
+                    case CkBegin b -&gt; {}
+                    case CkEnd e -&gt; {}
+                    default -&gt; {
+                        att.put(r.tx(), r.lsn());
+                        if (r instanceof Commit) winners.add(r.tx());
+                        if (r instanceof Update u) dpt.putIfAbsent(u.page(), u.lsn());
+                        if (r instanceof Clr c) dpt.putIfAbsent(c.page(), c.lsn());
+                    }
+                }
+            }
+            say.accept("analysis: att=" + att + " dpt=" + dpt + " committed=" + winners);
+        }
+
+        void redo() {
+            int start = dpt.isEmpty() ? log.size() + 1 : Collections.min(dpt.values());  // nothing dirty: nothing to redo
+            for (Rec r : log.subList(start - 1, log.size())) {
+                int p; String key; int value;
+                if (r instanceof Update u) { p = u.page(); key = u.key(); value = u.after(); }
+                else if (r instanceof Clr c) { p = c.page(); key = c.key(); value = c.value(); }
+                else continue;
+                String why = !dpt.containsKey(p) ? "P" + p + " not dirty"
+                    : r.lsn() &lt; dpt.get(p) ? "LSN &lt; recLSN " + dpt.get(p)
+                    : page(p).lsn &gt;= r.lsn() ? "pageLSN " + page(p).lsn + " &gt;= LSN" : null;
+                if (why != null) { say.accept("redo: skip " + r.lsn() + " (" + why + ")"); continue; }
+                step(); page(p).data.put(key, value); page(p).lsn = r.lsn();
+                say.accept("redo: " + r.lsn() + " sets " + key + "=" + value + " on P" + p);
+                maybeFlushPage();
+            }
+            for (int tx : winners) { append(lsn -&gt; new End(lsn, tx, att.get(tx))); att.remove(tx); }
+        }
+
+        void undo() {
+            TreeMap&lt;Integer, Integer&gt; next = new TreeMap&lt;&gt;(att);  // loser -&gt; next LSN to undo
+            while (!next.isEmpty()) {
+                var e = Collections.max(next.entrySet(), Map.Entry.comparingByValue());  // largest LSN first
+                int tx = e.getKey();
+                Rec r = log.get(e.getValue() - 1);
+                int n = switch (r) {
+                    case Update u -&gt; {
+                        Clr c = append(lsn -&gt; new Clr(lsn, tx, att.get(tx), u.page(), u.key(), u.before(), u.prev()));
+                        page(u.page()).data.put(u.key(), u.before()); page(u.page()).lsn = c.lsn();
+                        say.accept("undo: " + c); maybeFlushPage(); yield u.prev();
+                    }
+                    case Clr c -&gt; c.undoNext();                  // already compensated: jump over it
+                    default -&gt; r.prev();                          // ABORT: keep walking
+                };
+                if (n == 0) { append(lsn -&gt; new End(lsn, tx, att.get(tx))); att.remove(tx); next.remove(tx); }
+                else next.put(tx, n);
+            }
+            flushLog();
+        }
+
+        Recovery run() { analysis(); redo(); undo(); return this; }
+
+        TreeMap&lt;String, Integer&gt; state() {
+            TreeMap&lt;String, Integer&gt; m = new TreeMap&lt;&gt;();
+            for (int p : disk.keySet()) m.putAll(page(p).data);
+            return m;
+        }
+    }
+
+    static Recovery restart(Durable d, Random rnd, Consumer&lt;String&gt; say) { return new Recovery(d, 0, rnd, say).run(); }
+
+    public static void main(String[] args) {
+        List&lt;Rec&gt; log = List.of(                                 // exactly what survived Aries.java's crash
+            new Update(1, 1, 0, 0, "a", 0, 10), new Update(2, 2, 0, 1, "c", 0, 20), new Update(3, 1, 1, 0, "b", 0, 11),
+            new CkBegin(4), new CkEnd(5, new TreeMap&lt;&gt;(Map.of(1, 3, 2, 2)), new TreeMap&lt;&gt;(Map.of(0, 1, 1, 2))),
+            new Update(6, 2, 2, 1, "d", 0, 21), new Commit(7, 1, 3), new End(8, 1, 7), new Update(9, 3, 0, 0, "b", 11, 30),
+            new Abort(10, 2, 6), new Clr(11, 2, 10, 1, "d", 0, 2), new Clr(12, 2, 11, 1, "c", 0, 0), new End(13, 2, 12),
+            new Update(14, 3, 9, 1, "c", 0, 31));
+        Map&lt;Integer, Page&gt; disk = Map.of(0, new Page(new TreeMap&lt;&gt;(Map.of("a", 10, "b", 30)), 9),
+                                         1, new Page(new TreeMap&lt;&gt;(Map.of("c", 20, "d", 21)), 6));
+        Durable crashed = new Durable(log, disk, 4);
+
+        Recovery r = restart(crashed, new Random(0), System.out::println);
+        TreeMap&lt;String, Integer&gt; want = r.state();
+        System.out.println("recovered: " + want);
+        r.log.subList(log.size(), r.log.size()).forEach(x -&gt; System.out.println("   new log record " + x));
+
+        int runs = 0, bad = 0, maxClrs = 0, resumed = 0;
+        for (long seed = 1; seed &lt;= 20; seed++) {                // seeds decide when pages get flushed
+            for (int j = 1; ; j++) {                             // crash before step 1, 2, ... until it finishes
+                Recovery first = new Recovery(crashed, j, new Random(seed), s -&gt; {});
+                Durable after;
+                try { first.run(); break; } catch (Crash c) { after = first.durable(); }
+                Recovery second = restart(after, new Random(seed), s -&gt; {});
+                runs++;
+                if (after.log().stream().anyMatch(x -&gt; x instanceof Clr c &amp;&amp; c.tx() == 3)) resumed++;  // T3's undo had begun and survived
+                if (!second.state().equals(want)) bad++;
+                Map&lt;String, Integer&gt; clrs = new HashMap&lt;&gt;();
+                for (Rec x : second.log) if (x instanceof Clr c) clrs.merge(c.tx() + "/" + c.undoNext(), 1, Integer::sum);
+                maxClrs = Math.max(maxClrs, Collections.max(clrs.values()));
+            }
+        }
+        System.out.println("crash during recovery, then recover again: " + runs + " runs, " + bad + " wrong");
+        System.out.println(resumed + " runs found T3's undo half done; at most " + maxClrs + " CLR per undone update");
+    }
+}</code></pre></figure>
+</div>
+<pre class="out">analysis: att={3=14} dpt={0=1, 1=2} committed=[]
+redo: skip 1 (pageLSN 9 &gt;= LSN)
+redo: skip 2 (pageLSN 6 &gt;= LSN)
+redo: skip 3 (pageLSN 9 &gt;= LSN)
+redo: skip 6 (pageLSN 6 &gt;= LSN)
+redo: skip 9 (pageLSN 9 &gt;= LSN)
+redo: 11 sets d=0 on P1
+redo: 12 sets c=0 on P1
+redo: 14 sets c=31 on P1
+undo: 15 T3 CLR P1 c=0 prev=14 undoNext=9
+undo: 16 T3 CLR P0 b=11 prev=15 undoNext=0
+recovered: {a=10, b=11, c=0, d=0}
+   new log record 15 T3 CLR P1 c=0 prev=14 undoNext=9
+   new log record 16 T3 CLR P0 b=11 prev=15 undoNext=0
+   new log record 17 T3 END prev=16
+crash during recovery, then recover again: 180 runs, 0 wrong
+27 runs found T3's undo half done; at most 1 CLR per undone update</pre>
+<p>Both languages print exactly these lines.</p>
+<ul>
+  <li><b>Analysis</b> found one loser, T3 (last LSN 14). T1 ended at 8 and T2 at 13, so neither needs anything. The DPT still says P1 is dirty since 2, though P1 was flushed at LSN 7: the checkpoint didn't know that, and analysis is conservative.</li>
+  <li><b>Redo</b> skipped five records because the pages on disk already had them (pageLSN 9 and 6), then repeated history: CLRs 11 and 12 (T2's abort, which never reached disk) and T3's 14, a loser's update, redone on purpose.</li>
+  <li><b>Undo</b> rolled T3 back newest first: CLR 15 for LSN 14, CLR 16 for LSN 9, then END. The result is exactly T1's committed writes, <code>a=10, b=11</code>.</li>
+  <li><b>The crash test</b>: in 27 of the 180 runs, the first recovery had already flushed a CLR for T3 before crashing. The second recovery redid that CLR, followed its <code>undoNext</code>, and never compensated any update twice. That's the paper's promise: "a bounded amount of logging is ensured during rollbacks even in the face of repeated failures during restart".</li>
+</ul>
+<p class="note"><b>What we left out.</b> Real ARIES takes a checkpoint at the end of restart; logs operations, not whole values, so undo can be logical (a B-tree key may have moved to another page); handles a COMMIT before a checkpoint without an END (the ATT stores a status); and protects pages against torn writes: with <code>full_page_writes</code> on, PostgreSQL "writes the entire content of each disk page to WAL during the first modification of that page after a checkpoint" (<a href="https://www.postgresql.org/docs/current/runtime-config-wal.html">PostgreSQL: WAL configuration</a>). CMU's lectures cover the rest.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> <code>val (p, key, value) = when (r) { … else -&gt; continue }</code> destructures a <code>Triple</code> and skips non-page records in one expression; Java declares three variables and assigns them in an <code>if</code> chain. <code>maxBy { it.value }</code> picks the next loser; Java uses <code>Collections.max</code> with <code>Map.Entry.comparingByValue()</code>. <code>(log.getOrNull(master) as? CkEnd)?.let { … }</code> safely reads "the record after the checkpoint, if it's a CHECKPOINT-END". Java 21's pattern <code>switch</code> on the sealed <code>Rec</code> is as exhaustive as Kotlin's <code>when</code>.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: break it and watch</div>
+  <ol>
+    <li>In <code>redo</code>, skip the update records of transactions that are not committed ("redo winners only"). Rerun. Is the recovered state still right for this log? Why, and when would it stop being right?</li>
+    <li>Put redo back. Now make the undo pass treat a CLR like an update: restore the CLR's value with a new CLR, then follow its <code>prev</code>. What does the crash test report?</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>1: the state is still <code>{a=10, b=11, c=0, d=0}</code>, and the crash test still passes. LSN 14 is never redone, so undoing it restores a <code>c=0</code> that was already there: harmless, because our records hold whole before images. The paper says exactly this: undoing an action whose effect is not present "will be harmless only under certain conditions; for example, with physical/byte-oriented" logging (§10). With logical undo (a B-tree delete, an increment) it corrupts data, and the pageLSN can no longer tell you which case you're in. 2: the values still come out right, but the last line reports "at most 2 CLR per undone update": after a crash during undo, the second restart compensates the CLR and then undoes the original update again. Each further crash could add more. That's the unbounded logging that <code>undoNext</code> exists to stop.</p>
+  </details>
+</div>
+
+<div class="practice" data-id="p3">
+  <div class="label">Practice · The analysis pass and the redo test</div>
+<p>The log handed to <code>analysis</code> starts at the last checkpoint: its first record is a <code>CkEnd</code> carrying the active transaction table (tx → lastLSN) and dirty page table (page → recLSN). Scan forward and return the two tables as they stood at the crash, plus the transactions that committed but have no <code>End</code> yet.</p>
+<ul>
+  <li><code>End</code> removes a transaction. Any other transaction record sets its lastLSN; <code>Commit</code> also marks it committed.</li>
+  <li>An <code>Update</code> to a page not in the DPT adds it with recLSN = that LSN. A page already there keeps its older recLSN.</li>
+  <li><code>shouldRedo</code>: redo only if the page is in the DPT, the LSN is at least its recLSN, and the page's on-disk pageLSN is older than the LSN.</li>
+</ul>
+  <pre class="pg-src"><code class="language-kotlin">sealed interface Rec { val lsn: Int }
+data class Update(override val lsn: Int, val tx: Int, val page: Int) : Rec
+data class Commit(override val lsn: Int, val tx: Int) : Rec
+data class End(override val lsn: Int, val tx: Int) : Rec
+data class CkEnd(override val lsn: Int, val att: Map&lt;Int, Int&gt;, val dpt: Map&lt;Int, Int&gt;) : Rec
+
+data class Tables(val att: Map&lt;Int, Int&gt;, val dpt: Map&lt;Int, Int&gt;, val committed: Set&lt;Int&gt;)
+
+fun analysis(log: List&lt;Rec&gt;): Tables = TODO("start from the CkEnd's tables, then scan forward")
+
+fun shouldRedo(lsn: Int, page: Int, dpt: Map&lt;Int, Int&gt;, pageLsn: Int): Boolean =
+    TODO("dirty, not older than recLSN, and newer than the page on disk")</code></pre>
+  <div class="pg-bar"><button type="button" class="btn pg-run">▶ Run the checks</button> <span class="pg-status">Kotlin runs here (online, via the Kotlin Playground).</span></div>
+  <details class="pg-checks"><summary>See the checks the button runs</summary>
+  <pre><code class="language-kotlin">import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AnalysisTest {
+    // The checkpoint saw T1 (last 3) and T2 (last 2); P0 dirty since 1, P1 dirty since 2.
+    private val ck = CkEnd(5, mapOf(1 to 3, 2 to 2), mapOf(0 to 1, 1 to 2))
+
+    @Test fun `the checkpoint's tables are the starting point`() {
+        assertEquals(Tables(mapOf(1 to 3, 2 to 2), mapOf(0 to 1, 1 to 2), emptySet()), analysis(listOf(ck)))
+    }
+
+    @Test fun `END removes a transaction, COMMIT without END stays and is marked`() {
+        val t = analysis(listOf(ck, Commit(6, 1), End(7, 1), Commit(8, 2)))
+        assertEquals(mapOf(2 to 8), t.att)
+        assertEquals(setOf(2), t.committed)
+    }
+
+    @Test fun `a new transaction and a new dirty page are added`() {
+        val t = analysis(listOf(CkEnd(5, emptyMap(), emptyMap()), Update(6, 3, 2), Update(7, 3, 2)))
+        assertEquals(mapOf(3 to 7), t.att)
+        assertEquals("recLSN is the FIRST record that dirtied P2", mapOf(2 to 6), t.dpt)
+    }
+
+    @Test fun `a page already in the DPT keeps its older recLSN`() {
+        val t = analysis(listOf(ck, Update(6, 2, 1)))
+        assertEquals(mapOf(0 to 1, 1 to 2), t.dpt)
+    }
+
+    @Test fun `the three redo tests`() {
+        val dpt = mapOf(1 to 20)
+        assertFalse("P2 is not dirty", shouldRedo(31, 2, dpt, 0))
+        assertFalse("10 is older than recLSN 20", shouldRedo(10, 1, dpt, 0))
+        assertFalse("the page on disk already has 22", shouldRedo(22, 1, dpt, 25))
+        assertTrue("30 is newer than pageLSN 25", shouldRedo(30, 1, dpt, 25))
+        assertTrue("LSN equal to recLSN counts", shouldRedo(20, 1, dpt, 0))
+    }
+}</code></pre>
+  </details>
+  <details class="pg-java"><summary>Java version: run it in IntelliJ</summary>
+  <p>Paste this into IntelliJ as <code>Practice.java</code> and do the same task in Java. Then run it: every line should start with <code>PASS</code>.</p>
+  <pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    sealed interface Rec permits Update, Commit, End, CkEnd { int lsn(); }
+    record Update(int lsn, int tx, int page) implements Rec {}
+    record Commit(int lsn, int tx) implements Rec {}
+    record End(int lsn, int tx) implements Rec {}
+    record CkEnd(int lsn, Map&lt;Integer, Integer&gt; att, Map&lt;Integer, Integer&gt; dpt) implements Rec {}
+
+    record Tables(Map&lt;Integer, Integer&gt; att, Map&lt;Integer, Integer&gt; dpt, Set&lt;Integer&gt; committed) {}
+
+    static Tables analysis(List&lt;Rec&gt; log) {
+        throw new UnsupportedOperationException("TODO: start from the CkEnd's tables, then scan forward");
+    }
+
+    static boolean shouldRedo(int lsn, int page, Map&lt;Integer, Integer&gt; dpt, int pageLsn) {
+        throw new UnsupportedOperationException("TODO: dirty, not older than recLSN, and newer than the page on disk");
+    }
+
+    // CHECKS
+    static final CkEnd CK = new CkEnd(5, Map.of(1, 3, 2, 2), Map.of(0, 1, 1, 2));
+
+    static String show(Tables t) { return new TreeMap&lt;&gt;(t.att()) + " " + new TreeMap&lt;&gt;(t.dpt()) + " " + new TreeSet&lt;&gt;(t.committed()); }
+
+    public static void main(String[] args) {
+        check("the checkpoint's tables are the starting point", "{1=3, 2=2} {0=1, 1=2} []", () -&gt; show(analysis(List.of(CK))));
+        check("END removes a transaction, COMMIT without END stays and is marked", "{2=8} {0=1, 1=2} [2]",
+            () -&gt; show(analysis(List.of(CK, new Commit(6, 1), new End(7, 1), new Commit(8, 2)))));
+        check("a new transaction and a new dirty page are added", "{3=7} {2=6} []",
+            () -&gt; show(analysis(List.of(new CkEnd(5, Map.of(), Map.of()), new Update(6, 3, 2), new Update(7, 3, 2)))));
+        check("a page already in the DPT keeps its older recLSN", "{1=3, 2=6} {0=1, 1=2} []",
+            () -&gt; show(analysis(List.of(CK, new Update(6, 2, 1)))));
+        check("the three redo tests", "false false false true true", () -&gt; {
+            Map&lt;Integer, Integer&gt; dpt = Map.of(1, 20);
+            return shouldRedo(31, 2, dpt, 0) + " " + shouldRedo(10, 1, dpt, 0) + " " + shouldRedo(22, 1, dpt, 25)
+                + " " + shouldRedo(30, 1, dpt, 25) + " " + shouldRedo(20, 1, dpt, 0);
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre>
+  </details>
+  <details class="hint"><summary>Hint 1 of 3</summary>
+<p>Copy the checkpoint's maps into mutable ones: <code>(log.first() as CkEnd).att.toMutableMap()</code>, and the same for <code>dpt</code>. Then <code>for (r in log.drop(1)) when (r) { … }</code> with one branch per record type.</p>
+  </details>
+  <details class="hint"><summary>Hint 2 of 3</summary>
+<p><code>Update</code>: <code>att[r.tx] = r.lsn</code> and <code>dpt.putIfAbsent(r.page, r.lsn)</code>. <code>Commit</code>: set lastLSN and add to <code>committed</code>. <code>End</code>: remove from both. A transaction that committed before the checkpoint without an END would need a status in the checkpoint too; this exercise leaves that out.</p>
+  </details>
+  <details class="hint"><summary>Hint 3 of 3</summary>
+<p><code>shouldRedo</code> is <code>val recLsn = dpt[page] ?: return false</code>, then <code>lsn &gt;= recLsn &amp;&amp; pageLsn &lt; lsn</code>. In Java, <code>dpt.get(page)</code> returns <code>null</code> for a clean page, so check it before unboxing.</p>
+  </details>
+  <details class="answer"><summary>Final answer</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · solution</figcaption>
+<pre><code class="language-kotlin">sealed interface Rec { val lsn: Int }
+data class Update(override val lsn: Int, val tx: Int, val page: Int) : Rec
+data class Commit(override val lsn: Int, val tx: Int) : Rec
+data class End(override val lsn: Int, val tx: Int) : Rec
+data class CkEnd(override val lsn: Int, val att: Map&lt;Int, Int&gt;, val dpt: Map&lt;Int, Int&gt;) : Rec
+
+data class Tables(val att: Map&lt;Int, Int&gt;, val dpt: Map&lt;Int, Int&gt;, val committed: Set&lt;Int&gt;)
+
+fun analysis(log: List&lt;Rec&gt;): Tables {
+    val start = log.first() as CkEnd
+    val att = start.att.toMutableMap(); val dpt = start.dpt.toMutableMap(); val committed = mutableSetOf&lt;Int&gt;()
+    for (r in log.drop(1)) when (r) {
+        is Update -&gt; { att[r.tx] = r.lsn; dpt.putIfAbsent(r.page, r.lsn) }   // recLSN: the OLDEST dirtying record
+        is Commit -&gt; { att[r.tx] = r.lsn; committed += r.tx }
+        is End -&gt; { att.remove(r.tx); committed -= r.tx }
+        is CkEnd -&gt; {}
+    }
+    return Tables(att, dpt, committed)
+}
+
+fun shouldRedo(lsn: Int, page: Int, dpt: Map&lt;Int, Int&gt;, pageLsn: Int): Boolean {
+    val recLsn = dpt[page] ?: return false          // flushed since the checkpoint: already on disk
+    return lsn &gt;= recLsn &amp;&amp; pageLsn &lt; lsn
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · solution</figcaption>
+<pre><code class="language-java">import java.util.*;
+
+public class Practice {
+    sealed interface Rec permits Update, Commit, End, CkEnd { int lsn(); }
+    record Update(int lsn, int tx, int page) implements Rec {}
+    record Commit(int lsn, int tx) implements Rec {}
+    record End(int lsn, int tx) implements Rec {}
+    record CkEnd(int lsn, Map&lt;Integer, Integer&gt; att, Map&lt;Integer, Integer&gt; dpt) implements Rec {}
+
+    record Tables(Map&lt;Integer, Integer&gt; att, Map&lt;Integer, Integer&gt; dpt, Set&lt;Integer&gt; committed) {}
+
+    static Tables analysis(List&lt;Rec&gt; log) {
+        CkEnd start = (CkEnd) log.get(0);
+        Map&lt;Integer, Integer&gt; att = new HashMap&lt;&gt;(start.att()), dpt = new HashMap&lt;&gt;(start.dpt());
+        Set&lt;Integer&gt; committed = new HashSet&lt;&gt;();
+        for (Rec r : log.subList(1, log.size())) {
+            if (r instanceof Update u) { att.put(u.tx(), u.lsn()); dpt.putIfAbsent(u.page(), u.lsn()); }  // recLSN: the OLDEST
+            else if (r instanceof Commit c) { att.put(c.tx(), c.lsn()); committed.add(c.tx()); }
+            else if (r instanceof End e) { att.remove(e.tx()); committed.remove(e.tx()); }
+        }
+        return new Tables(att, dpt, committed);
+    }
+
+    static boolean shouldRedo(int lsn, int page, Map&lt;Integer, Integer&gt; dpt, int pageLsn) {
+        Integer recLsn = dpt.get(page);
+        if (recLsn == null) return false;                 // flushed since the checkpoint: already on disk
+        return lsn &gt;= recLsn &amp;&amp; pageLsn &lt; lsn;
+    }
+
+    // CHECKS
+    static final CkEnd CK = new CkEnd(5, Map.of(1, 3, 2, 2), Map.of(0, 1, 1, 2));
+
+    static String show(Tables t) { return new TreeMap&lt;&gt;(t.att()) + " " + new TreeMap&lt;&gt;(t.dpt()) + " " + new TreeSet&lt;&gt;(t.committed()); }
+
+    public static void main(String[] args) {
+        check("the checkpoint's tables are the starting point", "{1=3, 2=2} {0=1, 1=2} []", () -&gt; show(analysis(List.of(CK))));
+        check("END removes a transaction, COMMIT without END stays and is marked", "{2=8} {0=1, 1=2} [2]",
+            () -&gt; show(analysis(List.of(CK, new Commit(6, 1), new End(7, 1), new Commit(8, 2)))));
+        check("a new transaction and a new dirty page are added", "{3=7} {2=6} []",
+            () -&gt; show(analysis(List.of(new CkEnd(5, Map.of(), Map.of()), new Update(6, 3, 2), new Update(7, 3, 2)))));
+        check("a page already in the DPT keeps its older recLSN", "{1=3, 2=6} {0=1, 1=2} []",
+            () -&gt; show(analysis(List.of(CK, new Update(6, 2, 1)))));
+        check("the three redo tests", "false false false true true", () -&gt; {
+            Map&lt;Integer, Integer&gt; dpt = Map.of(1, 20);
+            return shouldRedo(31, 2, dpt, 0) + " " + shouldRedo(10, 1, dpt, 0) + " " + shouldRedo(22, 1, dpt, 25)
+                + " " + shouldRedo(30, 1, dpt, 25) + " " + shouldRedo(20, 1, dpt, 0);
+        });
+    }
+
+    interface Check { Object get() throws Exception; }
+
+    static void check(String name, Object expected, Check actual) {
+        try {
+            Object got = actual.get();
+            System.out.println(Objects.equals(expected, got) ? "PASS " + name : "FAIL " + name + ": expected &lt;" + expected + "&gt; but was &lt;" + got + "&gt;");
+        } catch (Exception e) {
+            System.out.println("FAIL " + name + ": threw " + e);
+        }
+    }
+    // END CHECKS
+}</code></pre></figure>
+  </div>
+<p><b>Why it works.</b> The checkpoint gives the tables as they were at its start, and every later record says exactly how they changed, so a forward scan rebuilds them as of the crash. The DPT is deliberately conservative: a page flushed after the checkpoint still looks dirty, and the pageLSN test catches it. CMU's notes list the same three reasons to skip a redo: the page is not in the DPT, the LSN is less than its recLSN, or the page's pageLSN on disk is at least the LSN (<em>Database Crash Recovery</em>).</p>
+<p><b>Common mistake.</b> Writing <code>dpt[r.page] = r.lsn</code>, which keeps the <em>newest</em> record instead of the oldest. Redo then starts too late, and any older update that never reached the disk is silently lost.</p>
+  </details>
+</div>
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3 · Restart" data-answer="1">
+  <p class="q">Why does ARIES redo even the updates it will later undo?</p>
+  <div class="opts"><button>Because losers might commit after all</button><button>To rebuild the exact crash state</button><button>To make the log much shorter</button><button>Because redo writes CLRs for them</button></div>
+  <p class="why">Repeating history puts every page back exactly as it was at the crash, so pageLSNs are accurate and undo becomes an ordinary rollback of the losers.</p>
+  <ol class="whyopts"><li>A loser's fate is fixed: no COMMIT reached the stable log, so it never commits.</li><li>After redo the database is as it was at the crash, and undo works from there.</li><li>Redo writes nothing to the log; undo makes it longer, with CLRs.</li><li>Redo writes no log records. CLRs come from undo.</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3 · Restart" data-answer="0">
+  <p class="q">The system crashes again in the middle of the undo pass. On the next restart…</p>
+  <div class="opts"><button>CLRs skip work already undone</button><button>Every update is undone again</button><button>The database cannot be recovered</button><button>Committed transactions are rolled back</button></div>
+  <p class="why">Flushed CLRs are redone like any record, and their <code>undoNext</code> tells undo where to resume. 180 crash-during-recovery runs in Part 3 never compensated an update twice.</p>
+  <ol class="whyopts"><li>Redo repeats the CLRs, and undo resumes from the latest <code>undoNext</code>.</li><li>Without CLRs it might; with them, finished undo work is never repeated.</li><li>Recovery is designed to be restartable at any point.</li><li>Winners are identified by their COMMIT records and are never touched by undo.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3 · Restart" data-answer="3">
+  <div class="q"><p>Java. The redo pass's three tests on four update records. What prints?</p>
+<pre><code class="language-java">import java.util.*;
+
+public class RedoCheck {
+    record Upd(int lsn, int page) {}
+
+    public static void main(String[] args) {
+        Map&lt;Integer, Integer&gt; dpt = Map.of(1, 20);               // page -&gt; recLSN, from analysis
+        Map&lt;Integer, Integer&gt; pageLsn = Map.of(1, 25, 2, 40);    // pageLSN on disk
+        List&lt;Integer&gt; redone = new ArrayList&lt;&gt;();
+        for (Upd u : List.of(new Upd(10, 1), new Upd(22, 1), new Upd(30, 1), new Upd(31, 2))) {
+            if (!dpt.containsKey(u.page())) continue;
+            if (u.lsn() &lt; dpt.get(u.page())) continue;
+            if (pageLsn.get(u.page()) &gt;= u.lsn()) continue;
+            redone.add(u.lsn());
+        }
+        System.out.println(redone);
+    }
+}</code></pre></div>
+  <div class="opts"><button><code>[22, 30]</code></button><button><code>[30, 31]</code></button><button><code>[10, 22, 30, 31]</code></button><button><code>[30]</code></button></div>
+  <p class="why">10 is older than P1's recLSN 20, so it reached disk before the page got dirty. 22 is already on disk (pageLSN 25). 31 is on P2, which isn't dirty. Only 30 is redone.</p>
+  <ol class="whyopts"><li>P1's page on disk has pageLSN 25, so 22 is already there.</li><li>P2 isn't in the DPT, so it has nothing missing.</li><li>That would be redoing blindly; the three tests exist to skip work.</li><li>Only 30 is newer than both the recLSN and the page on disk.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p4" data-title="Final exercise"><h2>A crash-tested store</h2><span class="t">~20 min</span></div>
+
+<p>Put Parts 2 and 3 together into one store, from a blank file, in both languages, and test it like a storage engineer: crash it at every step of many random workloads.</p>
+<ol>
+  <li><b>The store.</b> Two pages of two keys each. <code>update</code>, <code>commit</code> (flush, then acknowledge, then END), <code>abort</code> (CLRs), <code>flushPage</code> (WAL rule) and a fuzzy <code>checkpoint</code> whose last step updates the master record. Every append, log flush, page write, acknowledgement and master update is one step, and <code>Store(crashAt = k)</code> throws <code>Crash</code> just before step <em>k</em>.</li>
+  <li><b>The workload.</b> From a seeded <code>java.util.Random</code> (the same generator in both languages, so both print the same table): 16 random operations across four transactions, with strict two-phase write locks so that no two active transactions write the same key.</li>
+  <li><b>The harness.</b> For each of 200 seeds and each crash point: take the surviving disk and log; run recovery and crash it again at a random step; then recover for real. Check against the oracle: the committed transactions' updates in log order, and no acknowledged commit missing.</li>
+  <li><b>Bug toggles.</b> Prove the harness has teeth: a store that writes a page before its log, one that acknowledges before the log flush, and a recovery whose redo skips CLRs.</li>
+</ol>
+<pre class="out">store                  seeds  crashes  failures
+correct                  200     6911  0
+page before its log      200     6709  524
+    first: seed 2, crash at 8: got {a=47, b=0, c=0, d=0} want {a=0, b=0, c=0, d=0}
+ack before log flush     200     6911  387
+    first: seed 1, crash at 16: got {a=0, b=0, c=0, d=0} want {a=0, b=0, c=0, d=0}, acked T1 lost
+redo skips CLRs          200     6911  2143
+    first: seed 1, crash at 27: got {a=32, b=0, c=0, d=46} want {a=14, b=0, c=0, d=0}</pre>
+<p>Kotlin and Java print the same table. The correct store survived 6,911 crashes, each followed by a second crash during recovery. Each bug failed hundreds of times, and the first failure is a recipe for reproducing it: a seed and a step.</p>
+<div class="rating-group">
+  <div class="rating" data-id="final-kt" data-label="Final: crash-tested ARIES store (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-jv" data-label="Final: crash-tested ARIES store (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+</div>
+<details class="solution"><summary>Reference solutions</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · KvStore.kt</figcaption>
+<pre><code class="language-kotlin">import java.util.TreeMap
+
+// Every log record has an LSN (its position, from 1) and prev: the same transaction's previous LSN (0 = none).
+sealed interface Rec { val lsn: Int; val tx: Int; val prev: Int }
+data class Update(override val lsn: Int, override val tx: Int, override val prev: Int,
+                  val page: Int, val key: String, val before: Int, val after: Int) : Rec {
+    override fun toString() = "$lsn T$tx UPDATE P$page $key: $before→$after prev=$prev"
+}
+data class Clr(override val lsn: Int, override val tx: Int, override val prev: Int,
+               val page: Int, val key: String, val value: Int, val undoNext: Int) : Rec {
+    override fun toString() = "$lsn T$tx CLR P$page $key=$value prev=$prev undoNext=$undoNext"
+}
+data class Commit(override val lsn: Int, override val tx: Int, override val prev: Int) : Rec {
+    override fun toString() = "$lsn T$tx COMMIT prev=$prev"
+}
+data class Abort(override val lsn: Int, override val tx: Int, override val prev: Int) : Rec {
+    override fun toString() = "$lsn T$tx ABORT prev=$prev"
+}
+data class End(override val lsn: Int, override val tx: Int, override val prev: Int) : Rec {
+    override fun toString() = "$lsn T$tx END prev=$prev"
+}
+data class CkBegin(override val lsn: Int) : Rec {
+    override val tx = 0; override val prev = 0
+    override fun toString() = "$lsn CHECKPOINT-BEGIN"
+}
+data class CkEnd(override val lsn: Int, val att: Map&lt;Int, Int&gt;, val dpt: Map&lt;Int, Int&gt;) : Rec {
+    override val tx = 0; override val prev = 0
+    override fun toString() = "$lsn CHECKPOINT-END att=$att dpt=$dpt"
+}
+
+class Page(val data: TreeMap&lt;String, Int&gt;, var lsn: Int) {
+    fun copy() = Page(TreeMap(data), lsn)
+    override fun toString() = "$data pageLSN=$lsn"
+}
+
+fun pageOf(key: String) = (key[0] - 'a') / 2                  // a, b live on P0; c, d on P1
+
+
+data class Durable(val log: List&lt;Rec&gt;, val disk: Map&lt;Int, Page&gt;, val master: Int)   // what a crash leaves
+class Crash : RuntimeException()
+
+class Recovery(from: Durable, private val crashAt: Int, private val rnd: java.util.Random, private val bug: Bug = Bug.NONE) {
+    val log = from.log.toMutableList()
+    var flushedLsn = log.size
+    val disk = TreeMap(from.disk.mapValues { it.value.copy() })
+    private val master = from.master
+    private val pool = TreeMap&lt;Int, Page&gt;()
+    val att = TreeMap&lt;Int, Int&gt;()                                // tx -&gt; lastLSN
+    val dpt = TreeMap&lt;Int, Int&gt;()                                // page -&gt; recLSN
+    val winners = sortedSetOf&lt;Int&gt;()                             // committed, but no END yet
+    private var steps = 0
+
+    private fun step() { if (++steps == crashAt) throw Crash() }
+    fun durable() = Durable(log.take(flushedLsn), disk.mapValues { it.value.copy() }, master)
+    private fun page(p: Int) = pool.getOrPut(p) { disk.getValue(p).copy() }
+    private fun flushLog() { if (flushedLsn &lt; log.size) { step(); flushedLsn = log.size } }
+    private fun maybeFlushPage() {                               // the buffer pool may write a page any time
+        if (pool.isEmpty() || rnd.nextInt(3) != 0) return
+        val p = pool.keys.elementAt(rnd.nextInt(pool.size))
+        if (flushedLsn &lt; pool.getValue(p).lsn) flushLog()        // still the WAL rule
+        step(); disk[p] = pool.getValue(p).copy()
+    }
+    private fun &lt;R : Rec&gt; append(make: (Int) -&gt; R): R { step(); val r = make(log.size + 1); log += r; att[r.tx] = r.lsn; return r }
+
+    fun analysis() {
+        (log.getOrNull(master) as? CkEnd)?.let { att += it.att; dpt += it.dpt }   // the record after CHECKPOINT-BEGIN
+        for (r in log.drop(maxOf(master - 1, 0))) when (r) {
+            is End -&gt; { att.remove(r.tx); winners.remove(r.tx) }
+            is CkBegin, is CkEnd -&gt; {}
+            else -&gt; {
+                att[r.tx] = r.lsn
+                if (r is Commit) winners += r.tx
+                if (r is Update) dpt.putIfAbsent(r.page, r.lsn)
+                if (r is Clr) dpt.putIfAbsent(r.page, r.lsn)
+            }
+        }
+    }
+
+    fun redo() {
+        val start = dpt.values.minOrNull() ?: (log.size + 1)    // nothing dirty: nothing to redo
+        for (r in log.drop(start - 1)) {
+            val (p, key, value) = when (r) {
+                is Update -&gt; Triple(r.page, r.key, r.after)
+                is Clr -&gt; if (bug == Bug.SKIP_CLR_REDO) continue else Triple(r.page, r.key, r.value)
+                else -&gt; continue
+            }
+            val why = when {
+                p !in dpt -&gt; "P$p not dirty"
+                r.lsn &lt; dpt.getValue(p) -&gt; "LSN &lt; recLSN ${dpt[p]}"
+                page(p).lsn &gt;= r.lsn -&gt; "pageLSN ${page(p).lsn} &gt;= LSN"
+                else -&gt; null
+            }
+            if (why != null) continue
+            step(); page(p).data[key] = value; page(p).lsn = r.lsn
+            maybeFlushPage()
+        }
+        for (tx in winners) { append { End(it, tx, att.getValue(tx)) }; att.remove(tx) }
+    }
+
+    fun undo() {
+        val next = TreeMap(att)                                  // loser -&gt; next LSN to undo
+        while (next.isNotEmpty()) {
+            val (tx, lsn) = next.entries.maxBy { it.value }      // always the largest LSN first
+            val n = when (val r = log[lsn - 1]) {
+                is Update -&gt; {
+                    val c = append { Clr(it, tx, att.getValue(tx), r.page, r.key, r.before, undoNext = r.prev) }
+                    page(r.page).data[r.key] = r.before; page(r.page).lsn = c.lsn
+                    maybeFlushPage(); r.prev
+                }
+                is Clr -&gt; r.undoNext                             // already compensated: jump over it
+                else -&gt; r.prev                                   // ABORT: keep walking
+            }
+            if (n == 0) { append { End(it, tx, att.getValue(tx)) }; att.remove(tx); next.remove(tx) } else next[tx] = n
+        }
+        flushLog()
+    }
+
+    fun run() = apply { analysis(); redo(); undo() }
+    fun state(): TreeMap&lt;String, Int&gt; = TreeMap&lt;String, Int&gt;().also { m -&gt; disk.keys.forEach { m += page(it).data } }
+}
+
+
+enum class Bug(val label: String) {
+    NONE("correct"), NO_WAL_RULE("page before its log"), ACK_BEFORE_FLUSH("ack before log flush"), SKIP_CLR_REDO("redo skips CLRs")
+}
+
+class Store(private val crashAt: Int, private val bug: Bug) {
+    private val log = mutableListOf&lt;Rec&gt;(); private var flushedLsn = 0; private var master = 0
+    private val disk = TreeMap((0..1).associateWith { p -&gt; Page(TreeMap(keysOn(p).associateWith { 0 }), 0) })
+    private val pool = TreeMap&lt;Int, Page&gt;(); private val att = TreeMap&lt;Int, Int&gt;(); private val dpt = TreeMap&lt;Int, Int&gt;()
+    val acked = mutableSetOf&lt;Int&gt;()
+    var steps = 0; private set
+
+    private fun step() { if (++steps == crashAt) throw Crash() }
+    fun durable() = Durable(log.take(flushedLsn), disk.mapValues { it.value.copy() }, master)
+    fun dirtyPages() = dpt.keys.toList()
+    private fun page(p: Int) = pool.getOrPut(p) { disk.getValue(p).copy() }
+    private fun &lt;R : Rec&gt; append(make: (Int) -&gt; R): R {
+        step(); val r = make(log.size + 1); log += r
+        if (r.tx != 0) att[r.tx] = r.lsn
+        return r
+    }
+    private fun apply(p: Int, key: String, value: Int, lsn: Int) {
+        page(p).data[key] = value; page(p).lsn = lsn; dpt.putIfAbsent(p, lsn)
+    }
+    private fun flushLog() { if (flushedLsn &lt; log.size) { step(); flushedLsn = log.size } }
+
+    fun update(tx: Int, key: String, value: Int) {
+        val p = pageOf(key)
+        val r = append { Update(it, tx, att[tx] ?: 0, p, key, page(p).data.getValue(key), value) }
+        apply(p, key, value, r.lsn)
+    }
+    fun commit(tx: Int) {
+        append { Commit(it, tx, att.getValue(tx)) }
+        if (bug == Bug.ACK_BEFORE_FLUSH) { step(); acked += tx; flushLog() } else { flushLog(); step(); acked += tx }
+        append { End(it, tx, att.getValue(tx)) }; att.remove(tx)
+    }
+    fun abort(tx: Int) {
+        var next = append { Abort(it, tx, att.getValue(tx)) }.prev
+        while (next != 0) {
+            val u = log[next - 1] as Update
+            val c = append { Clr(it, tx, att.getValue(tx), u.page, u.key, u.before, undoNext = u.prev) }
+            apply(u.page, u.key, u.before, c.lsn); next = u.prev
+        }
+        append { End(it, tx, att.getValue(tx)) }; att.remove(tx)
+    }
+    fun flushPage(p: Int) {
+        if (bug != Bug.NO_WAL_RULE &amp;&amp; flushedLsn &lt; page(p).lsn) flushLog()
+        step(); disk[p] = page(p).copy(); dpt.remove(p)
+    }
+    fun checkpoint() {
+        val begin = append { CkBegin(it) }
+        append { CkEnd(it, TreeMap(att), TreeMap(dpt)) }
+        flushLog(); step(); master = begin.lsn                   // the master record is the last write
+    }
+}
+
+fun keysOn(p: Int) = listOf("abcd"[2 * p].toString(), "abcd"[2 * p + 1].toString())
+
+// A random but repeatable mix: four transactions, strict 2PL write locks, page flushes and checkpoints.
+fun workload(db: Store, seed: Long) {
+    val rnd = java.util.Random(seed)
+    val locks = mutableMapOf&lt;String, Int&gt;(); val written = mutableMapOf&lt;Int, Int&gt;(); val done = mutableSetOf&lt;Int&gt;()
+    repeat(16) {
+        val live = (1..4).filter { it !in done }
+        val choice = rnd.nextInt(10)
+        when {
+            choice &lt; 5 &amp;&amp; live.isNotEmpty() -&gt; {
+                val tx = live[rnd.nextInt(live.size)]
+                val key = "abcd"[rnd.nextInt(4)].toString()
+                if (locks.getOrPut(key) { tx } == tx) { db.update(tx, key, 10 * tx + rnd.nextInt(10)); written.merge(tx, 1, Int::plus) }
+            }
+            choice &lt; 8 &amp;&amp; written.isNotEmpty() -&gt; {
+                val tx = written.keys.sorted()[rnd.nextInt(written.size)]
+                if (rnd.nextInt(3) == 0) db.abort(tx) else db.commit(tx)
+                written.remove(tx); done += tx; locks.values.removeAll { it == tx }
+            }
+            choice &lt; 9 &amp;&amp; db.dirtyPages().isNotEmpty() -&gt; db.flushPage(db.dirtyPages()[rnd.nextInt(db.dirtyPages().size)])
+            else -&gt; db.checkpoint()
+        }
+    }
+}
+
+fun expected(log: List&lt;Rec&gt;): TreeMap&lt;String, Int&gt; {             // the oracle: committed updates, in log order
+    val winners = log.filterIsInstance&lt;Commit&gt;().map { it.tx }.toSet()
+    val m = TreeMap("abcd".associate { it.toString() to 0 })
+    for (u in log.filterIsInstance&lt;Update&gt;()) if (u.tx in winners) m[u.key] = u.after
+    return m
+}
+
+fun main() {
+    println("%-21s %6s %8s  %s".format("store", "seeds", "crashes", "failures"))
+    for (bug in Bug.entries) {
+        var crashes = 0; var failures = 0; var first = ""
+        for (seed in 1L..200L) {
+            val points = Store(0, bug).also { workload(it, seed) }.steps + 1
+            for (k in 1..points) {
+                val db = Store(k, bug)
+                try { workload(db, seed) } catch (_: Crash) { }
+                val crashed = db.durable(); crashes++
+                val rnd = java.util.Random(seed * 1000 + k)
+                val r1 = Recovery(crashed, 1 + rnd.nextInt(40), rnd, bug)      // crash again during recovery...
+                val after = try { r1.run(); r1.durable() } catch (_: Crash) { r1.durable() }
+                val got = Recovery(after, 0, rnd, bug).run().state()           // ...then recover for real
+                val want = expected(crashed.log)
+                val lost = db.acked.filter { tx -&gt; crashed.log.none { it is Commit &amp;&amp; it.tx == tx } }
+                if (got != want || lost.isNotEmpty()) {
+                    failures++
+                    if (first.isEmpty()) first = "seed $seed, crash at $k: got $got want $want" + if (lost.isEmpty()) "" else ", acked T${lost.joinToString()} lost"
+                }
+            }
+        }
+        println("%-21s %6d %8d  %d".format(bug.label, 200, crashes, failures))
+        if (first.isNotEmpty()) println("    first: $first")
+    }
+}</code></pre></figure>
+    <figure class="java"><figcaption>JAVA · KvStore.java</figcaption>
+<pre><code class="language-java">import java.util.*;
+import java.util.function.*;
+
+// Every log record has an LSN (its position, from 1) and prev: the same transaction's previous LSN (0 = none).
+public class KvStore {
+    sealed interface Rec permits Update, Clr, Commit, Abort, End, CkBegin, CkEnd {
+        int lsn(); default int tx() { return 0; } default int prev() { return 0; }
+    }
+    record Update(int lsn, int tx, int prev, int page, String key, int before, int after) implements Rec {
+        public String toString() { return lsn + " T" + tx + " UPDATE P" + page + " " + key + ": " + before + "→" + after + " prev=" + prev; }
+    }
+    record Clr(int lsn, int tx, int prev, int page, String key, int value, int undoNext) implements Rec {
+        public String toString() { return lsn + " T" + tx + " CLR P" + page + " " + key + "=" + value + " prev=" + prev + " undoNext=" + undoNext; }
+    }
+    record Commit(int lsn, int tx, int prev) implements Rec {
+        public String toString() { return lsn + " T" + tx + " COMMIT prev=" + prev; }
+    }
+    record Abort(int lsn, int tx, int prev) implements Rec {
+        public String toString() { return lsn + " T" + tx + " ABORT prev=" + prev; }
+    }
+    record End(int lsn, int tx, int prev) implements Rec {
+        public String toString() { return lsn + " T" + tx + " END prev=" + prev; }
+    }
+    record CkBegin(int lsn) implements Rec {
+        public String toString() { return lsn + " CHECKPOINT-BEGIN"; }
+    }
+    record CkEnd(int lsn, Map&lt;Integer, Integer&gt; att, Map&lt;Integer, Integer&gt; dpt) implements Rec {
+        public String toString() { return lsn + " CHECKPOINT-END att=" + att + " dpt=" + dpt; }
+    }
+
+    static class Page {
+        final TreeMap&lt;String, Integer&gt; data; int lsn;
+        Page(TreeMap&lt;String, Integer&gt; data, int lsn) { this.data = data; this.lsn = lsn; }
+        Page copy() { return new Page(new TreeMap&lt;&gt;(data), lsn); }
+        public String toString() { return data + " pageLSN=" + lsn; }
+    }
+
+
+    record Durable(List&lt;Rec&gt; log, Map&lt;Integer, Page&gt; disk, int master) {}  // what a crash leaves
+    static class Crash extends RuntimeException {}
+
+    static class Recovery {
+        final List&lt;Rec&gt; log; int flushedLsn;
+        final TreeMap&lt;Integer, Page&gt; disk = new TreeMap&lt;&gt;();
+        private final int master, crashAt;
+        private final Random rnd; private final Bug bug;
+        private final TreeMap&lt;Integer, Page&gt; pool = new TreeMap&lt;&gt;();
+        final TreeMap&lt;Integer, Integer&gt; att = new TreeMap&lt;&gt;();   // tx -&gt; lastLSN
+        final TreeMap&lt;Integer, Integer&gt; dpt = new TreeMap&lt;&gt;();   // page -&gt; recLSN
+        final TreeSet&lt;Integer&gt; winners = new TreeSet&lt;&gt;();        // committed, but no END yet
+        private int steps = 0;
+
+        Recovery(Durable from, int crashAt, Random rnd, Bug bug) {
+            log = new ArrayList&lt;&gt;(from.log()); flushedLsn = log.size();
+            from.disk().forEach((p, pg) -&gt; disk.put(p, pg.copy()));
+            master = from.master(); this.crashAt = crashAt; this.rnd = rnd; this.bug = bug;
+        }
+        private void step() { if (++steps == crashAt) throw new Crash(); }
+        Durable durable() {
+            TreeMap&lt;Integer, Page&gt; d = new TreeMap&lt;&gt;();
+            disk.forEach((p, pg) -&gt; d.put(p, pg.copy()));
+            return new Durable(new ArrayList&lt;&gt;(log.subList(0, flushedLsn)), d, master);
+        }
+        private Page page(int p) { return pool.computeIfAbsent(p, k -&gt; disk.get(k).copy()); }
+        private void flushLog() { if (flushedLsn &lt; log.size()) { step(); flushedLsn = log.size(); } }
+        private void maybeFlushPage() {                          // the buffer pool may write a page any time
+            if (pool.isEmpty() || rnd.nextInt(3) != 0) return;
+            int p = new ArrayList&lt;&gt;(pool.keySet()).get(rnd.nextInt(pool.size()));
+            if (flushedLsn &lt; pool.get(p).lsn) flushLog();        // still the WAL rule
+            step(); disk.put(p, pool.get(p).copy());
+        }
+        private &lt;R extends Rec&gt; R append(IntFunction&lt;R&gt; make) {
+            step(); R r = make.apply(log.size() + 1); log.add(r); att.put(r.tx(), r.lsn()); return r;
+        }
+
+        void analysis() {
+            if (master &lt; log.size() &amp;&amp; log.get(master) instanceof CkEnd e) { att.putAll(e.att()); dpt.putAll(e.dpt()); }
+            for (Rec r : log.subList(Math.max(master - 1, 0), log.size())) {
+                switch (r) {
+                    case End e -&gt; { att.remove(e.tx()); winners.remove(e.tx()); }
+                    case CkBegin b -&gt; {}
+                    case CkEnd e -&gt; {}
+                    default -&gt; {
+                        att.put(r.tx(), r.lsn());
+                        if (r instanceof Commit) winners.add(r.tx());
+                        if (r instanceof Update u) dpt.putIfAbsent(u.page(), u.lsn());
+                        if (r instanceof Clr c) dpt.putIfAbsent(c.page(), c.lsn());
+                    }
+                }
+            }
+        }
+
+        void redo() {
+            int start = dpt.isEmpty() ? log.size() + 1 : Collections.min(dpt.values());  // nothing dirty: nothing to redo
+            for (Rec r : log.subList(start - 1, log.size())) {
+                int p; String key; int value;
+                if (r instanceof Update u) { p = u.page(); key = u.key(); value = u.after(); }
+                else if (r instanceof Clr c &amp;&amp; bug != Bug.SKIP_CLR_REDO) { p = c.page(); key = c.key(); value = c.value(); }
+                else continue;
+                String why = !dpt.containsKey(p) ? "P" + p + " not dirty"
+                    : r.lsn() &lt; dpt.get(p) ? "LSN &lt; recLSN " + dpt.get(p)
+                    : page(p).lsn &gt;= r.lsn() ? "pageLSN " + page(p).lsn + " &gt;= LSN" : null;
+                if (why != null) continue;
+                step(); page(p).data.put(key, value); page(p).lsn = r.lsn();
+                maybeFlushPage();
+            }
+            for (int tx : winners) { append(lsn -&gt; new End(lsn, tx, att.get(tx))); att.remove(tx); }
+        }
+
+        void undo() {
+            TreeMap&lt;Integer, Integer&gt; next = new TreeMap&lt;&gt;(att);  // loser -&gt; next LSN to undo
+            while (!next.isEmpty()) {
+                var e = Collections.max(next.entrySet(), Map.Entry.comparingByValue());  // largest LSN first
+                int tx = e.getKey();
+                Rec r = log.get(e.getValue() - 1);
+                int n = switch (r) {
+                    case Update u -&gt; {
+                        Clr c = append(lsn -&gt; new Clr(lsn, tx, att.get(tx), u.page(), u.key(), u.before(), u.prev()));
+                        page(u.page()).data.put(u.key(), u.before()); page(u.page()).lsn = c.lsn();
+                        maybeFlushPage(); yield u.prev();
+                    }
+                    case Clr c -&gt; c.undoNext();                  // already compensated: jump over it
+                    default -&gt; r.prev();                          // ABORT: keep walking
+                };
+                if (n == 0) { append(lsn -&gt; new End(lsn, tx, att.get(tx))); att.remove(tx); next.remove(tx); }
+                else next.put(tx, n);
+            }
+            flushLog();
+        }
+
+        Recovery run() { analysis(); redo(); undo(); return this; }
+
+        TreeMap&lt;String, Integer&gt; state() {
+            TreeMap&lt;String, Integer&gt; m = new TreeMap&lt;&gt;();
+            for (int p : disk.keySet()) m.putAll(page(p).data);
+            return m;
+        }
+    }
+
+    enum Bug {
+        NONE("correct"), NO_WAL_RULE("page before its log"), ACK_BEFORE_FLUSH("ack before log flush"), SKIP_CLR_REDO("redo skips CLRs");
+        final String label;
+        Bug(String label) { this.label = label; }
+    }
+
+    static int pageOf(String key) { return (key.charAt(0) - 'a') / 2; }     // a, b live on P0; c, d on P1
+    static List&lt;String&gt; keysOn(int p) { return List.of("abcd".substring(2 * p, 2 * p + 1), "abcd".substring(2 * p + 1, 2 * p + 2)); }
+
+    static class Store {
+        private final List&lt;Rec&gt; log = new ArrayList&lt;&gt;(); private int flushedLsn = 0, master = 0;
+        private final TreeMap&lt;Integer, Page&gt; disk = new TreeMap&lt;&gt;();
+        private final TreeMap&lt;Integer, Page&gt; pool = new TreeMap&lt;&gt;();
+        private final TreeMap&lt;Integer, Integer&gt; att = new TreeMap&lt;&gt;(), dpt = new TreeMap&lt;&gt;();
+        final Set&lt;Integer&gt; acked = new LinkedHashSet&lt;&gt;();
+        private final int crashAt; private final Bug bug;
+        int steps = 0;
+
+        Store(int crashAt, Bug bug) {
+            this.crashAt = crashAt; this.bug = bug;
+            for (int p = 0; p &lt;= 1; p++) {
+                TreeMap&lt;String, Integer&gt; data = new TreeMap&lt;&gt;();
+                for (String k : keysOn(p)) data.put(k, 0);
+                disk.put(p, new Page(data, 0));
+            }
+        }
+        private void step() { if (++steps == crashAt) throw new Crash(); }
+        Durable durable() {
+            TreeMap&lt;Integer, Page&gt; d = new TreeMap&lt;&gt;();
+            disk.forEach((p, pg) -&gt; d.put(p, pg.copy()));
+            return new Durable(new ArrayList&lt;&gt;(log.subList(0, flushedLsn)), d, master);
+        }
+        List&lt;Integer&gt; dirtyPages() { return new ArrayList&lt;&gt;(dpt.keySet()); }
+        private Page page(int p) { return pool.computeIfAbsent(p, k -&gt; disk.get(k).copy()); }
+        private &lt;R extends Rec&gt; R append(IntFunction&lt;R&gt; make) {
+            step(); R r = make.apply(log.size() + 1); log.add(r);
+            if (r.tx() != 0) att.put(r.tx(), r.lsn());
+            return r;
+        }
+        private void apply(int p, String key, int value, int lsn) {
+            page(p).data.put(key, value); page(p).lsn = lsn; dpt.putIfAbsent(p, lsn);
+        }
+        private void flushLog() { if (flushedLsn &lt; log.size()) { step(); flushedLsn = log.size(); } }
+
+        void update(int tx, String key, int value) {
+            int p = pageOf(key);
+            int before = page(p).data.get(key);
+            Update r = append(lsn -&gt; new Update(lsn, tx, att.getOrDefault(tx, 0), p, key, before, value));
+            apply(p, key, value, r.lsn());
+        }
+        void commit(int tx) {
+            append(lsn -&gt; new Commit(lsn, tx, att.get(tx)));
+            if (bug == Bug.ACK_BEFORE_FLUSH) { step(); acked.add(tx); flushLog(); } else { flushLog(); step(); acked.add(tx); }
+            append(lsn -&gt; new End(lsn, tx, att.get(tx))); att.remove(tx);
+        }
+        void abort(int tx) {
+            int next = append(lsn -&gt; new Abort(lsn, tx, att.get(tx))).prev();
+            while (next != 0) {
+                Update u = (Update) log.get(next - 1);
+                Clr c = append(lsn -&gt; new Clr(lsn, tx, att.get(tx), u.page(), u.key(), u.before(), u.prev()));
+                apply(u.page(), u.key(), u.before(), c.lsn()); next = u.prev();
+            }
+            append(lsn -&gt; new End(lsn, tx, att.get(tx))); att.remove(tx);
+        }
+        void flushPage(int p) {
+            if (bug != Bug.NO_WAL_RULE &amp;&amp; flushedLsn &lt; page(p).lsn) flushLog();
+            step(); disk.put(p, page(p).copy()); dpt.remove(p);
+        }
+        void checkpoint() {
+            CkBegin begin = append(CkBegin::new);
+            append(lsn -&gt; new CkEnd(lsn, new TreeMap&lt;&gt;(att), new TreeMap&lt;&gt;(dpt)));
+            flushLog(); step(); master = begin.lsn();            // the master record is the last write
+        }
+    }
+
+    // A random but repeatable mix: four transactions, strict 2PL write locks, page flushes and checkpoints.
+    static void workload(Store db, long seed) {
+        Random rnd = new Random(seed);
+        Map&lt;String, Integer&gt; locks = new HashMap&lt;&gt;(); Map&lt;Integer, Integer&gt; written = new HashMap&lt;&gt;(); Set&lt;Integer&gt; done = new HashSet&lt;&gt;();
+        for (int i = 0; i &lt; 16; i++) {
+            List&lt;Integer&gt; live = new ArrayList&lt;&gt;();
+            for (int t = 1; t &lt;= 4; t++) if (!done.contains(t)) live.add(t);
+            int choice = rnd.nextInt(10);
+            if (choice &lt; 5 &amp;&amp; !live.isEmpty()) {
+                int tx = live.get(rnd.nextInt(live.size()));
+                String key = String.valueOf("abcd".charAt(rnd.nextInt(4)));
+                if (locks.computeIfAbsent(key, k -&gt; tx) == tx) { db.update(tx, key, 10 * tx + rnd.nextInt(10)); written.merge(tx, 1, Integer::sum); }
+            } else if (choice &lt; 8 &amp;&amp; !written.isEmpty()) {
+                List&lt;Integer&gt; ws = new ArrayList&lt;&gt;(new TreeSet&lt;&gt;(written.keySet()));
+                int tx = ws.get(rnd.nextInt(ws.size()));
+                if (rnd.nextInt(3) == 0) db.abort(tx); else db.commit(tx);
+                written.remove(tx); done.add(tx); locks.values().removeIf(v -&gt; v == tx);
+            } else if (choice &lt; 9 &amp;&amp; !db.dirtyPages().isEmpty()) {
+                db.flushPage(db.dirtyPages().get(rnd.nextInt(db.dirtyPages().size())));
+            } else db.checkpoint();
+        }
+    }
+
+    static TreeMap&lt;String, Integer&gt; expected(List&lt;Rec&gt; log) {   // the oracle: committed updates, in log order
+        Set&lt;Integer&gt; winners = new HashSet&lt;&gt;();
+        for (Rec r : log) if (r instanceof Commit c) winners.add(c.tx());
+        TreeMap&lt;String, Integer&gt; m = new TreeMap&lt;&gt;(Map.of("a", 0, "b", 0, "c", 0, "d", 0));
+        for (Rec r : log) if (r instanceof Update u &amp;&amp; winners.contains(u.tx())) m.put(u.key(), u.after());
+        return m;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(String.format("%-21s %6s %8s  %s", "store", "seeds", "crashes", "failures"));
+        for (Bug bug : Bug.values()) {
+            int crashes = 0, failures = 0; String first = "";
+            for (long seed = 1; seed &lt;= 200; seed++) {
+                Store full = new Store(0, bug); workload(full, seed);
+                int points = full.steps + 1;
+                for (int k = 1; k &lt;= points; k++) {
+                    Store db = new Store(k, bug);
+                    try { workload(db, seed); } catch (Crash e) { }
+                    Durable crashed = db.durable(); crashes++;
+                    Random rnd = new Random(seed * 1000 + k);
+                    Recovery r1 = new Recovery(crashed, 1 + rnd.nextInt(40), rnd, bug);   // crash again during recovery...
+                    Durable after;
+                    try { r1.run(); after = r1.durable(); } catch (Crash e) { after = r1.durable(); }
+                    var got = new Recovery(after, 0, rnd, bug).run().state();         // ...then recover for real
+                    var want = expected(crashed.log());
+                    List&lt;String&gt; lost = new ArrayList&lt;&gt;();
+                    for (int tx : db.acked)
+                        if (crashed.log().stream().noneMatch(x -&gt; x instanceof Commit c &amp;&amp; c.tx() == tx)) lost.add(String.valueOf(tx));
+                    if (!got.equals(want) || !lost.isEmpty()) {
+                        failures++;
+                        if (first.isEmpty()) first = "seed " + seed + ", crash at " + k + ": got " + got + " want " + want
+                            + (lost.isEmpty() ? "" : ", acked T" + String.join(", ", lost) + " lost");
+                    }
+                }
+            }
+            System.out.println(String.format("%-21s %6d %8d  %d", bug.label, 200, crashes, failures));
+            if (!first.isEmpty()) System.out.println("    first: " + first);
+        }
+    }
+}</code></pre></figure>
+  </div>
+  <p><b>Design notes:</b></p>
+  <ul>
+    <li><b>The harness caught my bug.</b> The first version of this reference failed 52 of the correct store's runs. Seed 10 showed why: a checkpoint had found no dirty pages, so the DPT was empty, and <code>redo</code> returned early, <em>before</em> writing END for the committed T3. Undo then treated T3 as a loser and rolled back an acknowledged commit. The fix is one line: an empty DPT means "nothing to redo", not "nothing to do". Part 3's file had the same bug, which its single log never exercised.</li>
+    <li>The oracle is deliberately dumber than the store: no pages, no LSNs, just "apply committed updates in log order". If the clever version and the dumb one disagree, the clever one is wrong. It's the same differential idea as L51's regex engine against <code>java.util.regex</code>.</li>
+    <li>Crashing is an exception thrown from one <code>step()</code> function, so every durable action is a possible crash point, and adding a new action can't forget to be one.</li>
+    <li>Stretch: let the workload's update <em>add</em> to a value instead of setting it. Physical before and after images still work. Then try logging only the delta (logical logging) and see which recovery rules need the pageLSN test to stay correct.</li>
+  </ul>
+</details>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p4"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="2">
+  <p class="q">Most databases choose STEAL + NO-FORCE because…</p>
+  <div class="opts"><button>It makes recovery faster after crashes</button><button>It needs no undo information logged</button><button>It is fastest during normal running</button><button>It never writes uncommitted data anywhere</button></div>
+  <p class="why">Pages are written when convenient and commits only flush the sequential log. CMU's notes: STEAL + NO-FORCE "is much faster during normal operation", while FORCE + NO-STEAL "recovers faster after a crash".</p>
+  <ol class="whyopts"><li>It's the reverse: recovery has to do both undo and redo.</li><li>STEAL is exactly what makes undo information necessary.</li><li>Run time wins; recovery pays with redo and undo passes.</li><li>STEAL writes uncommitted pages to disk on purpose.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="0">
+  <p class="q">A fuzzy checkpoint differs from a blocking one because…</p>
+  <div class="opts"><button>Transactions keep running during it</button><button>It flushes every dirty page</button><button>It replaces the log entirely</button><button>It needs no master record</button></div>
+  <p class="why">It records the ATT and DPT as of its start instead of making everyone stop, and analysis repairs the picture by scanning forward from CHECKPOINT-BEGIN.</p>
+  <ol class="whyopts"><li>Nobody pauses; the tables it saves are fixed up by analysis.</li><li>That's the blocking kind. A fuzzy checkpoint writes no pages at all.</li><li>The log is still needed; the checkpoint only says where to start reading.</li><li>The master record is how restart finds the fuzzy checkpoint.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="3">
+  <p class="q">The ARIES analysis pass starts reading the log at…</p>
+  <div class="opts"><button>The very first log record</button><button>The oldest dirty page's recLSN</button><button>The last committed transaction's record</button><button>The last checkpoint's begin record</button></div>
+  <p class="why">The MasterRecord points at the last complete checkpoint's CHECKPOINT-BEGIN; analysis loads its tables and scans forward from there.</p>
+  <ol class="whyopts"><li>That's what the checkpoint saves you: logs can be years long.</li><li>That's where <em>redo</em> starts, after analysis has computed it.</li><li>Commits don't mark a starting point; any transaction could be older.</li><li>Its saved ATT and DPT plus a forward scan rebuild the tables at the crash.</li></ol>
+</div>
+<div class="quiz" data-id="e-4" data-group="Exit quiz" data-answer="1">
+  <p class="q">Your Spring service got "commit OK". Then the database server lost power. After restart…</p>
+  <div class="opts"><button>Some of the changes may vanish</button><button>The commit's changes are all there</button><button>Spring retries the whole transaction automatically</button><button>You must replay the logs yourself</button></div>
+  <p class="why">"OK" is sent only after the COMMIT record is on stable storage, so redo brings back any change that hadn't reached the data pages. That's the D in ACID (L36), delivered by the log.</p>
+  <ol class="whyopts"><li>Only with durability switched off (an asynchronous commit) could an acknowledged commit be lost.</li><li>The log was forced before the acknowledgement, and redo replays it.</li><li>Nothing needs retrying: the commit succeeded.</li><li>The database's own restart runs analysis, redo and undo.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>Draw the steal/force 2×2 and say which corner needs undo, redo, both or neither.</li>
+    <li>State the two WAL rules, and the crash that each one prevents.</li>
+    <li>List pageLSN, recLSN, flushedLSN, lastLSN and prevLSN, with where each lives.</li>
+    <li>Write the abort loop that emits CLRs, with the right <code>undoNext</code>.</li>
+    <li>Name the three ARIES passes, and give the three reasons redo skips a record.</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary source for this elective</b>
+  C. Mohan, D. Haderle, B. Lindsay, H. Pirahesh and P. Schwarz, <a href="https://cs.stanford.edu/people/chrismre/cs345/rl/aries.pdf"><em>ARIES: A Transaction Recovery Method Supporting Fine-Granularity Locking and Partial Rollbacks Using Write-Ahead Logging</em></a>, ACM Transactions on Database Systems 17(1), March 1992, pp. 94–162. It's long: read the abstract, §1 Introduction (steal, force, WAL, CLRs), §3 Overview of ARIES, §4 Data Structures and §6 Restart Processing. Then the course notes that teach it, CMU 15-445/645 Fall 2025: <a href="https://15445.courses.cs.cmu.edu/fall2025/notes/21-logging.pdf"><em>Database Logging</em></a> and <a href="https://15445.courses.cs.cmu.edu/fall2025/notes/22-recovery.pdf"><em>Database Crash Recovery</em></a>. And one real system's version: <a href="https://www.postgresql.org/docs/current/wal-intro.html">PostgreSQL: Write-Ahead Logging</a>.
+</div>
+
+<p><b>To go degree-deep:</b> CMU 15-445/645 <em>Intro to Database Systems</em> (<a href="https://15445.courses.cs.cmu.edu/fall2025/schedule.html">Fall 2025 schedule</a>), with free notes and recorded lectures. Recovery is two lectures near the end; the course builds a whole disk-based database (BusTub) around them, from the buffer pool up.</p>
+
+<p><b>Reference sheet:</b> <a href="../reference/databases.html">Databases</a>.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "what does <code>synchronous_commit = off</code> actually risk?" or "how does a replica use the same log?" are exactly the right kind.</p>
+
+<div class="lesson-nav">
+  <a href="0056-storage-engines-and-other-data-models.html">← L56 · Storage Engines &amp; Other Data Models</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

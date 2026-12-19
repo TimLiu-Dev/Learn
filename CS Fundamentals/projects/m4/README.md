@@ -4,20 +4,21 @@ The full page, with the spec, milestones and hints: ../m4-job-runner.html
 
 ## Setup
 
-    mkdir -p ~/katas && cp -R starter_java ~/katas/m4      # or starter_kotlin
+    M4="/path/to/CS Fundamentals/projects/m4"    # adjust
+    mkdir -p ~/katas && cp -R "$M4/starter_java" ~/katas/m4      # or starter_kotlin
     cd ~/katas/m4 && git init -b main && git add . && git commit -m "M4 starter"
     git switch -c runner
     ./gradlew installDist
-    build/install/runner/bin/runner jobs/example.txt --workers 2 --retries 2
+    app/build/install/runner/bin/runner jobs/example.txt --workers 2 --retries 2
 
 The launcher is app/build/install/runner/bin/runner. (Gradle puts it under app/
 because the project lives in the app subproject.)
 
 ## The checker
 
-From ~/katas/m4, with COURSE set to the course folder:
+From ~/katas/m4:
 
-    ./gradlew installDist && java "$COURSE/projects/m4/check/Check.java" app/build/install/runner/bin/runner --stage 1
+    ./gradlew installDist && java "$M4/check/Check.java" app/build/install/runner/bin/runner --stage 1
 
 --stage N runs stages 1..N and stops after the first stage with a FAIL.
 Stages: 1 parse and run one at a time · 2 parallelism and backpressure ·

@@ -1,3 +1,20 @@
 # INT progress
 - started 2026-12-12; sheets edited via scratch script .build/v7/notes/int_sheets.py (idempotent marker <!--v7-->)
 - E24/E25 now done (X13 section at end of integration.md); roadmap: mark E24 ~3 h incl 90-min final
+- lib at .build/v7/notes/int/lib.py; one script per sheet int/s_<sheet>.py (marker <!--v7--> = done)
+- DONE: dsa, runtime-and-os
+- DONE: shell, kotlin-java-basics, classes-and-types, cli-git
+- DONE: errors, generics, design
+- DONE: concurrency
+- DONE: networks
+- DONE: databases
+- DONE: system-design
+- DONE: capstone
+- DONE: ai-and-ml (new)
+- DONE: glossary.html (s_gloss.py + gloss_data.py)
+- sheet_fit 500,700,900,1200 all OK after sheets+glossary
+- DONE roadmap parts/finals/stats via int/s_road.py (backup scratchpad roadmap.before.html)
+- DONE roadmap glossary link + ask line. NEXT: task4 pointers
+- task4 pointers added+rebuilt L30 L31 L49 L50 (orig in scratchpad int4)
+- task5 cleanup done
+- FINAL: sheet_fit all OK, qa --strict clean. INTEGRATION COMPLETE 2026-12-18

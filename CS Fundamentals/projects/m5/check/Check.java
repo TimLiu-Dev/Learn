@@ -162,8 +162,10 @@ public class Check {
 
     static void stage1() throws Exception {
         String name = "starts and prints 'ready tcp=<port> http=<port>'";
-        String cmd = "chat --tcp-port 0 --http-port 0 --users users.txt";
-        main = Server.start(List.of("--tcp-port", "0", "--http-port", "0", "--users", usersFile.toString()));
+        // --max-queue 2048: stage 3 sends each member about 1,270 frames in one burst, which must never
+        // count as "too slow" just because a writer thread was scheduled late on a busy machine.
+        String cmd = "chat --tcp-port 0 --http-port 0 --users users.txt --max-queue 2048";
+        main = Server.start(List.of("--tcp-port", "0", "--http-port", "0", "--users", usersFile.toString(), "--max-queue", "2048"));
         if (main.tcpPort < 0) {
             fail(1, name, "ran:      " + cmd + "\nexpected: a line 'ready tcp=<port> http=<port>' on stdout within 30 s\n"
                 + "got:      " + main.describeNoReady(),
@@ -446,8 +448,8 @@ public class Check {
         if (!waitWho(watcher, "busy", 3, 20_000) || watcher.lastWho.contains("slowpoke")) {
             fail(4, "slowpoke is disconnected once its outbound queue is full (no longer in WHO busy)",
                 "WHO busy after 20 s: " + watcher.lastWho,
-                "hint:     give each client a bounded queue (--max-queue frames, default 1024). When an offer fails,\n"
-                    + "          stop queueing for that client and disconnect it. An unbounded queue just grows forever.");
+                "hint:     give each client a bounded queue (--max-queue frames; this server runs with 2048).\n"
+                    + "          When an offer fails, stop queueing for that client and disconnect it. An unbounded queue just grows forever.");
             return;
         }
         pass(4, "slowpoke is disconnected once its outbound queue is full (no longer in WHO busy)");

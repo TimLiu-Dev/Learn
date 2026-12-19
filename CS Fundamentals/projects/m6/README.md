@@ -8,7 +8,8 @@ The full spec, milestones and hints are on the project page: projects/m6-ledger.
 Setup
 -----
     mkdir -p ~/katas && cp -R starter_java ~/katas/m6      # or starter_kotlin
-    cd ~/katas/m6 && git init -b main && git switch -c m6-ledger
+    cd ~/katas/m6 && git init -b main && git add . && git commit -m "M6 starter"
+    git switch -c ledger
     ./gradlew installDist                                  # builds app/build/install/ledger/bin/ledger
     ./gradlew test                                         # 1 of the 3 example tests fails until M1
 

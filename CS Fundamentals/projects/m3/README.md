@@ -6,8 +6,8 @@ finish in a 64 MB heap, while printing exactly the same bytes. Single-threaded o
 Prove it with profiler evidence and a one-page write-up.
 
 SETUP (Kotlin shown; use starter_java the same way)
-  cp -R starter_kotlin ~/katas/m3 && cd ~/katas/m3
-  git init && git add . && git commit -m "The patient, untouched" && git switch -c clinic
+  mkdir -p ~/katas && cp -R starter_kotlin ~/katas/m3 && cd ~/katas/m3
+  git init -b main && git add . && git commit -m "The patient, untouched" && git switch -c clinic
   ./gradlew installDist
   cp -R build/install/logreport ../m3-baseline            # freeze the patient FIRST
   build/install/logreport/bin/logreport data/small.log    # see the report

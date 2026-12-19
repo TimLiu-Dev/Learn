@@ -84,3 +84,37 @@ ALL BUILDERS DONE 2026-12-12–X14); resets 2026-12-14 10:00 CT — resume all v
   Paused (resume one at a time as slots free): X7 (E14 left), X1 (E08 near end), X11 (E20 final done; practices/template; then E21), X10, X6, X4, X14, X9, X8, X2 (E04), X5 (E10), X12, X13.
   After builders: integration, then check #2 reviews (keep small: one reviewer per several pages), then check #3.
 - 2026-12-12: INTEGRATION agent started: INT a7fe6c33ea6797bdd (sheets, glossary.html new, ai-and-ml.html new, roadmap parts/stats, going-deeper pointers, cleanup). X13 (E24/E25) still running.
+- 2026-12-18: INT resumed. CHECK #2 started (economical, rules .build/rules/v7-review.md): R1 aee0dc6c20d078c52 (L1 L7 L22 L34 L52), R2 aca47d4889923e8ce (L58 L59). Next: R3 (L44–L47 + capstone), R4 (fact checks RFC 9846/10024, Kotlin 2.5 Wasm, CLRS, EJ items; M5/M4 checker free-port race; L31/L33 after INT). Electives: ask user before full review.
+- R2 DONE (L58: ADR-3 wording; L59: ProbeSim output cut, final timing label, 70%→100% fix). Open minor: L58 C4 shows library.db vs in-memory final; L59 Load race prints 3–4 first errors.
+- R1 DONE (L1 wording + Pro Git §2.4; L7 sources; L22 WAS STALE vs template → rebuilt, p1-7 rewritten, G1 region fix, deep-dive heading moved; L34 recall item; L52 sources). LESSON: built pages can drift from templates → check #3 must rebuild-and-diff every lesson from its source.
+- INT DONE: 14 sheets edited, ai-and-ml.html + glossary.html (417 terms) new, roadmap parts ~50 lessons, stats ~160 h core + ~41 h projects (7–12 mo), pointers L30 L31 L49 L50, cleanup. Unverified: JEP 534, cert 200/100/47.
+- drift.py (.build/bin) written: 77 templated pages rebuild identical; 7 DIFF are post-build-fill pipelines (0050 0052 0056 e02 e04 e22 e23) → at check #3 run their full recipe with backup+diff. L1–L3 hand-written (in-place regions) not covered.
+- R3 DONE (L44 mermaid rendered OK + note fixed; L45 win box Java slice; L46 win box, quiz p3-8, recall, sources, 48/48 tests; L47 web-starter deprecation 4.0, check-then-act note). capstone.html OK.
+- R4 DONE: RFC 9846/10024 verified → L31 L33 updated; JEP 527/534, SC-081, EJ items, CLRS facts verified; E19 Kotlin 2.5 Wasm Stable note; L11 Gradle 9.9.4. Lead fixed leftovers: networks-and-web.html + E06 (8446→9846 note). Project checkers M3/M4/M5/M7 safe (M5 uses port 0).
+- 2026-12-18: user chose 'Projects only' review. PR1 a2f3f596c9e490ba8 (M1–M4), PR2 a473c96be236228ce (M5–M7). Then CHECK #3: pg_manifest, qa --strict, cq_answers, chrome_qa, sheet_fit, drift.py + 7 pipeline recipes, nav walk incl. projects, NOTES + memory.
+- PR1 DONE (M1 toolchain note; M2/M3/M4 forward refs to L40/L32 fixed; M3 README; M4 path placeholder + README launcher path). Fresh copies all behave: starters fail stage 1 helpfully, solutions pass all.
+- PR2 DONE (M5 checker --max-queue 2048 flake fix, tools path; M6 L59 framed optional, README git; M7 forward ref, README split installDist). All 7 projects fresh-copy verified. CHECK #3 so far: qa 87/87 OK; cq_answers 364 (1 heuristic tie false-positive e13 p1-3 verified correct); drift: all 84 templated + L1–L3 reproduce exactly; nav chain 66 pages (59 L + 7 M) reciprocal. Pending: manifest + chrome_qa (bg).
+- 2026-12-18: CHECK #3 browser: 113/113 pages errs=[]; manifest 859/1142 runnable. User approved E29, E30, 3 mentions.
+- STARTED X15 (E29) a0da777a3acce7259 · X16 (E30) a1ff41b1f980a8b28 · M8 (mentions L51 E23 E13) abc2ab57d7891c5ce
+- M8 DONE: L51 quantum (p4-6), E23 MapReduce (p3-4), E13 BGP (p1-4); sources inline (not in .primary boxes — fine).
+- X15 E29 DONE
+- 2026-12-18 FINAL: chrome_qa 115/115 errs=[]; manifest 873/1156; qa 89/89; v7 COMPLETE.
+- 2026-12-18: user approved E31–E44 (all 4 groups) + all extras. Wave plan (≤3 at a time): Y1 E31+E32, Y2 E33+E34, Z1 extras; then Y3 E35+E36, Y4 E37+E38, Y5 E39+E41, Y6 E40+E42, Y7 E43+E44; LAST usage test + sweep.
+- STARTED Y1 (E31 E32) af42e17ae022f33af · Y2 (E33 E34) a8d3301deb3551faa · Z1 (degree-track, anki, progress) a7aa5d2f8e57bd269. NEXT when a slot frees: Y3 E35+E36, Y4 E37+E38, Y5 E39+E41, Y6 E40+E42, Y7 E43+E44, then LAST (usage test + sweep), then roadmap entries for E31–E44 + sheets/glossary merge (lead).
+- Z1 DONE: degree-track.html (23 subjects, URLs verified), anki (975 cards; .build/v7/anki.py), progress.html + assets/progress-manifest.js (.build/v7/progress_manifest.py). RE-RUN both generators after E31–E44. Glossary subtitle fixed 417→442.
+- STARTED Y3 (E35 E36) ab581a793a0b8c9aa
+- Y1 DONE (E31 E32)
+- STARTED Y4 (E37 E38) a108d005d1f6a3003
+- Y2 DONE (E33 E34)
+- STARTED Y5 (E39 E41) a416681fe12c29c83
+- Y3 DONE (E35 E36)
+- STARTED Y6 (E40 E42) a09926687ee152c18
+- Y4 DONE (E37 E38)
+- STARTED Y7 (E43 E44) abd014fef8b351227 — last builder
+- Y5 DONE (E39 E41)
+- Y6 DONE (E40 E42)
+- STARTED F2 (usage test + 2027 sweep) aae394715e6932d6f. After Y7: F1 = sheets/glossary merge E31–E44 + anki.py + progress_manifest.py + final checks.
+- F2 DONE: usage test all page types PASS (quizzes, whyopts, parts, Run, practice ✗→✓, summary, persistence, dashboard, launcher logic). Sweep 25 claims: 4 fixed (L24 jmh 0.7.4, L58 ArchUnit 1.5.1, L28 JEP 533/543, L32 JEP 540 JSON). WILL DATE 2027: JDK 28 (Mar 2027: structured concurrency final, JSON incubator, JEP 544), Java 29 LTS (Sep 2027), Kotlin 2.5/2.6 (playground pinned 2.4.21 — keep pinned: all practices verified on it), Spring Boot 4.3, Gradle 10, OWASP LLM. Suggest a quarterly sweep.
+- Y7 DONE (E43 E44). ALL 44 ELECTIVES BUILT. Next: F1 final integration.
+- STARTED F1 (final integration + checks) a0f7bd08b0b7c2360
+- F1 DONE: 15 sheet sections (109 rows), glossary 560 terms, Anki 1169 cards, progress manifest 110 pages; qa/sheet_fit/chrome clean; cq 412; drift OK; manifest 953/1246; 2065 links 0 broken. v7 + degree-depth COMPLETE 2026-12-19.

@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E39 · Database Recovery: WAL and ARIES by Hand</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  /* keep code in table headers as typed (th is uppercased by course.css) */
+  .cmds th code { text-transform: none; letter-spacing: 0; }
+</style>
+</head>
+<body data-lesson="e39">
+<main>
+
+<div class="kicker">Elective E39 · Databases &amp; data · take after L56 · <a href="../reference/roadmap.html#electives">electives</a></div>
+<h1>Database Recovery: WAL and ARIES by Hand</h1>
+<p class="subtitle">What a database does so that "COMMIT OK" survives a power cut and a half-finished transaction doesn't. You'll learn the two rules every write-ahead log obeys, then build ARIES, the recovery algorithm behind most real databases, and crash it at every single step to prove it works.</p>
+
+<div class="lesson-meta">
+  <span><b>~95–110 min</b> · warm-up + 3 parts + final</span>
+  <span>stop cleanly after any part</span>
+  <span id="resume"></span>
+</div>
+
+<p class="note"><b>Optional elective.</b> No core lesson depends on it. It assumes L56 (append-only logs, CRCs, <code>fsync</code> and group commit, recovery by scanning), L36 (transactions, ACID, commit and rollback) and L35 (B-tree pages). E21 (MVCC) is a good companion but not needed.</p>
+
+<div class="win">
+  <b>TODAY'S WIN</b>
+  A page-based key-value store with ARIES recovery: LSNs, CLRs, fuzzy checkpoints, and analysis, redo and undo. A seeded harness crashes it before every step of 200 random workloads, crashes it again during recovery, and checks that every acknowledged commit survives and nothing else does. The correct store has 0 failures; three one-line bugs each fail hundreds of runs.
+</div>
+
+<ol class="toc">
+  <li><a href="#warm">Warm-up</a><span class="t">5 min</span></li>
+  <li data-part="p1"><a href="#p1">1 · Steal, force and the write-ahead rule</a><span class="t">20 min</span></li>
+  <li data-part="p2"><a href="#p2">2 · LSNs, CLRs and checkpoints</a><span class="t">20 min</span></li>
+  <li data-part="p3"><a href="#p3">3 · ARIES restart: analysis, redo, undo</a><span class="t">25 min</span></li>
+  <li data-part="p4"><a href="#p4">Final exercise: a crash-tested store</a><span class="t">20 min</span></li>
+  <li><a href="#wrap">Exit quiz, recall card, sources</a><span class="t">5 min</span></li>
+</ol>
+
+<p class="note">Work in <code>~/katas/e39/</code>. Every output on this page comes from a real run (JDK 26.0.1, Kotlin 2.4.20). Nothing touches a real disk: the "disk" and the "stable log" are objects that survive a simulated crash, and the buffer pool is an object that doesn't. That's what lets us crash before <em>every</em> step, deterministically, and replay any failure from its seed, which no <code>kill -9</code> test can do (<a href="0056-storage-engines-and-other-data-models.html#p2">L56</a> did the real thing once; this lesson does the model thousands of times).</p>
+
+<!-- ═════════════════════════ WARM-UP ═════════════════════════ -->
+<div class="part-label">Warm-up</div>
+<div class="part-head" id="warm"><h2>Recall from L36 and L56</h2><span class="t">~5 min</span></div>
+<div class="warmup">
+  <div class="label">From memory: no peeking</div>
+  <ol>
+    <li>Why does <code>FileChannel.write</code> returning not mean the bytes are on disk? What call makes them durable?</li>
+    <li>L56's store recovered after <code>kill -9</code> by scanning its log. What did it do with a half-written record at the end?</li>
+  </ol>
+</div>
+<div class="quiz" data-id="w-1" data-group="Warm-up" data-answer="0">
+  <p class="q">In L56, a CRC32 on every log record let recovery…</p>
+  <div class="opts"><button>Detect a torn tail</button><button>Compress the log file</button><button>Encrypt each stored value</button><button>Skip the fsync call</button></div>
+  <p class="why">A crash mid-append leaves a partial record whose checksum doesn't match, so recovery stops there and truncates (<a href="0056-storage-engines-and-other-data-models.html#p2">L56</a>). Real write-ahead logs do the same.</p>
+  <ol class="whyopts"><li>A partial record fails its checksum, so recovery knows exactly where the valid log ends.</li><li>A CRC is a few bytes of error detection; it makes nothing smaller.</li><li>CRC32 is not cryptographic and hides nothing.</li><li>The checksum detects damage; only <code>force</code>/<code>fsync</code> makes bytes durable.</li></ol>
+</div>
+<div class="quiz" data-id="w-2" data-group="Warm-up" data-answer="2">
+  <p class="q">Group commit makes durable commits cheaper by…</p>
+  <div class="opts"><button>Skipping fsync for small writes</button><button>Writing pages instead of logs</button><button>Sharing one fsync across commits</button><button>Committing before the data arrives</button></div>
+  <p class="why">Several transactions append their commit records, then one forced write makes them all durable. L56 measured it; L36's batched inserts were the same effect.</p>
+  <ol class="whyopts"><li>Skipping the flush for any commit would break durability for that commit.</li><li>The log is the cheap, sequential thing to write; pages are scattered.</li><li>One expensive flush is amortised over every commit waiting for it.</li><li>A commit must not be acknowledged before its log record is durable. Part 1 shows why.</li></ol>
+</div>
+<div class="quiz" data-id="w-3" data-group="Warm-up" data-answer="1">
+  <p class="q">In ACID, the A and the D promise…</p>
+  <div class="opts"><button>Always available; data is distributed</button><button>All or nothing; survives crashes</button><button>Atomic reads; durable indexes only</button><button>Async commits; delayed disk writes</button></div>
+  <p class="why">Atomicity: a transaction's changes happen entirely or not at all. Durability: once committed, they survive failures (<a href="0036-transactions-and-jdbc.html#p1">L36</a>). Recovery is the machinery behind exactly these two letters.</p>
+  <ol class="whyopts"><li>Availability belongs to CAP and system design, not to ACID.</li><li>Atomicity is all-or-nothing; durability means a commit outlives a crash.</li><li>Atomicity covers every write of the transaction, not only reads.</li><li>Asynchronous commit trades durability away; it isn't what D means.</li></ol>
+</div>
+
+<!-- ═════════════════════════ PART 1 ═════════════════════════ -->
+<div class="part-label">Part 1</div>
+<div class="part-head" id="p1" data-title="Part 1"><h2>Steal, force and the write-ahead rule</h2><span class="t">~20 min</span></div>
+
+<p>A database changes pages in memory, in its <dfn>buffer pool</dfn>, and writes them to disk later. A crash loses memory and keeps the disk. CMU's 15-445 notes name the two jobs that recovery may have to do: "UNDO: The process of removing the effects of an incomplete or aborted transaction" and "REDO: The process of re-applying the effects of a committed transaction for durability" (<a href="https://15445.courses.cs.cmu.edu/fall2025/notes/21-logging.pdf">CMU 15-445 Fall 2025, <em>Database Logging</em></a>). Which jobs you need depends on two policy choices, defined in the ARIES paper:</p>
+<ul>
+  <li><b>Steal.</b> "If a page modified by a transaction is allowed to be written to the permanent database on nonvolatile storage before that transaction commits, then the steal policy is said to be followed." Stolen pages can hold uncommitted data, so you need <b>undo</b>.</li>
+  <li><b>Force.</b> "If a transaction is not allowed to commit until all pages modified by it are written to the permanent version of the database, then a force policy is said to be in effect. Otherwise, a no-force policy is said to be in effect." Under no-force, a committed change may exist only in memory at the crash, so you need <b>redo</b>. (Both quotes: Mohan et al., <a href="https://cs.stanford.edu/people/chrismre/cs345/rl/aries.pdf"><em>ARIES</em></a>, ACM TODS 17(1), 1992, §1 Introduction.)</li>
+</ul>
+<table class="cmds">
+  <tr><th></th><th>FORCE</th><th>NO-FORCE</th></tr>
+  <tr><td>NO-STEAL</td><td>no undo, no redo; slow commits, every write set must fit in memory</td><td>redo only</td></tr>
+  <tr><td>STEAL</td><td>undo only</td><td><b>undo and redo</b>; fastest at run time</td></tr>
+</table>
+<p>CMU's notes: "Most DBMSs employ the NO-FORCE + STEAL policy due to its superior runtime performance." The price is that the log must carry both a <em>before</em> image (for undo) and an <em>after</em> image (for redo) of every change, and two ordering rules keep it honest:</p>
+<ol>
+  <li><b>Write-ahead.</b> "The WAL protocol asserts that the log records representing changes to some data must already be on stable storage before the changed data is allowed to replace the previous version of that data on nonvolatile storage" (ARIES §1). Otherwise a stolen page could hold a change with no undo information anywhere.</li>
+  <li><b>Force the log at commit.</b> "A transaction is not considered committed until all its log records have been written to stable storage" (CMU, <em>Database Logging</em>). The pages can wait; the log can't.</li>
+</ol>
+<p>The program below runs a two-transaction script on a store where every key is its own page. It counts every step (append a record, flush the log, write a page, acknowledge a commit), then crashes before step 1, before step 2, … and after the last, recovers each time, and checks the result against an oracle: exactly the writes of transactions whose COMMIT reached the stable log, with no acknowledged commit missing. It does that for the correct protocol and for four broken ones.</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Policies.kt</figcaption>
+<!--CODE:e39/Policies.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Policies.java</figcaption>
+<!--CODE:e39/Policies.java--></figure>
+</div>
+<pre class="out"><!--OUT:Policies.kt.out--></pre>
+<p>Both languages print exactly these lines. Each broken mode numbers its own steps, so "crash at 7" means before that mode's seventh step.</p>
+<ul>
+  <li><b>No undo</b> (a redo-only log with STEAL): step 7 wrote T2's uncommitted <code>b=20</code> to disk, and nothing can take it back.</li>
+  <li><b>No redo</b> (NO-FORCE without redo): T1 committed at step 3, but its page was never written, so <code>a</code> comes back as 0.</li>
+  <li><b>Page before log</b>: the page with <code>b=20</code> hit the disk while its log record was still in memory. Undo information that never reached disk can't be used.</li>
+  <li><b>Ack before flush</b>: the client heard "committed" and the log record was lost. The state is consistent, and the promise is broken, which is why the oracle checks acknowledgements too.</li>
+</ul>
+<p>The correct mode passed all 14 crash points. Note how recovery works: first <em>redo everything</em> in the log, winners and losers, then <em>undo the losers</em>, newest first. ARIES calls the first half "repeating history", and Part 3 shows why it's simpler than redoing only winners.</p>
+<p class="note"><b>Bridge.</b> PostgreSQL's manual says the same in one sentence: "WAL's central concept is that changes to data files (where tables and indexes reside) must be written only after those changes have been logged", and so "we do not need to flush data pages to disk on every transaction commit" (<a href="https://www.postgresql.org/docs/current/wal-intro.html">PostgreSQL: Write-Ahead Logging</a>). With default settings, when your Spring service's <code>@Transactional</code> method returns, the database's commit has done this log flush. SQLite, which Android ships, has a WAL mode too; L56 looked inside it.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> <code>Mode("no undo", undo = false)</code> uses named and default arguments, so each broken mode states only what's different; Java's record needs all five booleans in order, and the reader has to count. <code>filterIsInstance&lt;Commit&gt;()</code> and <code>asReversed()</code> replace Java's <code>instanceof</code> loops and <code>reversed()</code>. <code>Db(...).also { workload(it) }</code> builds and runs in one expression. The one thing Java says more clearly here is <code>sealed interface Rec permits Update, Commit</code>: the list of record types is written out.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: NO-STEAL + FORCE</div>
+  <ol>
+    <li>Add a <code>Mode("no-steal force", redo = false, undo = false)</code> and make the workload honour it: <code>flushPage</code> refuses a page holding uncommitted data, and <code>commit</code> writes all the transaction's pages before the COMMIT record. Does it pass all crash points?</li>
+    <li>Now crash between writing T1's page and writing its COMMIT record. Is the page on disk a problem? What does that tell you about why even FORCE systems need some log?</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>With pages written before COMMIT and recovery doing nothing, a crash after the page write but before the COMMIT leaves T1's <code>a=10</code> on disk for a transaction that never committed. To be atomic, FORCE needs the commit itself to be one atomic switch, which is what shadow paging provides (a root pointer swap), or else an undo log anyway. CMU's notes describe shadow paging as the "smarter NO-STEAL + FORCE", and list its costs: copying, expensive random-write commits and fragmentation (<em>Database Logging</em>).</p>
+  </details>
+</div>
+
+<!--PRACTICE:e39/practice/p1-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p1-1" data-group="Part 1 · WAL" data-answer="0">
+  <p class="q">A database uses a STEAL policy. So after a crash it must be able to…</p>
+  <div class="opts"><button>Undo uncommitted changes on disk</button><button>Redo every aborted transaction twice</button><button>Skip the log after commit</button><button>Force pages at each commit</button></div>
+  <p class="why">STEAL lets a dirty page with uncommitted changes reach the disk, so recovery may have to remove them: "Steal implies that during normal or restart rollback, some undo work might have to be performed" (ARIES §1).</p>
+  <ol class="whyopts"><li>A stolen page can hold a loser's change, which only undo can remove.</li><li>Redo is about committed work under NO-FORCE, and redoing twice changes nothing.</li><li>The log is what makes undo possible at all.</li><li>That's the FORCE policy, which is about commits, not about stolen pages.</li></ol>
+</div>
+<div class="quiz" data-id="p1-2" data-group="Part 1 · WAL" data-answer="3">
+  <p class="q">Why must a page's log records reach disk <em>before</em> the page does?</p>
+  <div class="opts"><button>Pages are bigger than log records</button><button>The log is always stored separately</button><button>It makes the page writes sequential</button><button>Undo information must reach disk first</button></div>
+  <p class="why">If the page lands first and the system crashes, the disk holds a change whose before image exists only in lost memory. The "page before log" mode failed exactly there.</p>
+  <ol class="whyopts"><li>Size has nothing to do with it; the order protects undo information.</li><li>Where the log lives doesn't matter; the order of the writes does.</li><li>Page writes stay random. The <em>log</em> is the sequential part.</li><li>Then any stolen change can always be undone after a crash.</li></ol>
+</div>
+<div class="quiz" data-id="p1-3" data-group="Part 1 · WAL" data-answer="1">
+  <div class="q"><p>Java. A loser wrote <code>a</code> twice; recovery undoes it like this. What prints?</p>
+<!--CODE:e39/cq/UndoOrder.java--></div>
+  <div class="opts"><button>Prints a=0</button><button>Prints a=1</button><button>Prints a=2</button><button>Throws exception</button></div>
+  <p class="why">The loop restores before images oldest first, so the last thing it writes is the second update's before image, 1. Undo must run newest first to end at 0.</p>
+  <ol class="whyopts"><li>That's the right answer, and it needs the loop reversed.</li><li>The final write is <code>before = 1</code> from the second update.</li><li>Both updates are undone; the disk's 2 is overwritten.</li><li><code>HashMap.put</code> on an existing key just replaces the value.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p1"> Part 1 done</label>
+
+<!-- ═════════════════════════ PART 2 ═════════════════════════ -->
+<div class="part-label">Part 2</div>
+<div class="part-head" id="p2" data-title="Part 2"><h2>LSNs, CLRs and checkpoints</h2><span class="t">~20 min</span></div>
+
+<p>Part 1's recovery replayed the whole log and assumed one key per page. Real systems have many records per page, logs measured in gigabytes, and transactions that abort while running. <dfn>ARIES</dfn> ("Algorithm for Recovery and Isolation Exploiting Semantics", developed at IBM for DB2, Mohan et al. 1992) handles all of it with a few numbers. CMU's notes summarise its three ideas: write-ahead logging with STEAL + NO-FORCE, "Repeating History During Redo", and "Logging Changes During Undo" (<a href="https://15445.courses.cs.cmu.edu/fall2025/notes/22-recovery.pdf">CMU 15-445 Fall 2025, <em>Database Crash Recovery</em></a>).</p>
+<table class="cmds">
+  <tr><th>Name</th><th>Where</th><th>Meaning (CMU, Table 1)</th></tr>
+  <tr><td><code>LSN</code></td><td>every log record</td><td>a unique, increasing log sequence number</td></tr>
+  <tr><td><code>prevLSN</code></td><td>every record</td><td>the same transaction's previous record: a linked list per transaction</td></tr>
+  <tr><td><code>pageLSN</code></td><td>each page</td><td>"Newest update to page x"</td></tr>
+  <tr><td><code>flushedLSN</code></td><td>memory</td><td>"Last LSN in log on disk"</td></tr>
+  <tr><td><code>recLSN</code></td><td>dirty page table</td><td>"Oldest update to page x since it was last flushed"</td></tr>
+  <tr><td><code>lastLSN</code></td><td>active transaction table</td><td>the transaction's newest record</td></tr>
+  <tr><td><code>MasterRecord</code></td><td>disk</td><td>"LSN of latest checkpoint"</td></tr>
+</table>
+<p>With these, the write-ahead rule becomes one comparison: before writing page <em>i</em>, flush the log until "pageLSN<sub>i</sub> ≤ flushedLSN" (CMU, Figure 1). Three more pieces complete normal processing:</p>
+<ul>
+  <li><b>Commit.</b> Append COMMIT, flush the log through it, acknowledge, and later append TXN-END. TXN-END records "do not need to be flushed immediately" (CMU).</li>
+  <li><b>Abort with CLRs.</b> Walk the transaction's prevLSN chain backwards, undo each update, and log each undo as a <dfn>compensation log record</dfn> (CLR). A CLR has "all the fields of an update log record plus the undoNextLSN pointer (i.e., the next-to-be-undone LSN)" (CMU). In the paper: "a CLR's update is never undone and hence CLRs are viewed as redo-only log records" (ARIES §1).</li>
+  <li><b>Fuzzy checkpoints.</b> Write CHECKPOINT-BEGIN, then CHECKPOINT-END carrying a copy of the active transaction table (ATT) and dirty page table (DPT), without stopping anyone. Once it's durable, the MasterRecord points at the BEGIN. CMU: a fuzzy checkpoint "is where the DBMS allows other transactions to continue to run. This is what ARIES uses."</li>
+</ul>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Aries.kt</figcaption>
+<!--CODE:e39/Aries.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Aries.java</figcaption>
+<!--CODE:e39/Aries.java--></figure>
+</div>
+<pre class="out"><!--OUT:Aries.kt.out--></pre>
+<p>Both languages print exactly these lines. Read the surviving log like a story:</p>
+<ul>
+  <li><b>LSN 5</b>, the checkpoint: T1 and T2 were running, and P0 and P1 were dirty since LSNs 1 and 2. Nobody waited for it.</li>
+  <li><b>Flushing P1</b> after LSN 7 was a <em>steal</em>: <code>c=20</code> and <code>d=21</code> belong to T2, which hadn't committed. No log flush was needed: the commit at 7 had already flushed past P1's pageLSN 6.</li>
+  <li><b>LSNs 10–13</b>, T2's abort: CLR 11 undoes LSN 6 and says "next, undo 2"; CLR 12 undoes LSN 2 and says "nothing left" (0). Follow <code>prev</code> instead and you'd visit 10, 6 and 2, the transaction's own history.</li>
+  <li><b>Flushing P0</b> needed the WAL rule: its pageLSN 9 was beyond flushedLSN 7, so the log went first.</li>
+  <li><b>The crash</b> lost T3's LSN 15 and every in-memory table. The disk is now a mess: P0 holds T3's uncommitted <code>b=30</code>, and P1 holds T2's <code>c=20, d=21</code>, which T2's abort undid only in memory. Part 3 repairs it.</li>
+</ul>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> <code>append { Update(it, …) }</code> passes a lambda that receives the new LSN, and the generic <code>&lt;R : Rec&gt;</code> return type means <code>append { CkBegin(it) }.lsn</code> needs no cast; Java does the same with <code>IntFunction&lt;R&gt;</code> and a method reference, <code>append(CkBegin::new)</code>. Named arguments make <code>undoNext = u.prev</code> readable at the call site. <code>getOrPut</code>, <code>putIfAbsent</code> and <code>getValue</code> map to Java's <code>computeIfAbsent</code>, <code>putIfAbsent</code> and <code>get</code>. Kotlin data classes need an explicit <code>override fun toString</code> here, just like the Java records.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: savepoints and a forgotten WAL check</div>
+  <ol>
+    <li>Add <code>rollbackTo(tx, lsn)</code>: a partial rollback that undoes the transaction's updates newer than <code>lsn</code>, writing CLRs, but no ABORT or END. Then let the transaction keep going and commit. What does the prev chain look like afterwards?</li>
+    <li>Delete the WAL check in <code>flushPage</code> and change the script so that P0 is flushed right after LSN 9. What's on disk, what's in the stable log, and what would recovery be unable to do?</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>After a partial rollback the chain runs through the CLRs, and the last CLR's <code>undoNext</code> points to the savepoint's record, so a later full abort jumps straight over the part already compensated. The ARIES title includes "Partial Rollbacks" for this reason. Without the WAL check, P0 reaches disk with <code>b=30</code> and pageLSN 9 while the stable log ends at 7: T3's update is on disk with no log record, so nothing can undo it. The final exercise's harness finds this bug in hundreds of runs.</p>
+  </details>
+</div>
+
+<!--PRACTICE:e39/practice/p2-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p2-1" data-group="Part 2 · Normal processing" data-answer="0">
+  <p class="q">A CLR's <code>undoNext</code> field tells recovery…</p>
+  <div class="opts"><button>Where the rollback should continue</button><button>Which page the CLR changed</button><button>When the transaction began running</button><button>How many CLRs came before</button></div>
+  <p class="why">It points at the next record still to undo, the predecessor of the one just compensated. The ARIES paper: it "tells the system from where to continue the rollback of the transaction, if a system failure were to interrupt the completion of the rollback".</p>
+  <ol class="whyopts"><li>It marks how far the rollback has got, so a crash never repeats undo work.</li><li>The page is in the CLR's own page field, as in an update record.</li><li>The prev chain leads back to the start; <code>undoNext</code> doesn't record it.</li><li>It's a pointer into the log, not a counter.</li></ol>
+</div>
+<div class="quiz" data-id="p2-2" data-group="Part 2 · Normal processing" data-answer="2">
+  <p class="q">The buffer pool wants to write page P to disk. Which must already hold?</p>
+  <div class="opts"><button><code>pageLSN(P) &gt; flushedLSN</code></button><button><code>recLSN(P) == pageLSN(P)</code></button><button><code>pageLSN(P) &lt;= flushedLSN</code></button><button><code>MasterRecord &gt;= pageLSN(P)</code></button></div>
+  <p class="why">Every log record that changed P, up to its newest (pageLSN), must be in the stable log first. That's the write-ahead rule as a comparison (CMU, <em>Database Crash Recovery</em>, Figure 1).</p>
+  <ol class="whyopts"><li>That's precisely the situation in which the page must <em>not</em> be written yet.</li><li>The two are equal only when one record dirtied the page; the rule doesn't need it.</li><li>The page's newest change is already on stable storage, so it can be undone or redone.</li><li>The checkpoint pointer has nothing to do with writing a single page.</li></ol>
+</div>
+<div class="quiz" data-id="p2-3" data-group="Part 2 · Normal processing" data-answer="2">
+  <div class="q"><p>Kotlin. A rollback was interrupted by a crash. Which updates are still to undo?</p>
+<!--CODE:e39/cq/UndoNext.kt--></div>
+  <div class="opts"><button><code>[3, 2, 1]</code></button><button><code>[4, 3, 2, 1]</code></button><button><code>[2, 1]</code></button><button><code>[1, 2]</code></button></div>
+  <p class="why">Record 4 is a CLR, so the walk jumps to its <code>undoNext</code>, 2, skipping record 3, which CLR 4 already compensated. Then 2 and 1 are undone by following <code>prev</code>.</p>
+  <ol class="whyopts"><li>Undoing 3 again would compensate it twice. That's what <code>undoNext</code> prevents.</li><li>A CLR itself is never undone: it's redo-only.</li><li>CLR 4 skips 3; then 2 and 1 follow by <code>prev</code>.</li><li>Undo always goes newest first.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p2"> Part 2 done</label>
+
+<!-- ═════════════════════════ PART 3 ═════════════════════════ -->
+<div class="part-label">Part 3</div>
+<div class="part-head" id="p3" data-title="Part 3"><h2>ARIES restart: analysis, redo, undo</h2><span class="t">~25 min</span></div>
+
+<p>After a crash, ARIES runs three passes. CMU's summary (<em>Database Crash Recovery</em>, §5):</p>
+<ol>
+  <li><b>Analysis.</b> Start at the checkpoint the MasterRecord points to, load its ATT and DPT, and scan forward. An END removes its transaction; any other record makes its transaction active (and a COMMIT marks it committed); an update to a page not in the DPT adds it, with recLSN = that LSN. The result: who was running at the crash, and which pages might be stale.</li>
+  <li><b>Redo.</b> "Repeat all actions starting from an appropriate point in the log (even txns that will abort)", from the smallest recLSN, including CLRs. Skip a record if its page isn't in the DPT, if its LSN is below the page's recLSN, or if the page's pageLSN on disk is already at least its LSN. Then write END for committed transactions.</li>
+  <li><b>Undo.</b> "Reverse the actions of transactions that did not commit before the crash", always taking the largest LSN among all losers next, and writing a CLR for every update undone. A CLR met on the way isn't undone; recovery jumps to its <code>undoNext</code>.</li>
+</ol>
+<p>Why redo the losers' updates, only to undo them? ARIES calls it the "paradigm of repeating history to redo all missing updates before performing the rollbacks of the loser transactions" (abstract). After redo, every page is exactly as it was at the crash, so its pageLSN tells the truth, and undo can treat a crash exactly like an ordinary abort in progress. The paper's §10 shows what goes wrong otherwise: "By not repeating history, the page-LSN is no longer a true indicator of the current state of the page."</p>
+<p>This program restarts from exactly what survived Part 2's crash, written out as data so the file runs on its own. Then it crashes the recovery itself, before each of its steps, with 20 seeds deciding when the buffer pool flushes pages, and recovers again.</p>
+
+<div class="pair">
+  <figure class="kotlin"><figcaption>KOTLIN · Restart.kt</figcaption>
+<!--CODE:e39/Restart.kt--></figure>
+  <figure class="java"><figcaption>JAVA · Restart.java</figcaption>
+<!--CODE:e39/Restart.java--></figure>
+</div>
+<pre class="out"><!--OUT:Restart.kt.out--></pre>
+<p>Both languages print exactly these lines.</p>
+<ul>
+  <li><b>Analysis</b> found one loser, T3 (last LSN 14). T1 ended at 8 and T2 at 13, so neither needs anything. The DPT still says P1 is dirty since 2, though P1 was flushed at LSN 7: the checkpoint didn't know that, and analysis is conservative.</li>
+  <li><b>Redo</b> skipped five records because the pages on disk already had them (pageLSN 9 and 6), then repeated history: CLRs 11 and 12 (T2's abort, which never reached disk) and T3's 14, a loser's update, redone on purpose.</li>
+  <li><b>Undo</b> rolled T3 back newest first: CLR 15 for LSN 14, CLR 16 for LSN 9, then END. The result is exactly T1's committed writes, <code>a=10, b=11</code>.</li>
+  <li><b>The crash test</b>: in 27 of the 180 runs, the first recovery had already flushed a CLR for T3 before crashing. The second recovery redid that CLR, followed its <code>undoNext</code>, and never compensated any update twice. That's the paper's promise: "a bounded amount of logging is ensured during rollbacks even in the face of repeated failures during restart".</li>
+</ul>
+<p class="note"><b>What we left out.</b> Real ARIES takes a checkpoint at the end of restart; logs operations, not whole values, so undo can be logical (a B-tree key may have moved to another page); handles a COMMIT before a checkpoint without an END (the ATT stores a status); and protects pages against torn writes: with <code>full_page_writes</code> on, PostgreSQL "writes the entire content of each disk page to WAL during the first modification of that page after a checkpoint" (<a href="https://www.postgresql.org/docs/current/runtime-config-wal.html">PostgreSQL: WAL configuration</a>). CMU's lectures cover the rest.</p>
+
+<div class="auto">
+  <strong>What Kotlin does for you.</strong> <code>val (p, key, value) = when (r) { … else -&gt; continue }</code> destructures a <code>Triple</code> and skips non-page records in one expression; Java declares three variables and assigns them in an <code>if</code> chain. <code>maxBy { it.value }</code> picks the next loser; Java uses <code>Collections.max</code> with <code>Map.Entry.comparingByValue()</code>. <code>(log.getOrNull(master) as? CkEnd)?.let { … }</code> safely reads "the record after the checkpoint, if it's a CHECKPOINT-END". Java 21's pattern <code>switch</code> on the sealed <code>Rec</code> is as exhaustive as Kotlin's <code>when</code>.
+</div>
+
+<div class="exercise">
+  <div class="label">Exercise: break it and watch</div>
+  <ol>
+    <li>In <code>redo</code>, skip the update records of transactions that are not committed ("redo winners only"). Rerun. Is the recovered state still right for this log? Why, and when would it stop being right?</li>
+    <li>Put redo back. Now make the undo pass treat a CLR like an update: restore the CLR's value with a new CLR, then follow its <code>prev</code>. What does the crash test report?</li>
+  </ol>
+  <details class="solution"><summary>What to expect</summary>
+    <p>1: the state is still <code>{a=10, b=11, c=0, d=0}</code>, and the crash test still passes. LSN 14 is never redone, so undoing it restores a <code>c=0</code> that was already there: harmless, because our records hold whole before images. The paper says exactly this: undoing an action whose effect is not present "will be harmless only under certain conditions; for example, with physical/byte-oriented" logging (§10). With logical undo (a B-tree delete, an increment) it corrupts data, and the pageLSN can no longer tell you which case you're in. 2: the values still come out right, but the last line reports "at most 2 CLR per undone update": after a crash during undo, the second restart compensates the CLR and then undoes the original update again. Each further crash could add more. That's the unbounded logging that <code>undoNext</code> exists to stop.</p>
+  </details>
+</div>
+
+<!--PRACTICE:e39/practice/p3-->
+
+<h3>Check</h3>
+<div class="quiz" data-id="p3-1" data-group="Part 3 · Restart" data-answer="1">
+  <p class="q">Why does ARIES redo even the updates it will later undo?</p>
+  <div class="opts"><button>Because losers might commit after all</button><button>To rebuild the exact crash state</button><button>To make the log much shorter</button><button>Because redo writes CLRs for them</button></div>
+  <p class="why">Repeating history puts every page back exactly as it was at the crash, so pageLSNs are accurate and undo becomes an ordinary rollback of the losers.</p>
+  <ol class="whyopts"><li>A loser's fate is fixed: no COMMIT reached the stable log, so it never commits.</li><li>After redo the database is as it was at the crash, and undo works from there.</li><li>Redo writes nothing to the log; undo makes it longer, with CLRs.</li><li>Redo writes no log records. CLRs come from undo.</li></ol>
+</div>
+<div class="quiz" data-id="p3-2" data-group="Part 3 · Restart" data-answer="0">
+  <p class="q">The system crashes again in the middle of the undo pass. On the next restart…</p>
+  <div class="opts"><button>CLRs skip work already undone</button><button>Every update is undone again</button><button>The database cannot be recovered</button><button>Committed transactions are rolled back</button></div>
+  <p class="why">Flushed CLRs are redone like any record, and their <code>undoNext</code> tells undo where to resume. 180 crash-during-recovery runs in Part 3 never compensated an update twice.</p>
+  <ol class="whyopts"><li>Redo repeats the CLRs, and undo resumes from the latest <code>undoNext</code>.</li><li>Without CLRs it might; with them, finished undo work is never repeated.</li><li>Recovery is designed to be restartable at any point.</li><li>Winners are identified by their COMMIT records and are never touched by undo.</li></ol>
+</div>
+<div class="quiz" data-id="p3-3" data-group="Part 3 · Restart" data-answer="3">
+  <div class="q"><p>Java. The redo pass's three tests on four update records. What prints?</p>
+<!--CODE:e39/cq/RedoCheck.java--></div>
+  <div class="opts"><button><code>[22, 30]</code></button><button><code>[30, 31]</code></button><button><code>[10, 22, 30, 31]</code></button><button><code>[30]</code></button></div>
+  <p class="why">10 is older than P1's recLSN 20, so it reached disk before the page got dirty. 22 is already on disk (pageLSN 25). 31 is on P2, which isn't dirty. Only 30 is redone.</p>
+  <ol class="whyopts"><li>P1's page on disk has pageLSN 25, so 22 is already there.</li><li>P2 isn't in the DPT, so it has nothing missing.</li><li>That would be redoing blindly; the three tests exist to skip work.</li><li>Only 30 is newer than both the recLSN and the page on disk.</li></ol>
+</div>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p3"> Part 3 done</label>
+
+<!-- ═════════════════════════ FINAL ═════════════════════════ -->
+<div class="part-label">Final exercise</div>
+<div class="part-head" id="p4" data-title="Final exercise"><h2>A crash-tested store</h2><span class="t">~20 min</span></div>
+
+<p>Put Parts 2 and 3 together into one store, from a blank file, in both languages, and test it like a storage engineer: crash it at every step of many random workloads.</p>
+<ol>
+  <li><b>The store.</b> Two pages of two keys each. <code>update</code>, <code>commit</code> (flush, then acknowledge, then END), <code>abort</code> (CLRs), <code>flushPage</code> (WAL rule) and a fuzzy <code>checkpoint</code> whose last step updates the master record. Every append, log flush, page write, acknowledgement and master update is one step, and <code>Store(crashAt = k)</code> throws <code>Crash</code> just before step <em>k</em>.</li>
+  <li><b>The workload.</b> From a seeded <code>java.util.Random</code> (the same generator in both languages, so both print the same table): 16 random operations across four transactions, with strict two-phase write locks so that no two active transactions write the same key.</li>
+  <li><b>The harness.</b> For each of 200 seeds and each crash point: take the surviving disk and log; run recovery and crash it again at a random step; then recover for real. Check against the oracle: the committed transactions' updates in log order, and no acknowledged commit missing.</li>
+  <li><b>Bug toggles.</b> Prove the harness has teeth: a store that writes a page before its log, one that acknowledges before the log flush, and a recovery whose redo skips CLRs.</li>
+</ol>
+<pre class="out"><!--OUT:KvStore.kt.out--></pre>
+<p>Kotlin and Java print the same table. The correct store survived 6,911 crashes, each followed by a second crash during recovery. Each bug failed hundreds of times, and the first failure is a recipe for reproducing it: a seed and a step.</p>
+<div class="rating-group">
+  <div class="rating" data-id="final-kt" data-label="Final: crash-tested ARIES store (Kotlin)"><span class="who kt">KOTLIN</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+  <div class="rating" data-id="final-jv" data-label="Final: crash-tested ARIES store (Java)"><span class="who jv">JAVA</span><button>Solid</button><button>Needed docs</button><button>Stuck</button><button>Skipped</button></div>
+</div>
+<details class="solution"><summary>Reference solutions</summary>
+  <div class="pair">
+    <figure class="kotlin"><figcaption>KOTLIN · KvStore.kt</figcaption>
+<!--CODE:e39/KvStore.kt--></figure>
+    <figure class="java"><figcaption>JAVA · KvStore.java</figcaption>
+<!--CODE:e39/KvStore.java--></figure>
+  </div>
+  <p><b>Design notes:</b></p>
+  <ul>
+    <li><b>The harness caught my bug.</b> The first version of this reference failed 52 of the correct store's runs. Seed 10 showed why: a checkpoint had found no dirty pages, so the DPT was empty, and <code>redo</code> returned early, <em>before</em> writing END for the committed T3. Undo then treated T3 as a loser and rolled back an acknowledged commit. The fix is one line: an empty DPT means "nothing to redo", not "nothing to do". Part 3's file had the same bug, which its single log never exercised.</li>
+    <li>The oracle is deliberately dumber than the store: no pages, no LSNs, just "apply committed updates in log order". If the clever version and the dumb one disagree, the clever one is wrong. It's the same differential idea as L51's regex engine against <code>java.util.regex</code>.</li>
+    <li>Crashing is an exception thrown from one <code>step()</code> function, so every durable action is a possible crash point, and adding a new action can't forget to be one.</li>
+    <li>Stretch: let the workload's update <em>add</em> to a value instead of setting it. Physical before and after images still work. Then try logging only the delta (logical logging) and see which recovery rules need the pageLSN test to stay correct.</li>
+  </ul>
+</details>
+
+<label class="done"><input type="checkbox" class="part-done" data-part="p4"> Final exercise done</label>
+
+<!-- ═════════════════════════ WRAP-UP ═════════════════════════ -->
+<div class="part-label">Wrap-up</div>
+<div class="part-head" id="wrap"><h2>Exit quiz, recall card, sources</h2><span class="t">~5 min</span></div>
+
+<div class="quiz" data-id="e-1" data-group="Exit quiz" data-answer="2">
+  <p class="q">Most databases choose STEAL + NO-FORCE because…</p>
+  <div class="opts"><button>It makes recovery faster after crashes</button><button>It needs no undo information logged</button><button>It is fastest during normal running</button><button>It never writes uncommitted data anywhere</button></div>
+  <p class="why">Pages are written when convenient and commits only flush the sequential log. CMU's notes: STEAL + NO-FORCE "is much faster during normal operation", while FORCE + NO-STEAL "recovers faster after a crash".</p>
+  <ol class="whyopts"><li>It's the reverse: recovery has to do both undo and redo.</li><li>STEAL is exactly what makes undo information necessary.</li><li>Run time wins; recovery pays with redo and undo passes.</li><li>STEAL writes uncommitted pages to disk on purpose.</li></ol>
+</div>
+<div class="quiz" data-id="e-2" data-group="Exit quiz" data-answer="0">
+  <p class="q">A fuzzy checkpoint differs from a blocking one because…</p>
+  <div class="opts"><button>Transactions keep running during it</button><button>It flushes every dirty page</button><button>It replaces the log entirely</button><button>It needs no master record</button></div>
+  <p class="why">It records the ATT and DPT as of its start instead of making everyone stop, and analysis repairs the picture by scanning forward from CHECKPOINT-BEGIN.</p>
+  <ol class="whyopts"><li>Nobody pauses; the tables it saves are fixed up by analysis.</li><li>That's the blocking kind. A fuzzy checkpoint writes no pages at all.</li><li>The log is still needed; the checkpoint only says where to start reading.</li><li>The master record is how restart finds the fuzzy checkpoint.</li></ol>
+</div>
+<div class="quiz" data-id="e-3" data-group="Exit quiz" data-answer="3">
+  <p class="q">The ARIES analysis pass starts reading the log at…</p>
+  <div class="opts"><button>The very first log record</button><button>The oldest dirty page's recLSN</button><button>The last committed transaction's record</button><button>The last checkpoint's begin record</button></div>
+  <p class="why">The MasterRecord points at the last complete checkpoint's CHECKPOINT-BEGIN; analysis loads its tables and scans forward from there.</p>
+  <ol class="whyopts"><li>That's what the checkpoint saves you: logs can be years long.</li><li>That's where <em>redo</em> starts, after analysis has computed it.</li><li>Commits don't mark a starting point; any transaction could be older.</li><li>Its saved ATT and DPT plus a forward scan rebuild the tables at the crash.</li></ol>
+</div>
+<div class="quiz" data-id="e-4" data-group="Exit quiz" data-answer="1">
+  <p class="q">Your Spring service got "commit OK". Then the database server lost power. After restart…</p>
+  <div class="opts"><button>Some of the changes may vanish</button><button>The commit's changes are all there</button><button>Spring retries the whole transaction automatically</button><button>You must replay the logs yourself</button></div>
+  <p class="why">"OK" is sent only after the COMMIT record is on stable storage, so redo brings back any change that hadn't reached the data pages. That's the D in ACID (L36), delivered by the log.</p>
+  <ol class="whyopts"><li>Only with durability switched off (an asynchronous commit) could an acknowledged commit be lost.</li><li>The log was forced before the acknowledgement, and redo replays it.</li><li>Nothing needs retrying: the commit succeeded.</li><li>The database's own restart runs analysis, redo and undo.</li></ol>
+</div>
+
+<h3>Send your results</h3>
+<div class="summary-box">
+  <p><button class="btn" data-summary="#summary">Build my results</button></p>
+  <textarea id="summary" readonly placeholder="Your results will appear here. Paste them into the chat with Claude."></textarea>
+</div>
+
+<h3>Midweek recall card <span style="font-weight:400;color:var(--ink-soft);font-size:.85rem">(optional, ~10 min)</span></h3>
+<div class="recall">
+  <ol>
+    <li>Draw the steal/force 2×2 and say which corner needs undo, redo, both or neither.</li>
+    <li>State the two WAL rules, and the crash that each one prevents.</li>
+    <li>List pageLSN, recLSN, flushedLSN, lastLSN and prevLSN, with where each lives.</li>
+    <li>Write the abort loop that emits CLRs, with the right <code>undoNext</code>.</li>
+    <li>Name the three ARIES passes, and give the three reasons redo skips a record.</li>
+  </ol>
+</div>
+
+<div class="primary">
+  <b>Primary source for this elective</b>
+  C. Mohan, D. Haderle, B. Lindsay, H. Pirahesh and P. Schwarz, <a href="https://cs.stanford.edu/people/chrismre/cs345/rl/aries.pdf"><em>ARIES: A Transaction Recovery Method Supporting Fine-Granularity Locking and Partial Rollbacks Using Write-Ahead Logging</em></a>, ACM Transactions on Database Systems 17(1), March 1992, pp. 94–162. It's long: read the abstract, §1 Introduction (steal, force, WAL, CLRs), §3 Overview of ARIES, §4 Data Structures and §6 Restart Processing. Then the course notes that teach it, CMU 15-445/645 Fall 2025: <a href="https://15445.courses.cs.cmu.edu/fall2025/notes/21-logging.pdf"><em>Database Logging</em></a> and <a href="https://15445.courses.cs.cmu.edu/fall2025/notes/22-recovery.pdf"><em>Database Crash Recovery</em></a>. And one real system's version: <a href="https://www.postgresql.org/docs/current/wal-intro.html">PostgreSQL: Write-Ahead Logging</a>.
+</div>
+
+<p><b>To go degree-deep:</b> CMU 15-445/645 <em>Intro to Database Systems</em> (<a href="https://15445.courses.cs.cmu.edu/fall2025/schedule.html">Fall 2025 schedule</a>), with free notes and recorded lectures. Recovery is two lectures near the end; the course builds a whole disk-based database (BusTub) around them, from the buffer pool up.</p>
+
+<p><b>Reference sheet:</b> <a href="../reference/databases.html">Databases</a>.</p>
+
+<p class="ask">Anything unclear? Ask your teacher in the chat. Questions like "what does <code>synchronous_commit = off</code> actually risk?" or "how does a replica use the same log?" are exactly the right kind.</p>
+
+<div class="lesson-nav">
+  <a href="0056-storage-engines-and-other-data-models.html">← L56 · Storage Engines &amp; Other Data Models</a>
+  <a href="../reference/roadmap.html#electives">All electives →</a>
+</div>
+<p style="margin-top:2rem"><button class="btn ghost" data-reset>Reset this lesson's saved answers</button></p>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-kotlin.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

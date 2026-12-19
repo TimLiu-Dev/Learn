@@ -29,7 +29,7 @@ From ~/katas/m5, with COURSE set to the course folder:
 --stage N runs stages 1..N and stops after the first stage with a FAIL.
 Stages: 1 HTTP login and TCP AUTH · 2 rooms and broadcast order · 3 50 clients ·
 4 a slow client · 5 fragments, malformed input, limits, idle timeout · 6 SSE · 7 SIGTERM.
-A full run takes about 20 seconds.
+A full run takes about 20 seconds. The checker runs your server with --max-queue 2048.
 
 ## The command
 
@@ -41,7 +41,7 @@ users file: "error: ..." on stderr, exit 2. SIGTERM: graceful shutdown, exit 143
 
 ## Making a users file
 
-    java tools/HashPasswords.java < users.plain.txt > users.txt      # name:password lines in
+    java "$COURSE/projects/m5/tools/HashPasswords.java" < users.plain.txt > users.txt   # from ~/katas/m5
 
 ## What's here
 

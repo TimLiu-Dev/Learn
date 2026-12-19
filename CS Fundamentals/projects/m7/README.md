@@ -7,10 +7,11 @@ refactor it into a hexagonal design in small PRs, fix two known bugs on purpose,
 write the ADRs. The full brief, spec and hints are on the page: projects/m7-legacy-rescue.html
 
 SETUP
-  cp -R starter_java ~/katas/m7        # or starter_kotlin (same Java legacy, Kotlin-ready build)
-  cd ~/katas/m7 && git init -b main && git add . && git commit -m "Legacy as received"
+  mkdir -p ~/katas && cp -R starter_java ~/katas/m7   # or starter_kotlin (same Java legacy, Kotlin-ready build)
+  cd ~/katas/m7 && git init -b main && git add . && git commit -m "LIBSYS 2.3 as received"
   git switch -c pin-it-down
-  ./gradlew test installDist           # 1 test FAILS on purpose: the golden master (milestone 1)
+  ./gradlew installDist                # builds build/install/libbatch/bin/libbatch
+  ./gradlew test                       # 1 test FAILS on purpose: the golden master (milestone 1)
 
 RUN THE PROGRAM
   build/install/libbatch/bin/libbatch --today 2025-03-31 src/test/resources/golden/inputs/small_01.csv

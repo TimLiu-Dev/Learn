@@ -23,6 +23,9 @@ projects/m1-budget-cli.html. This file is the short terminal version.
     git switch -c budget-cli
     ./gradlew installDist
 
+The first build downloads the JDK 25 toolchain into ~/.gradle/jdks (once;
+a minute or two). The checker runs on your own JDK 26.
+
 Turn AI completion off in IntelliJ for this project.
 
 ## Run your program

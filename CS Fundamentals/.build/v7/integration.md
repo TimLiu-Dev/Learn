@@ -225,3 +225,47 @@
 - Sheet system-design (E24): consistency check (prevLogIndex, prevLogTerm), nextIndex backup/conflict term; follower deletes only from first conflict; commit rule majority matchIndex & current term, no-op; persist before reply; client sessions (clientId, seq). (E25): merge commutative/associative/idempotent; G-Counter max, PN = two G; LWW stamp (Lamport, replica); OR-Set tags/tombstones add-wins; state vs op vs delta sync.
 - Glossary: consistency check, nextIndex/matchIndex, no-op entry, client session, Log Matching, Leader Completeness, State Machine Safety, linearizability, CRDT, join semilattice, G-Counter, PN-Counter, LWW-Register, MV-Register, OR-Set, tombstone, delta-state CRDT.
 - E24 Gradle uses JUnit 6.0.1 + toolchain 21 (L57 setup) — acceptable; note.
+
+## X15 (E29) DONE
+- Rebuild: cd .build/e29; ./capture.sh …; python3 fill.py; build.py (LoopOrder captured by hand).
+- Sheet maths-and-theory (Elective E29): a·b=Σaᵢbᵢ=|a||b|cosθ; cosine, normalise once; clamp before acos; (n×m)(m×p) n·m·p ops, SR=R first; i-k-j beats i-j-k; solve with partial pivot ~n³/3, don't form A⁻¹; power iteration error ×|λ₂/λ₁|; layer ∂L/∂W=δxᵀ, ∂L/∂x=Wᵀδ.
+- Glossary: dot product, norm, cosine similarity, projection, matrix product, transpose, identity, inverse, singular, partial pivoting, eigenvector/eigenvalue, power iteration, Markov matrix, gradient, partial derivative.
+- TODO lead: add "needs E29" note to E09–E12 top notes (one line each) — optional.
+
+## Y1 (E31 E32) DONE — track "Maths & theory"
+- Rebuild: cd .build/eNN; ./capture.sh …; python3 fill.py; build.py.
+- Sheet maths-and-theory (E31): forward vs central difference error, cancellation, chain rule, trapezoid h² vs Simpson h⁴, order=log₂ ratio, Taylor range reduction, Newton digits double. (E32): Poisson mean=var=λ; exponential sampling; SE=σ/√n, 95% CI; bootstrap; p-value meaning; n ∝ 1/effect²; peeking ~25% FP; never average p99s.
+- Glossary: derivative, chain rule, central difference, order of convergence, catastrophic cancellation, Simpson's rule, Taylor series, range reduction, Newton's method, random variable, standard error, LLN, CLT, confidence interval, bootstrap, p-value, Type I/II error, power, peeking, nearest-rank percentile.
+
+## Y2 (E33 E34) DONE — track "Maths & theory"
+- Rebuild E33: cd .build/e33; ./capture.sh Recurrences ClosedForms Amortized UnionFind Randomized UniversalHash ApproxLab; python3 fill.py; build.py. E34 same with Reductions VcToSetCover ThreeSatToIs SatTo3Sat Qbf TspGap ReductionChain.
+- Sheet maths-and-theory: master theorem; potential method; quicksort E[C]; Freivalds; A ≤p B; IS/VC/clique; P⊆NP⊆PSPACE⊆EXP; TSP inapproximable. DSA: counter 2 flips; shrink at ¼; union by size; path compression α(n); universal hash ≤1/m; VC/metric TSP 2-approx, set cover ln n+1.
+- Glossary: recurrence, master theorem, amortised analysis, potential function, Las Vegas, Monte Carlo, universal hashing, approximation ratio, many-one reduction, co-NP, PSPACE, QBF, polynomial hierarchy, DPLL.
+- Review note: E34 "dnf builds on libsolv" claim lightly verified; polynomial hierarchy cited from Wikipedia (consider a textbook cite).
+
+## Y3 (E35 E36) DONE — track "Maths & theory"
+- Rebuild E35: cd .build/e35 && ./capture.sh Lambda Stlc Infer MiniMl && python3 fill.py && build.py. E36: cd .build/e36 && ./capture.sh && python3 fill.py && build.py.
+- Sheet maths-and-theory (E35): beta reduction; capture-avoiding substitution; normal order vs CBV; Church numerals; progress + preservation; T-App; unification w/ occurs check; let-polymorphism. runtime-and-os (E36): scope stack; basic blocks/CFG; liveness equations; DCE keeps side effects; ClassFile.of().build/verify; stack maps; compare-and-branch.
+- Glossary: beta reduction, alpha conversion, normal form, Church numeral, stuck term, progress, preservation, unification, occurs check, type scheme, principal type, three-address code, basic block, CFG, liveness, fixed point, DCE, SSA, stack map frame.
+
+## Y4 (E37 E38) DONE — track "OS & runtime"
+- Rebuild: bash .build/eNN/capture.sh; build.py; python3 eNN/fill.py.
+- Sheet runtime-and-os (E37): boundary tags + footers coalesce O(1); first vs best fit 7–46% overhead; ASAN_POISON_MEMORY_REGION; ucontext deprecated → pthreads; condvar wait in while; shell fork→dup2→exec→waitpid; close pipe ends; SIG_IGN survives exec; cd builtin; waitFor 128+sig. (E38): tag|index|offset; 3 Cs; power-of-two stride conflicts; LRU vs FIFO; load-use 1 stall; taken branch in EX flushes 2; 2-bit vs gshare; critical path; warp divergence; arithmetic intensity matmul ~85 vs vector add 0.042.
+- Glossary: boundary tag, coalescing, internal/external fragmentation, first/best fit, manual poisoning, user-level thread, condition variable, spurious wake-up, process group, builtin; set-associative, LRU, conflict miss, hazard, forwarding, stall, branch predictor, gshare, ILP, critical path, SIMT, warp, arithmetic intensity.
+- Unverified: swapcontext cost attribution (inference).
+
+## Y5 (E39 E41) DONE — E39 "Databases & data", E41 "Networking & security"
+- Rebuild: cd .build/eNN && python3 fill.py && build.py.
+- Sheet databases (E39): STEAL→undo, NO-FORCE→redo; WAL before page; commit = COMMIT flushed; pageLSN ≤ flushedLSN; CLR redo-only undoNext; ARIES analysis→redo→undo; redo skip rules. networks-and-web security (E41): modular inverse via egcd; square-and-multiply O(log e); Miller–Rabin ≤¼ liars; d=e⁻¹ mod (p−1)(q−1); textbook RSA deterministic/malleable; OAEP; BSGS ~2√q; N-bit hash N/2 collision.
+- Glossary: WAL, steal/force, LSN, pageLSN, recLSN, CLR, fuzzy checkpoint, ARIES, strong liar, textbook RSA, IND-CPA, OAEP, discrete log, baby-step giant-step, birthday bound.
+
+## Y6 (E40 E42) DONE — track "Whole fields"
+- Rebuild E40: cd .build/e40 && ./capture.sh Transforms Raster RayTrace Scene && python3 fill.py && build.py (fill copies PNGs to lessons/img/e40). E42: same with Qubits Algorithms Shor Grover.
+- Sheet maths-and-theory (electives): homogeneous point/direction; clip→NDC divide by w; edge function; top-left rule; z-buffer; ray–sphere quadratic; shadow acne tMin; P=|amp|²; Grover ⌊(π/4)√N⌋; Shor gcd(a^(r/2)±1,n); repetition code 3p²−2p³.
+- Glossary: homogeneous coordinates, NDC, edge function, barycentric weights, z-buffer, shadow acne, BVH, qubit, amplitude, unitary, entanglement, phase oracle, QFT, logical qubit, syndrome.
+- Sweep: E42 hardware figures are vendor claims; check for 2026 news at the currency sweep.
+
+## Y7 (E43 E44) DONE
+- Rebuild E43: ./capture.sh Autograd Optim Init Conv AttnGrad TinyGpt; python3 fill.py; build.py. E44: recipe in e44/fill.py docstring.
+- Sheet ai-and-ml (E43): reverse mode sort+backwards+=; zero grads; Adam first step ≈ lr; He √(2/n); LayerNorm per example; conv out (W−F+2P)/S+1; softmax+CE grad p−onehot; Pre-LN. errors-testing-debugging (E44): 3-pass reading; plan failure first; seed + record; test growth; mean ± 1.96·s/√n; steady state CoV<0.02; CI across JVM invocations; report structure.
+- Glossary: autograd, reverse mode, Adam, He initialisation, layer normalisation, convolution, residual connection, Pre-LN, early stopping; three-pass method, reproduction, power of two choices, coefficient of variation, steady state.
