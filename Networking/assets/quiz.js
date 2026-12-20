@@ -41,7 +41,8 @@
 
       var optionLis = q.querySelectorAll("ol.options > li");
       optionLis.forEach(function (li, i) {
-        var why = li.dataset.why || "";
+        // Strip authored "Correct!" / "Incorrect:" lead-ins; the widget adds its own verdict prefix.
+        var why = (li.dataset.why || "").replace(/^\s*(Correct!?|Incorrect:?)\s*/i, "");
         var btn = document.createElement("button");
         btn.type = "button";
         btn.className = "opt";

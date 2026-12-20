@@ -34,6 +34,14 @@
   var RUNNER_URL = "http://127.0.0.1:8765";
   var runnerAvailable = false;
 
+  // runner.sh writes a fresh secret to assets/runner-token.js on every start.
+  // Only these local pages can load it, so other websites cannot use the runner.
+  (function loadToken() {
+    var s = document.createElement("script");
+    s.src = "../assets/runner-token.js?t=" + Date.now();
+    document.head.appendChild(s);
+  })();
+
   // Check runner health on load
   function pingRunner(callback) {
     var controller = new AbortController();
@@ -134,18 +142,27 @@
       };
 
       var controller = new AbortController();
-      var timeout = setTimeout(function () { controller.abort(); }, 4500);
+      var timeout = setTimeout(function () { controller.abort(); }, 10000);
 
       fetch(RUNNER_URL + "/run", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Lab-Token": window.LAB_RUNNER_TOKEN || "" },
         body: JSON.stringify(payload),
         signal: controller.signal
       })
-      .then(function (res) { return res.json(); })
+      .then(function (res) {
+        return res.json().then(function (body) { body.httpStatus = res.status; return body; });
+      })
       .then(function (res) {
         clearTimeout(timeout);
         updateBadge(true);
+
+        if (res.httpStatus !== 200) {
+          consoleBody.className = "console-body error";
+          consoleBody.textContent = "⚠️ Runner error (HTTP " + res.httpStatus + "): " + (res.error || "unknown error") +
+            (res.httpStatus === 403 ? "\n\nThe runner was restarted after this page loaded. Reload the page and try again." : "");
+          return;
+        }
 
         if (res.compileError) {
           consoleBody.className = "console-body error";

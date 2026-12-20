@@ -17,20 +17,28 @@
 //   <script src="../assets/code-tabs.js"></script>
 (function () {
   var STORAGE_KEY = "preferred_code_lang";
-  var preferredLang = localStorage.getItem(STORAGE_KEY) || "java";
+  var preferredLang = "java";
+  try { preferredLang = localStorage.getItem(STORAGE_KEY) || "java"; } catch (e) {}
 
   function setLanguage(lang) {
-    preferredLang = lang;
-    try { localStorage.setItem(STORAGE_KEY, lang); } catch (e) {}
+    // Only the Java/Kotlin choice is remembered across lessons.
+    if (lang === "java" || lang === "kotlin") {
+      preferredLang = lang;
+      try { localStorage.setItem(STORAGE_KEY, lang); } catch (e) {}
+    }
 
     document.querySelectorAll(".code-tabs").forEach(function (block) {
+      // Blocks with other languages (yaml, frr, hcl, python...) fall back to their first tab.
+      var has = function (l) { return !!block.querySelector('.tab-panel[data-lang="' + l + '"]'); };
+      var effective = has(lang) ? lang : has(preferredLang) ? preferredLang
+        : ((block.querySelector(".tab-panel") || {}).dataset || {}).lang;
       block.querySelectorAll(".tab-btn").forEach(function (btn) {
-        var match = btn.dataset.lang === lang;
+        var match = btn.dataset.lang === effective;
         btn.classList.toggle("active", match);
         btn.setAttribute("aria-selected", match ? "true" : "false");
       });
       block.querySelectorAll(".tab-panel").forEach(function (panel) {
-        var match = panel.dataset.lang === lang;
+        var match = panel.dataset.lang === effective;
         panel.classList.toggle("active", match);
         panel.hidden = !match;
       });

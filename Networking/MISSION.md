@@ -1,17 +1,22 @@
-# Learning Mission — From Junior Android Dev to Senior Network Engineer (2027)
+# Mission: Computer Networking, from Android Developer to Senior-Level Network Engineering
 
-## Target Outcome
-Transition systematically from **Junior Android Developer** to **Senior Software Developer &amp; Senior Network Engineer in 2027** across a two-part, 89-session interactive curriculum calibrated against [`roadmap.sh/network-engineer`](https://roadmap.sh/network-engineer) and modern production systems:
+## Why
+Move from Junior Android Developer toward senior roles: first a senior software developer who debugs and designs networked systems end to end (sockets → TLS → HTTP/3 → proxies → mobile edge), then a network engineer who can build, automate and troubleshoot production enterprise, data-centre and cloud networks. Seniority itself comes from years of production ownership. This course aims at **senior-level knowledge, interview readiness and a public portfolio** to earn those roles.
 
-1. **Part 1 — Senior Software Developer &amp; Systems Networking (Sessions 0001–0035, 0073–0074, 0066–0069 · 41 sessions):**
-   - Packet physics, TCP/IP, CIDR, ARP, DHCP, routing, NAT, IPv6, TCP sockets &amp; congestion control, DNS, HTTP/1.1–HTTP/3, TLS 1.3, gRPC, client resilience, mobile/Android edge networking (`OkHttp`, Happy Eyeballs RFC 8305, QUIC migration, cert pinning), and L7 reverse proxies (`X-Forwarded-For`, anti-smuggling, `SIGTERM` draining).
-   - **Capstone 1 (Sessions 0068–0069):** Raw-Socket HTTP/1.1 Server, Threading, Reverse Proxy Forwarding (`/api/*`), `/healthz`, and Zero-502 Graceful Draining in Java 25.
+## Success looks like
+- **Part 1 done (Steps 1–41) by ~end of April 2027.** Explain and debug any request from Android app to backend: delay, TCP, DNS, TLS 1.3, HTTP/1.1–3, client resilience, mobile edge.
+- **Capstone 1 published (by ~May 2027).** A Java 25 raw-socket HTTP/1.1 server with virtual threads, static files, `/api/*` reverse proxy, `/healthz` and SIGTERM graceful draining, in a public repo.
+- **CCNA 200-301 v2.0 passed (~Q4 2027).** It goes live 2027-02-03 and maps to the first half of Part 2 (switching, VLANs, STP, OSPF, FHRP, NAT/ACLs, wireless, security, automation basics).
+- **A public Containerlab repo** with a working EVPN-VXLAN spine-leaf fabric on FRR (BGP, BFD), reproducible on a Mac.
+- **Part 2 and Capstone 2 completed (~Q1 2028).** An automated multi-site hybrid fabric with chaos-tested failover.
+- **Optional, 2028:** CCNP ENCOR 350-401 or AWS Advanced Networking Specialty, chosen by the job market at that point.
 
-2. **Part 2 — Senior Network Engineer, Cloud &amp; NetDevOps (Sessions 0075–0089, 0036–0065, 0070–0072 · 48 sessions):**
-   - Linux `iproute2`/`netns`/`nftables`, Containerlab + FRRouting, optics/LACP, VLANs/STP/RSTP, FHRP/Anycast GW, OSPF, IS-IS/BFD/ECMP/Segment Routing, BGP + RPKI, VXLAN + MP-BGP EVPN Clos fabrics, stateful/NGFW firewalls &amp; IDS/IPS, IPsec/WireGuard &amp; SD-WAN, QoS, SNMP/gNMI telemetry, 802.1X/RADIUS/TACACS+/DAI, Enterprise Wireless (802.11ax/be, WPA3, 802.11k/v/r), IP Multicast, Cloud VPC/TGW/K8s/Cilium eBPF, YANG/NETCONF/RESTCONF/gNMI, Python (Netmiko/NAPALM/Nornir), Ansible, Terraform/Batfish GitOps, and 3 Real-World Outage Autopsies.
-   - **Capstone 2 (Session 0087) + Final Exam (Session 0072):** Automated Multi-Site Hybrid Spine-Leaf (EVPN-VXLAN + BFD + IPsec) &amp; Cloud VPC/TGW Fabric with chaos failover verification.
+## Constraints
+- About **3–5 hours per week**. Realistic lesson length is 60–90 min (Part 1) and 90–180 min (Part 2), about 150–220 hours in total.
+- macOS Apple Silicon. OpenJDK 25 and Homebrew. OrbStack/Docker plus Containerlab (in a Linux VM) for Part 2 labs. No paid cloud account assumed; cloud lessons use free local replicas where possible.
+- Starts from zero networking knowledge; strong in Kotlin/Java, HTTP clients and REST.
 
-## Learner Profile &amp; Environment
-- **Background:** Junior Android / JVM developer comfortable with Kotlin, Java, HTTP clients, and REST APIs; building deep L1–L7 hardware, RF, OS kernel, routing, and automation mastery.
-- **OS &amp; Toolchain:** macOS (Apple Silicon) with OpenJDK 25 (`javac -Xlint:all`), Kotlin/Android concepts, Docker/OrbStack (for Linux `netns` &amp; Containerlab/FRR labs), `curl`, `dig`, `nc`, `tcpdump`, `traceroute`, `lsof`, `netstat`, `openssl`, `Wireshark`.
-- **Method:** Interactive browser course (`index.html`), hands-on macOS CLI diagnostics, Java 25 verified coding labs (`scripts/validate_labs.py`), zero optional skipped fundamentals—all 89 lessons are core required.
+## Out of scope
+- Vendor-specific exam cramming beyond CCNA (no CCIE-depth Cisco CLI memorisation).
+- Radio/RF engineering beyond what an enterprise network engineer needs for Wi-Fi design.
+- Writing production network operating systems or ASIC programming.

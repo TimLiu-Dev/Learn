@@ -55,10 +55,21 @@ public class LabRunner {
         System.out.println("   Using Java runtime: " + JAVA_BIN + " (" + System.getProperty("java.version") + ")");
     }
 
+    // Per-start secret written by runner.sh into assets/runner-token.js, which only the
+    // local file:// lesson pages can load. Websites cannot read it, so they cannot run code here.
+    private static final String TOKEN = System.getenv("LAB_RUNNER_TOKEN");
+
     private static void setCorsHeaders(HttpExchange exchange) {
-        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        // Lessons are opened as file:// pages, which browsers send as "Origin: null".
+        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "null");
         exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Accept");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Accept, X-Lab-Token");
+    }
+
+    /** Only file:// lesson pages (Origin: null) or non-browser clients (no Origin) may talk to the runner. */
+    private static boolean originAllowed(HttpExchange exchange) {
+        String origin = exchange.getRequestHeaders().getFirst("Origin");
+        return origin == null || "null".equals(origin);
     }
 
     private static void sendJsonResponse(HttpExchange exchange, int statusCode, String json) throws IOException {
@@ -102,6 +113,12 @@ public class LabRunner {
 
             if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
                 sendJsonResponse(exchange, 405, "{\"error\":\"Method not allowed\"}");
+                return;
+            }
+
+            String token = exchange.getRequestHeaders().getFirst("X-Lab-Token");
+            if (!originAllowed(exchange) || TOKEN == null || TOKEN.isEmpty() || !TOKEN.equals(token)) {
+                sendJsonResponse(exchange, 403, "{\"error\":\"Forbidden: missing or stale runner token. Start the runner with ./scripts/runner.sh start, then reload the lesson.\"}");
                 return;
             }
 

@@ -1,27 +1,54 @@
-# Learning Notes &amp; Conventions
+# Learning Notes & Conventions
 
-## Environment (macOS)
-- **Java / Kotlin Toolchain:** OpenJDK 25 (`/opt/homebrew/opt/openjdk@25/bin/javac -Xlint:all`), IntelliJ / Android Studio / Gradle. All interactive browser labs compile locally via `LabRunner.java` (port 8765) and are batch-verified with `python3 scripts/validate_labs.py`.
-- **Linux &amp; Emulation (Part 2):** Docker / OrbStack on Apple Silicon for `iproute2`, `ip netns`, `nftables`, and Containerlab + FRRouting (`quay.io/frrouting/frr`).
-- **Diagnostic CLI Stack:** `curl`, `dig`, `nc`, `tcpdump`, `traceroute`, `netstat`, `lsof`, `openssl`, `arp`, `ndp`, `Wireshark`.
+## Learner preferences (confirmed 2026-12-19)
+- **Pace:** ~3–5 hours per week. Lessons honestly state 60–90 min (Part 1) or 90–180 min (Part 2), not "~25 min".
+- **Wants the course end-to-end correct and current for 2027** before and while learning. Chose the full overhaul (correctness, currency, hands-on labs, new sessions).
+- **Code examples must be real, runnable Java 25 + Kotlin**, never placeholder `println` panels.
+- **Progress has to be tracked.** Index checkboxes are stored in the browser; durable progress goes in learning records, written only on evidence of learning.
 
-## Teaching Conventions (Immutable Course Style)
-1. **Why Before How:** Every concept opens with the concrete operational failure or real-world dilemma that forced the protocol/tool into existence.
-2. **Layer Terminological Discipline:**
-   - **Application:** message / HTTP request / RPC
-   - **Transport:** TCP *segment* / UDP *datagram*
-   - **Internet / Network:** IP *packet*
-   - **Link:** Ethernet *frame*
-3. **Color-Coded Layers (`assets/course.css`):** Application (`l5`/`app`), Transport (`l4`/`transport`), Internet (`l3`/`network`), Link (`l2`/`link`), Physical (`l1`).
-4. **No KaTeX / No Markdown Leakage:** `course.css` renders plain HTML + semantic tags (`<code>`, `<var>`, `<sup>`, Unicode math) — never put raw `$...$` or markdown backticks inside HTML prose or `data-why` attributes.
-5. **Quiz Integrity (`assets/quiz.js`):** 0-indexed `data-answer` must strictly match `"Correct!"` on the true option and `"Incorrect: ..."` on distractors, with balanced option lengths so length never clues the answer.
+## Environment (macOS Apple Silicon)
+- **Java:** OpenJDK 25 at `/opt/homebrew/opt/openjdk@25/bin`. Note: the default `java` on PATH may be a newer JDK.
+- **Lab runner:** `./scripts/runner.sh start`, or `./scripts/open-lesson.sh N`, which also starts it.
+  - It recompiles itself when `LabRunner.java` changes.
+  - It accepts only the local `file://` pages, using a per-start token written to `assets/runner-token.js` (gitignored).
+  - After restarting the runner, reload any open lesson.
+- **Stock macOS tools fall short in places.**
+  - `/usr/bin/openssl` is LibreSSL and `/usr/bin/curl` lacks HTTP/3 and a usable SSLKEYLOGFILE.
+  - Lessons use Homebrew `openssl@3`/`openssl@4` and `$(brew --prefix)/opt/curl/bin/curl` (keg-only).
+  - Other commands:
+    - `nc -G` (not `-w`) bounds connect time.
+    - `ping -z` sets TOS.
+    - `airport` is gone; use `wdutil`.
+    - There is no `telnet`.
+- **Part 2 labs:** OrbStack runs an arm64 Linux VM. Containerlab, `ip netns` and `nft` run inside it; FRR uses the `frr` kind.
+- **No `kotlinc` installed.** Kotlin snippets are not compile-verified; Java snippets are.
 
-## Course Version History
-- **v1–v2:** Initial 72-session syllabus (`0001`–`0072`) + 7 permanent reference sheets + Java lab validation (`LabRunner.java`).
-- **v3 (2026-11-15 Two-Part 2027 Senior NetEng Overhaul — 89 Sessions):**
-  - Audited against `roadmap.sh/network-engineer` for transitioning from Junior Android Developer to Senior Software Dev (Part 1, 41 sessions) + Senior Network Engineer (Part 2, 48 sessions).
-  - Removed all `◇ Optional Deep-Dive` badges from `0036`, `0039`, `0040`, `0041`, `0048`, `0049` — elevated all 6 to **★ Core NetEng** inside Part 2.
-  - Added 17 new sessions (`0073`–`0089`) covering Android/Mobile edge (`0073`), Reverse Proxies &amp; Graceful Draining (`0074`), Linux `iproute2`/`netns`/`nftables` (`0075`), Containerlab/FRR (`0076`), FHRP/Anycast GW (`0077`), IS-IS/BFD/ECMP/SR (`0078`), MP-BGP EVPN Spine-Leaf (`0079`), 802.1X/RADIUS/TACACS+/DAI/ZTNA (`0080`), IP Multicast (`0081`), YANG/NETCONF/RESTCONF/gNMI (`0082`), Python NetDevOps (`0083`), Ansible (`0084`), Terraform/Batfish GitOps (`0085`), Automation Outage Autopsy (`0086`), **Capstone 2 (`0087`)**, Enterprise Wireless 802.11 (`0088`), and NGFW/IDS-IPS/SD-WAN (`0089`).
-  - Upgraded Capstone 1 (`0069`) with reverse-proxy `/api/*` forwarding, `/healthz`, and `SIGTERM` graceful draining.
-  - Added permanent reference sheet `reference/netdevops-and-automation.html`.
-  - Audited and fixed 129 scrambled/mismatched `data-why` quiz explanations across 49 legacy lessons plus HTML cleanup.
+## Teaching conventions
+1. **Why before how.** Every concept opens with the operational failure that forced it into existence.
+2. **Layer terminology:**
+   - Application: message / request
+   - Transport: TCP *segment* / UDP *datagram*
+   - Network: IP *packet*
+   - Link: Ethernet *frame*
+3. **Colour-coded layers** (`assets/course.css`): `l5`/`app`, `l4`/`transport`, `l3`/`network`, `l2`/`link`, `l1`.
+4. **No raw math or markdown in HTML.** No `$...$` and no backticks in prose or `data-why`; use `<code>`, `<sup>` and Unicode. Write dollar prices as plain `$`, never `\$`.
+5. **Quiz integrity** (`assets/quiz.js`):
+   - `data-answer` is a 0-based index.
+   - Each `data-why` explains *its own* option. The widget adds the verdict prefix, so authored "Correct!"/"Incorrect:" lead-ins are stripped.
+   - Options have similar length and never refer to positions. Answer positions are kept balanced across the course.
+6. **Learners see "Step N"** (learner order, `audit/lesson-order.md`). Filenames keep their 00NN numbers so links and localStorage keys stay stable. Cross-references use `Step N (Title)`.
+7. **Verification before shipping a lesson change:**
+   - `python3 scripts/validate_labs.py` (solutions pass)
+   - `python3 scripts/check_starters.py | grep -v '^ok'` (starters fail; empty output = good)
+   - `python3 scripts/audit_course.py` (links, hints JSON, quiz integrity)
+
+## Course version history
+- **v1–v2:** 72-session syllabus, 7 reference sheets, Java lab validation.
+- **v3 (2026-11-15):** 89 sessions in two parts, benchmarked against roadmap.sh.
+- **v4 (2026-12-19, in progress):** full audit (`audit/`) and overhaul.
+  - Runner fixed and secured.
+  - Hints JSON fixed in 14 lessons.
+  - Quiz verdicts de-duplicated.
+  - Lesson-by-lesson correctness and 2027 currency.
+  - Containerlab labs throughout Part 2; capstones rebuilt; new sessions.
+  - Mission restated with milestones.

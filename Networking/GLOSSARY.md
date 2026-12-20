@@ -1,9 +1,7 @@
 # Computer Networking Glossary
 
-The canonical vocabulary and language for this teaching workspace. All explainers, interactive exercises, code labs, and learning records adhere to its terminology.
+The canonical vocabulary and language for this teaching workspace. All explainers, interactive exercises, code labs, reference sheets and learning records adhere to its terminology.
 
-> **Rule of the Glossary**: A term is added here only after you have encountered it, worked with it in a lesson, and demonstrated clear conceptual command. Definitions are compressed into one or two tight sentences defining what the concept *is*, not just what it does.
+**The glossary itself lives in [`reference/glossary.html`](reference/glossary.html)**: one-line definitions, alphabetical, each tagged with the Step that introduces the term. Add or change terms there, not here.
 
-## Terms
-
-*(Empty — ready for Session 1 terms as you complete them)*
+> **Rule of the Glossary**: A definition says what the concept *is* in one tight line (≤ 25 words). Lessons use each term with exactly that meaning, including the layer units: message (application), segment (TCP) / datagram (UDP), packet (IP), frame (link).

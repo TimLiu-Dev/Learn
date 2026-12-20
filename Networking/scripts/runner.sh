@@ -17,7 +17,11 @@ if [ ! -x "$JAVA_BIN" ]; then
   JAVA_BIN="$(command -v java || true)"
 fi
 
+JAVAC_BIN="$(dirname "$JAVA_BIN")/javac"
+[ -x "$JAVAC_BIN" ] || JAVAC_BIN="$(command -v javac || true)"
+
 PID_FILE="/tmp/net-lab-runner.pid"
+TOKEN_FILE="$WORKSPACE_DIR/assets/runner-token.js"
 
 is_running() {
   if [ -f "$PID_FILE" ]; then
@@ -38,8 +42,16 @@ start() {
     echo "LabRunner is already running on http://127.0.0.1:$PORT"
     return 0
   fi
+  # Recompile when the source is newer than the compiled class (a stale class breaks every lab).
+  if [ ! -f "$SCRIPT_DIR/LabRunner.class" ] || [ "$SCRIPT_DIR/LabRunner.java" -nt "$SCRIPT_DIR/LabRunner.class" ]; then
+    echo "Compiling LabRunner.java..."
+    "$JAVAC_BIN" -d "$WORKSPACE_DIR" "$SCRIPT_DIR/LabRunner.java"
+  fi
+  # Fresh secret per start; only the local lesson pages can read this file.
+  TOKEN="$(openssl rand -hex 16)"
+  printf 'window.LAB_RUNNER_TOKEN = "%s";\n' "$TOKEN" > "$TOKEN_FILE"
   echo "Starting LabRunner on http://127.0.0.1:$PORT using $JAVA_BIN..."
-  nohup "$JAVA_BIN" -cp "$WORKSPACE_DIR" scripts.LabRunner "$PORT" > /tmp/net-lab-runner.log 2>&1 &
+  LAB_RUNNER_TOKEN="$TOKEN" nohup "$JAVA_BIN" -cp "$WORKSPACE_DIR" scripts.LabRunner "$PORT" > /tmp/net-lab-runner.log 2>&1 &
   RUNNER_PID=$!
   echo "$RUNNER_PID" > "$PID_FILE"
   sleep 0.4
@@ -90,7 +102,8 @@ test_runner() {
   echo ""
   echo "Testing code execution endpoint..."
   PAYLOAD='{"source":"public class Lab { public static void main(String[] args) { System.out.println(\"PASS: Test 1\"); System.out.println(\"SUMMARY:1/1\"); } }"}'
-  RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$PAYLOAD" "http://127.0.0.1:$PORT/run")
+  TOKEN="$(sed -n 's/.*"\(.*\)".*/\1/p' "$TOKEN_FILE")"
+  RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -H "X-Lab-Token: $TOKEN" -d "$PAYLOAD" "http://127.0.0.1:$PORT/run")
   echo "Response: $RESPONSE"
 }
 
