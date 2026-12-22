@@ -124,6 +124,14 @@ for (const rel of files) {
     const target = path.resolve(dir, ref);
     if (!fs.existsSync(target) && !MANIFEST.includes(target)) err(f, `broken link ${ref}`);
   }
+
+  // Check for leaked draft monologues or stray markdown backticks in HTML prose
+  const proseOnly = html.replace(/<script[\s\S]*?<\/script>/g, "").replace(/<pre[\s\S]*?<\/pre>/g, "");
+  const strayBackticks = proseOnly.match(/`[^`]+`/g);
+  if (strayBackticks) warn(f, `stray markdown backticks in HTML prose: ${strayBackticks.slice(0, 3).join(", ")}`);
+  for (const leak of ["Wait:", "Wait—", "verify-lessons", "TODO:", "FIXME:"]) {
+    if (html.includes(leak)) err(f, `leaked draft note containing "${leak}"`);
+  }
 }
 console.log(`\n${errors} error(s), ${warnings} warning(s)`);
 process.exit(errors ? 1 : 0);

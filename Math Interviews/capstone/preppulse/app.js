@@ -4,51 +4,23 @@
 
   const PP = window.PrepPulse;
   const { createRng } = PP.rng;
-  const { gradeAnswer, formatAnswer } = PP.grader;
+  const { gradeAnswer, formatAnswer, roundTo } = PP.grader;
   const { generateSprintItem } = PP.generators.sprint;
   const { generateSeriesItem } = PP.generators.series;
-  const { generateWordProblem } = PP.generators.wordProblems;
+  const { KINDS: WORD_KINDS, generateWordProblem } = PP.generators.wordProblems;
+  const { solveOrderings } = PP.logic.constraints;
   const { runProgram } = PP.miis.interpreter;
   const { createExamState, reduceExam } = PP.exam.stateMachine;
   const { DEFAULT_RATING, updateRating, chooseDifficulty } = PP.adaptive.elo;
   const { loadHistory, saveSession, analyzeTopics, STORAGE_KEY } = PP.analytics.weakness;
 
-  const SHL_BANK = [
-    {
-      topic: "shl_tables",
-      difficulty: 2,
-      prompt: "Table: Region East revenue rose from $1.2M (2025) to $1.5M (2026). What was the percent growth?",
-      choices: ["20%", "25%", "30%", "15%"],
-      correctIndex: 1,
-      answer: "25%",
-      explanation: "Divide the change by the starting value: (1.5 - 1.2) / 1.2 = 0.3 / 1.2 = 25%."
-    },
-    {
-      topic: "shl_tables",
-      difficulty: 2,
-      prompt: "Operating margin moved from 18% to 25%. What is the relative percent increase in margin?",
-      choices: ["7.0%", "28.0%", "38.9%", "42.0%"],
-      correctIndex: 2,
-      answer: "38.9%",
-      explanation: "+7 percentage points relative to the starting 18% is 7 / 18 ≈ 38.9%."
-    },
-    {
-      topic: "shl_tables",
-      difficulty: 2,
-      prompt: "Unit cost fell from $80 to $64. What percent increase would restore it back to $80?",
-      choices: ["16%", "20%", "25%", "30%"],
-      correctIndex: 2,
-      answer: "25%",
-      explanation: "Recovery uses the new base $64: +16 / 64 = 1/4 = 25%."
-    },
-    {
-      topic: "shl_tables",
-      difficulty: 3,
-      prompt: "Q1 sales were $400k, Q2 grew 25%, Q3 fell 20%. What were Q3 sales ($k)?",
-      answer: 400,
-      explanation: "400 × 1.25 = 500; then 500 × 0.80 = 400 ($k)."
-    }
-  ];
+  function escapeHtml(val) {
+    return String(val == null ? "" : val)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
 
   const CCAT_VERBAL_BANK = [
     {
@@ -73,17 +45,194 @@
       correctIndex: 2,
       answer: "ABUNDANT",
       explanation: "Both pairs are direct antonyms."
+    },
+    {
+      topic: "ccat_verbal",
+      difficulty: 2,
+      prompt: "Analogy: MITIGATE is to SEVERITY as ALLEVIATE is to:",
+      choices: ["PAIN", "CAUSE", "INCREASE", "SYMPTOM"],
+      correctIndex: 0,
+      answer: "PAIN",
+      explanation: "Verb to what it reduces: MITIGATE reduces SEVERITY; ALLEVIATE reduces PAIN."
+    },
+    {
+      topic: "ccat_verbal",
+      difficulty: 2,
+      prompt: "Strict Syllogism: No static assets use cookies. All hero images are static assets. Therefore:",
+      choices: [
+        "Some hero images use cookies.",
+        "No hero images use cookies.",
+        "All cookie-free files are hero images.",
+        "Some static assets are not cached."
+      ],
+      correctIndex: 1,
+      answer: "No hero images use cookies.",
+      explanation: "Hero images are a subset of static assets, which are disjoint from cookie users."
     }
   ];
+
+  function buildLogicConstraintItem(rng) {
+    const names = rng.shuffle(["Alice", "Bob", "Cara", "Dan"]);
+    const [n0, n1, n2, n3] = names;
+    const rules = [
+      { type: "atPosition", a: n0, pos: 0 },
+      { type: "before", a: n1, b: n2 },
+      { type: "adjacent", a: n2, b: n3 },
+      { type: "notPosition", a: n3, pos: 2 }
+    ];
+    const valid = solveOrderings(names, rules)[0]; // [n0, n1, n2, n3]
+    const choices = rng.shuffle([n0, n1, n2, n3]);
+    return {
+      topic: "logic_constraints",
+      difficulty: 3,
+      prompt: `4 speakers (${names.join(", ")}) present 1st–4th. ${n0} is 1st. ${n1} is before ${n2}. ${n2} and ${n3} are adjacent, and ${n3} is NOT 3rd. Who presents 4th?`,
+      choices,
+      correctIndex: choices.indexOf(valid[3]),
+      answer: valid[3],
+      explanation: `Unique valid schedule via constraint solver: ${valid.join(" -> ")}, so ${valid[3]} is 4th.`
+    };
+  }
+
+  function buildShlPool(rng) {
+    const baseRev = rng.pick([1.2, 1.6, 2.0, 2.4]);
+    const growthPct = rng.pick([25, 20, 50]);
+    const nextRev = roundTo(baseRev * (1 + growthPct / 100), 2);
+    const trapPct = roundTo(((nextRev - baseRev) / nextRev) * 100, 1);
+    const q1Choices = rng.shuffle([`${growthPct}%`, `${trapPct}%`, `${growthPct + 5}%`, `${Math.max(5, growthPct - 10)}%`]);
+
+    const m1 = rng.pick([15, 16, 20]);
+    const deltaPp = rng.pick([3, 4, 5]);
+    const m2 = m1 + deltaPp;
+    const relMargin = roundTo((deltaPp / m1) * 100, 1);
+
+    const budget = rng.pick([600, 800, 1000]);
+    const share = rng.pick([20, 25, 30]);
+    const bump = rng.pick([10, 20, 25]);
+    const targetVal = roundTo(budget * (share / 100) * (1 + bump / 100), 2);
+
+    const dropPct = rng.pick([20, 25]);
+    const recoverPct = dropPct === 20 ? 25 : 33.33;
+
+    return [
+      {
+        topic: "shl_tables",
+        difficulty: 2,
+        prompt: `Table: Region North revenue rose from $${baseRev}M (2025) to $${nextRev}M (2026). What was the percent growth?`,
+        choices: q1Choices,
+        correctIndex: q1Choices.indexOf(`${growthPct}%`),
+        answer: `${growthPct}%`,
+        explanation: `Divide change by STARTING base: (${nextRev} - ${baseRev}) / ${baseRev} = ${growthPct}% (${trapPct}% divides by ending value).`
+      },
+      {
+        topic: "shl_tables",
+        difficulty: 2,
+        prompt: `Operating margin moved from ${m1}% to ${m2}%. What is the relative percent increase in margin (rounded to 1 decimal)?`,
+        answer: relMargin,
+        tolerance: 0.15,
+        explanation: `+${deltaPp} percentage points relative to starting ${m1}% is ${deltaPp} / ${m1} ≈ ${relMargin}%.`
+      },
+      {
+        topic: "shl_tables",
+        difficulty: 3,
+        prompt: `SHL Verify Interactive Bar Target: Total 2027 Infra Budget is $${budget}k. Data Platform holds ${share}% of budget and grows +${bump}% next quarter. Enter exact target ($k):`,
+        answer: targetVal,
+        explanation: `${share}% of $${budget}k = $${(budget * share) / 100}k; × ${1 + bump / 100} = $${targetVal}k.`
+      },
+      {
+        topic: "shl_tables",
+        difficulty: 2,
+        prompt: `Unit cloud cost dropped by ${dropPct}% in Q1. What percent increase in Q2 restores it to the original cost (up to 2 decimals)?`,
+        answer: recoverPct,
+        tolerance: 0.05,
+        explanation: `After × ${(100 - dropPct) / 100}, recovery factor is 100 / ${100 - dropPct} -> +${recoverPct}%.`
+      },
+      {
+        topic: "shl_tables",
+        difficulty: 3,
+        prompt: `Q1 sales were $400k, Q2 grew +25%, and Q3 fell -20%. What were Q3 sales ($k)?`,
+        answer: 400,
+        explanation: `400 × 1.25 = 500; 500 × 0.80 = 400 ($k).`
+      }
+    ];
+  }
+
+  function buildMiisPool(rng) {
+    const a = rng.int(3, 9), b = rng.int(2, 6), c = rng.int(2, 5);
+    const p1 = `WRITE ${a} + ${b} * ${c};`;
+    const r1 = Number(runProgram(p1).outputs[0]);
+
+    const n = rng.int(13, 29), d = rng.int(3, 6), add = rng.int(2, 5);
+    const p2 = `WRITE ${n} # ${d} + ${add};`;
+    const r2 = Number(runProgram(p2).outputs[0]);
+
+    const px = rng.int(8, 19), m = rng.int(2, 4);
+    const p3 = `WRITE "${px}px" + 4 * ${m};`;
+    const r3 = Number(runProgram(p3).outputs[0]);
+
+    const d1 = rng.int(1, 4), d2 = rng.int(2, 8), tail = rng.int(3, 9);
+    const p4 = `WRITE ${d1} _ ${d2} + ${tail};`;
+    const r4 = Number(runProgram(p4).outputs[0]);
+
+    const p5 = `SET X = "hello" + ${a} * 2;\nWRITE X;`;
+    const r5 = Number(runProgram(p5).outputs[0]);
+
+    const p6 = `SET A = (${a} + ${b}) # 2;\nSET B = A * 3;\nWRITE B;`;
+    const r6 = Number(runProgram(p6).outputs[0]);
+
+    return [
+      {
+        topic: "miis_spec",
+        difficulty: 1,
+        prompt: `MINI-MIIS (strict left-to-right, no PEMDAS): Evaluate  ${a} + ${b} * ${c}`,
+        answer: r1,
+        explanation: `Left-to-right: (${a} + ${b}) = ${a + b}, then ${a + b} * ${c} = ${r1}.`
+      },
+      {
+        topic: "miis_spec",
+        difficulty: 2,
+        prompt: `MINI-MIIS ('#' = floor division): Evaluate  ${n} # ${d} + ${add}`,
+        answer: r2,
+        explanation: `${n} # ${d} = ${Math.floor(n / d)}; + ${add} = ${r2}.`
+      },
+      {
+        topic: "miis_spec",
+        difficulty: 2,
+        prompt: `MINI-MIIS (leading-numeric coercion + left-to-right): Evaluate  "${px}px" + 4 * ${m}`,
+        answer: r3,
+        explanation: `"${px}px" coerces to ${px}; (${px} + 4) * ${m} = ${r3}.`
+      },
+      {
+        topic: "miis_spec",
+        difficulty: 3,
+        prompt: `MINI-MIIS ('_' = concat, '+' coerces back to number): Evaluate  ${d1} _ ${d2} + ${tail}`,
+        answer: r4,
+        explanation: `${d1} _ ${d2} = "${d1}${d2}", then + ${tail} coerces "${d1}${d2}" -> ${Number(`${d1}${d2}`)} + ${tail} = ${r4}.`
+      },
+      {
+        topic: "miis_spec",
+        difficulty: 2,
+        prompt: `MINI-MIIS (non-numeric string -> 0): Trace  SET X = "hello" + ${a} * 2;  What is X?`,
+        answer: r5,
+        explanation: `"hello" coerces to 0; (0 + ${a}) * 2 = ${r5}.`
+      },
+      {
+        topic: "miis_spec",
+        difficulty: 2,
+        prompt: `MINI-MIIS: Trace  SET A = (${a} + ${b}) # 2; SET B = A * 3;  What is B?`,
+        answer: r6,
+        explanation: `A = floor(${a + b} / 2) = ${Math.floor((a + b) / 2)}; B = A * 3 = ${r6}.`
+      }
+    ];
+  }
 
   let activeState = null;
   let timerId = null;
   let currentRatings = loadHistory(localStorage).ratings || {};
 
-  // Tab switching
-  document.querySelectorAll(".tab").forEach((btn) => {
+  // Tab switching (ignore plain anchor links like <- Course Plan)
+  document.querySelectorAll(".tab[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab[data-view]").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       const target = btn.getAttribute("data-view");
       document.querySelectorAll(".view").forEach((v) => {
@@ -108,21 +257,25 @@
       );
     }
     if (modeKey === "epicWords") {
-      return ["workRate", "pipes", "ages", "meeting", "mixture", "doubling"].map((k) =>
-        generateWordProblem(rng, { kind: k })
-      );
+      return WORD_KINDS.map((k) => generateWordProblem(rng, { kind: k }));
+    }
+    if (modeKey === "epicMiis") {
+      return buildMiisPool(rng);
     }
     if (modeKey === "ccat") {
+      const verbals = rng.shuffle(CCAT_VERBAL_BANK);
       return [
         generateSeriesItem(rng, { kind: "letter", difficulty: getDiff("series") }),
-        CCAT_VERBAL_BANK[0],
+        verbals[0],
         generateSeriesItem(rng, { kind: "secondOrder", difficulty: getDiff("series") }),
-        CCAT_VERBAL_BANK[1],
+        buildLogicConstraintItem(rng),
+        verbals[1],
         generateSprintItem(rng, { kind: "percent", difficulty: getDiff("percents") }),
-        generateSeriesItem(rng, { kind: "alternating", difficulty: 3 })
+        generateSeriesItem(rng, { kind: "alternating", difficulty: 3 }),
+        verbals[2]
       ];
     }
-    return SHL_BANK.slice();
+    return buildShlPool(rng);
   }
 
   function renderArena() {
@@ -197,7 +350,10 @@
 
       const submit = () => {
         if (!inp.value.trim()) return;
-        const ok = gradeAnswer(inp.value, q.answer, { tolerance: q.tolerance || 1e-4 });
+        const ok = gradeAnswer(inp.value, q.answer, {
+          tolerance: q.tolerance || 1e-4,
+          percentUnits: q.topic === "shl_tables"
+        });
         handleAnswer(ok, inp.value.trim(), q);
       };
       sub.addEventListener("click", submit);
@@ -252,11 +408,11 @@
       .map(
         (r, i) => `
         <li class="review-item ${r.correct ? "ok" : "bad"}">
-          <strong>Q${i + 1} (${r.topic}, ${r.timeSec}s):</strong> ${r.prompt}<br />
-          <span>Your answer: <code>${r.given || "(skipped)"}</code> · Expected: <code>${
-            typeof r.expected === "number" ? formatAnswer(r.expected) : r.expected
-          }</code></span><br />
-          <span class="muted">${r.explanation}</span>
+          <strong>Q${i + 1} (${escapeHtml(r.topic)}, ${r.timeSec}s):</strong> ${escapeHtml(r.prompt)}<br />
+          <span>Your answer: <code>${escapeHtml(r.given || "(skipped)")}</code> · Expected: <code>${escapeHtml(
+          typeof r.expected === "number" ? formatAnswer(r.expected) : r.expected
+        )}</code></span><br />
+          <span class="muted">${escapeHtml(r.explanation)}</span>
         </li>`
       )
       .join("");
@@ -334,7 +490,7 @@
     const ratingKeys = Object.keys(ratings);
     document.getElementById("elo-cards").innerHTML = ratingKeys.length
       ? ratingKeys
-          .map((k) => `<div class="stat-card"><div class="stat-val">${ratings[k]}</div><div class="stat-lbl">Elo · ${k}</div></div>`)
+          .map((k) => `<div class="stat-card"><div class="stat-val">${escapeHtml(ratings[k])}</div><div class="stat-lbl">Elo · ${escapeHtml(k)}</div></div>`)
           .join("")
       : `<div class="stat-card"><div class="stat-val">${DEFAULT_RATING}</div><div class="stat-lbl">Default Elo (Run a session)</div></div>`;
 
@@ -345,7 +501,7 @@
           .map(
             (t) => `
           <div class="bar-row">
-            <strong>${t.topic}</strong>
+            <strong>${escapeHtml(t.topic)}</strong>
             <div class="bar-track"><div class="bar-fill" style="width:${t.accuracyPct}%;"></div></div>
             <span>${t.accuracyPct}% (${t.avgTimeSec}s)</span>
           </div>`
@@ -358,7 +514,7 @@
           .map(
             (s) => `
           <li class="review-item">
-            <strong>${s.mode}</strong> · ${s.date} · Score <code>${s.score}</code> (${s.correct}/${s.total}, ${s.accuracyPct}%) · Seed <code>${s.seed}</code>
+            <strong>${escapeHtml(s.mode)}</strong> · ${escapeHtml(s.date)} · Score <code>${escapeHtml(s.score)}</code> (${s.correct}/${s.total}, ${s.accuracyPct}%) · Seed <code>${escapeHtml(s.seed)}</code>
           </li>`
           )
           .join("")

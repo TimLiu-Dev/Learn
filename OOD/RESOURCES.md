@@ -2,6 +2,15 @@
 
 ## Knowledge
 
+- [Guide: Low-Level Design in a Hurry — Hello Interview](https://www.hellointerview.com/learn/low-level-design/in-a-hurry/introduction)
+  How the round is run and paced, plus worked problems. Use for: `0000`, and extra problems after each mock.
+- [Article: Meta's AI-Enabled Coding Interview — Hello Interview](https://www.hellointerview.com/blog/meta-ai-enabled-coding)
+  Format, tools and candidate reports. Use for: rounds that start from an existing codebase.
+- [Article: Mobile System Design Exercise, Image Library — ProAndroidDev](https://proandroiddev.com/mobile-system-design-exercise-image-library-83999eb0ad3c)
+  A worked Android library design. Use for: `0017`.
+- [Catalog: Design Patterns — Refactoring Guru](https://refactoring.guru/design-patterns)
+  Short, illustrated pattern pages. Use for: looking up a pattern quickly (`0016`).
+
 - [Book: _Patterns of Enterprise Application Architecture_ — Martin Fowler](https://martinfowler.com/books/eaa.html)
   Foundational reference on enterprise domain patterns. Use for: Rich Domain Model, Value Object (`Money`), Unit of Work, Optimistic Offline Lock, and Plugin/Registry seams.
 - [Article: "AnemicDomainModel" — Martin Fowler (Bliki)](https://martinfowler.com/bliki/AnemicDomainModel.html)
@@ -23,10 +32,10 @@
 - [Engineering Blog: "Scaling your API with rate limiters" — Stripe Engineering](https://stripe.com/blog/rate-limiters)
   Production breakdown of Token Bucket burst control and load shedding. Use for: Lazy mathematical refill and multi-tenant rate limiting (`0011`).
 - [Engineering Blog: "H3: Uber's Hexagonal Hierarchical Spatial Index" — Uber Engineering](https://www.uber.com/blog/h3/)
-  Real-world geospatial partitioning for sub-millisecond driver-rider matching. Use for: Spatial cell indexing and k-ring neighbor search (`0013`).
-- [Official Docs: Kotlin 2.3 Language Reference (Data Classes, Sealed Interfaces & Inline Value Classes)](https://kotlinlang.org/docs/inline-classes.html)
-  Primary reference for your #1 interview language. Use for: `@JvmInline value class`, `data object` FSM states, and K2 idioms across all 15 modules.
-- [Official Docs: Python 3.14 Free-Threaded Mode (PEP 703 / PEP 779) & `dataclasses`](https://docs.python.org/3/howto/free-threading-python.html)
+  Real-world geospatial partitioning for sub-millisecond driver-rider matching. Use for: Spatial cell indexing and `gridDisk` (formerly k-ring) neighbor search (`0013`).
+- [Official Docs: Kotlin 2.5 Language Reference (Data Classes, Sealed Interfaces & Inline Value Classes)](https://kotlinlang.org/docs/inline-classes.html)
+  Primary reference for your #1 interview language. Use for: `@JvmInline value class`, `data object` FSM states, and K2 idioms across all modules.
+- [Official Docs: Python 3.15 Free-Threaded Mode (PEP 703 / PEP 779) & `dataclasses`](https://docs.python.org/3/howto/free-threading-python.html)
   Primary reference for Python concurrency in 2027. Use for: `@dataclass(frozen=True, slots=True)`, `Protocol`, and why explicit locks are mandatory under no-GIL builds.
 - [Official Docs: Java 25 LTS — Records, Sealed Types, Virtual Threads & Scoped Values (JEP 506)](https://openjdk.org/projects/jdk/25/)
   Primary reference for modern enterprise Java interviews. Use for: Compact record constructors, exhaustive pattern `switch`, `SequencedMap`, and `ScopedValue` context propagation.
@@ -36,7 +45,7 @@
 - [r/softwarearchitecture](https://www.reddit.com/r/softwarearchitecture/)
   Practitioner community debating domain boundaries, DDD trade-offs, and over-engineering vs. pragmatism. Use for: Stress-testing aggregate boundary and pattern choices.
 - [LeetCode Discuss — Object-Oriented Design & System Design Interview Experiences](https://leetcode.com/discuss/interview-question?currentPage=1&orderBy=hot&query=low+level+design)
-  Recent candidate debriefs from Google, Meta, Amazon, Uber, Stripe, and Airbnb LLD rounds. Use for: Tracking 2026–2027 AI-assisted refactoring prompts and rubric shifts.
+  Recent candidate debriefs from Google, Meta, Amazon, Uber, Stripe, and Airbnb LLD rounds. Use for: Tracking current prompts and formats; each post is one person's account.
 - [Pramp / Exponent Peer Mock Interviews](https://www.tryexponent.com/practice)
   Live 45-minute peer mock sessions under real verbal and whiteboard pressure. Use for: Practicing verbal pacing after completing the blank-whiteboard mock labs (`0008`, `0014`).
 

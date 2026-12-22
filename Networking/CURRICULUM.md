@@ -1,154 +1,160 @@
-# Course Curriculum — Two-Part Roadmap (89 Core Sessions)
+# Course Curriculum: the 94-Step Map
 
-Designed to take a **Junior Android Developer** to **Senior Software Developer (Part 1)** and **Senior Network Engineer (Part 2)** in **2027**, benchmarked against `roadmap.sh/network-engineer`.
+Two parts take a **Junior Android Developer** to senior-level knowledge: **Part 1 (Steps 1–41)** makes you a senior software developer who can debug any request from an Android app to a backend; **Part 2 (Steps 42–94)** makes you a network engineer who builds, automates and troubleshoots enterprise, data-centre and cloud networks. The map is benchmarked against `roadmap.sh/network-engineer`, and Part 2's first half maps to the CCNA 200-301 v2.0 blueprint (live 2027-02-03).
 
-**Key Upgrade:** Zero lessons are marked optional. Previous optional tags on `0036`, `0039`, `0040`, `0041`, `0048`, and `0049` have been promoted to **Core NetEng** in Part 2, paired with 17 new sessions (`0073`–`0089`) covering Mobile/Android edge, L7 reverse proxies, Linux `iproute2`/`netns`/`nftables`, Containerlab/FRR, FHRP, IS-IS/BFD/ECMP, MP-BGP EVPN, 802.1X/AAA, Enterprise Wi-Fi 802.11, NGFW/IDS-IPS/SD-WAN, Multicast, YANG/NETCONF/gNMI, Python/Ansible/Terraform NetDevOps, and Capstone 2.
+## How to use this map
+- **Learners see Step N.** Steps follow `scripts/lesson-order.txt`; filenames keep their old `00NN` numbers so links and saved progress stay stable. Open a step with `./scripts/open-lesson.sh N` and tick it on `index.html`.
+- **Every step runs the same loop:** read, do the hands-on part (macOS Terminal in Part 1, the OrbStack Linux VM and Containerlab in Part 2), do the graded lab, take the quiz, write the free-recall answer from memory, then read the primary source. Review steps interleave earlier material on purpose.
+- **Pace:** about 3–5 hours a week. Part 1 steps take 60–90 min, Part 2 steps 90–180 min; about 150–220 hours in total.
+- **Row format:** Step N · Title — what it covers (CCNA v2.0 blueprint sections, where the lesson maps to them). ✦ marks the five sessions added in the v4 overhaul (Steps 55, 62, 64, 68, 82).
 
----
-
-## PART 1: Senior Software Developer &amp; Systems Networking (41 Sessions)
-
-### Module 1A: Foundations (Sessions 0001–0003)
-| # | Session | Core Focus |
-|---|---|---|
-| 0001 | [Packets, Delay &amp; Queuing](lessons/0001-packets-and-delay.html) | Transmission vs propagation delay, queuing, bandwidth-delay product |
-| 0002 | [Layers &amp; Encapsulation](lessons/0002-layers-and-encapsulation.html) | 5-layer TCP/IP stack, L2 frame / L3 packet / L4 segment |
-| 0003 | [Review: Foundations](lessons/0003-review-foundations.html) | End-to-end RTT, delay composition, layer isolation |
-
-### Module 1B: Link &amp; Internet Layers (Sessions 0004–0012)
-| # | Session | Core Focus |
-|---|---|---|
-| 0004 | [MAC Addresses &amp; Ethernet Frames](lessons/0004-mac-addresses-and-frames.html) | OUI, NIC frames, L2 CAM switch learning &amp; flooding |
-| 0005 | [IPv4 Packets, TTL &amp; ICMP](lessons/0005-ipv4-and-icmp.html) | IPv4 header, fragmentation flags, TTL, traceroute internals |
-| 0006 | [Subnets &amp; CIDR](lessons/0006-subnets-and-cidr.html) | Bitmasks, VLSM, longest-prefix match (LPM) |
-| 0007 | [ARP &amp; Local Neighbor Resolution](lessons/0007-arp.html) | Broadcast ARP request, unicast reply, ARP poisoning mechanics |
-| 0008 | [DHCP Lease Lifecycle](lessons/0008-dhcp.html) | DORA flow, relay agents (Option 82), lease renewal &amp; APIPA |
-| 0009 | [IP Routing &amp; Forwarding](lessons/0009-routing.html) | Next-hop vs direct delivery, FIB lookup, asymmetric paths |
-| 0010 | [NAT &amp; PAT](lessons/0010-nat.html) | NAPT state tables, CG-NAT, STUN/TURN traversal |
-| 0011 | [IPv6 Addressing &amp; NDP](lessons/0011-ipv6.html) | 128-bit prefixes, SLAAC, EUI-64, Neighbor Discovery &amp; ICMPv6 |
-| 0012 | [Review: Link &amp; Internet](lessons/0012-review-link-and-internet.html) | Full hop-by-hop MAC/IP rewrite trace |
-
-### Module 2: Transport &amp; Sockets (Sessions 0013–0020)
-| # | Session | Core Focus |
-|---|---|---|
-| 0013 | [Ports, Multiplexing &amp; Sockets](lessons/0013-ports-and-sockets.html) | 4-tuple demux, ephemeral ports, `TIME_WAIT` &amp; `CLOSE_WAIT` |
-| 0014 | [UDP &amp; Connectionless Apps](lessons/0014-udp.html) | Stateless 8B header, game/VoIP/DNS tradeoffs |
-| 0015 | [TCP Connections &amp; State Machine](lessons/0015-tcp-connections.html) | 3-way handshake, ISNs, FIN vs RST, listen queues |
-| 0016 | [TCP Reliability &amp; Retransmission](lessons/0016-tcp-reliability.html) | RTO/SRTT, SACK, fast retransmit (3 DupACKs) |
-| 0017 | [TCP Flow &amp; Congestion Control](lessons/0017-tcp-flow-and-congestion.html) | rwnd vs cwnd, CUBIC, BBR pacing, ECN |
-| 0018 | [TCP Dilemmas in Production](lessons/0018-tcp-dilemmas.html) | Nagle vs Delayed ACK, HoL blocking, bufferbloat |
-| 0019 | [TCP Sockets in Code](lessons/0019-tcp-sockets-in-code.html) | Java `Socket`/`ServerSocket`, framing, timeouts, virtual threads |
-| 0020 | [Review: Transport Layer](lessons/0020-review-transport.html) | Packet trace &amp; congestion diagnostics |
-
-### Module 3A: DNS &amp; HTTP/Web Protocols (Sessions 0021–0029)
-| # | Session | Core Focus |
-|---|---|---|
-| 0021 | [DNS Architecture](lessons/0021-dns-architecture.html) | Root/TLD/Auth hierarchy, CNAME/A/AAAA/MX/SRV, TTLs |
-| 0022 | [DNS in Practice &amp; Security](lessons/0022-dns-in-practice.html) | `dig` debugging, DNSSEC, DoH/DoT |
-| 0023 | [HTTP/1.1 Anatomy](lessons/0023-http1-anatomy.html) | Methods, framing (`Content-Length`/chunked), Keep-Alive |
-| 0024 | [HTTP Semantics &amp; Caching](lessons/0024-http-semantics.html) | Status codes, `ETag`, `Cache-Control`, idempotency |
-| 0025 | [Cookies &amp; Session State](lessons/0025-cookies-and-state.html) | `HttpOnly`, `Secure`, `SameSite`, CSRF tokens |
-| 0026 | [CORS &amp; Same-Origin Policy](lessons/0026-cors-and-sop.html) | Preflight `OPTIONS`, credentials, origin enforcement |
-| 0027 | [HTTP/2 Binary Multiplexing](lessons/0027-http2.html) | Streams, HPACK compression, server push demise, TCP HoL limit |
-| 0028 | [HTTP/3 &amp; QUIC](lessons/0028-http3-and-quic.html) | UDP transport, 0-RTT/1-RTT encrypted handshake, independent streams |
-| 0029 | [Realtime Web: WebSockets &amp; SSE](lessons/0029-realtime-web.html) | Long polling vs SSE vs WebSockets upgrade |
-
-### Module 3B: TLS, RPC &amp; Developer Resilience (Sessions 0030–0035)
-| # | Session | Core Focus |
-|---|---|---|
-| 0030 | [Cryptographic Foundations](lessons/0030-crypto-foundations.html) | AEAD (AES-GCM/ChaCha20), ECDHE PFS, SHA-256 &amp; HMAC |
-| 0031 | [PKI &amp; X.509 Certificates](lessons/0031-pki-and-certificates.html) | CA chains, SAN verification, ACME, OCSP stapling |
-| 0032 | [TLS 1.3 Handshake](lessons/0032-tls13-handshake.html) | 1-RTT encrypted handshake, PSK/0-RTT replay risk |
-| 0033 | [gRPC &amp; Binary RPC](lessons/0033-grpc-and-rpc.html) | Protobuf over HTTP/2, streaming modes, deadline propagation |
-| 0034 | [Client Resilience Engineering](lessons/0034-client-resilience.html) | Connect/read timeouts, exponential backoff + jitter, circuit breakers |
-| 0035 | [Review: Developer Track](lessons/0035-review-developer-track.html) | Full HTTPS/RPC latency &amp; failure diagnosis |
-
-### Module 3C: Senior Dev Edge, Playbook &amp; Capstone 1 (Sessions 0073–0074, 0066–0069)
-| # | Session | Core Focus |
-|---|---|---|
-| 0073 | [Mobile, Android &amp; Edge Networking](lessons/0073-mobile-and-edge-networking.html) | Happy Eyeballs v2 (RFC 8305), OkHttp pool, QUIC migration, NAT64/DNS64, cert pinning |
-| 0074 | [Reverse Proxies &amp; Graceful Draining](lessons/0074-reverse-proxies-and-graceful-draining.html) | `X-Forwarded-For` security, CL.TE request smuggling, rate limiting, `SIGTERM` draining |
-| 0066 | [The Classic URL Question](lessons/0066-the-url-question.html) | Every packet/handshake from pressing Enter to pixels |
-| 0067 | [Network Diagnostic Playbook](lessons/0067-network-diagnostic-playbook.html) | Structured L1–L7 isolation methodology |
-| 0068 | [Capstone 1 Pt 1: Raw-Socket HTTP/1.1 Server](lessons/0068-project-raw-socket-http-server-1.html) | Byte-level HTTP/1.1 parser, framing &amp; status engine |
-| 0069 | [Capstone 1 Pt 2: Concurrency, Reverse Proxy &amp; Drain](lessons/0069-project-raw-socket-http-server-2.html) | Thread pools, `/api/*` L7 forwarding + `XFF`, `/healthz` + `SIGTERM` draining |
+## Milestones (from `MISSION.md`)
+| When | Milestone |
+|---|---|
+| ~end of April 2027 | Part 1 done (Steps 1–41) |
+| ~May 2027 | Capstone 1 published: Java 25 raw-socket HTTP/1.1 server with virtual threads, static files, `/api/*` reverse proxy, `/healthz` and SIGTERM draining (Steps 40–41) |
+| ~Q4 2027 | CCNA 200-301 v2.0 passed, after Part 2's switching, routing, security, wireless and automation steps |
+| during Part 2 | A public Containerlab repo with an EVPN-VXLAN spine-leaf fabric on FRR (BGP, BFD), reproducible on a Mac (Steps 43–57) |
+| ~Q1 2028 | Part 2 and Capstone 2 completed: an automated multi-site hybrid fabric with chaos-tested failover (Step 93) |
+| optional, 2028 | CCNP ENCOR 350-401 or AWS Advanced Networking Specialty, chosen by the job market then |
 
 ---
 
-## PART 2: Senior Network Engineer, Cloud &amp; NetDevOps (48 Sessions)
+## Part 1 · Senior Software Developer & Systems Networking (Steps 1–41)
 
-### Module 4A: Linux Stack &amp; Lab Foundation (Sessions 0075–0076, 0036)
-| # | Session | Core Focus |
-|---|---|---|
-| 0075 | [Linux Networking: `iproute2`, `netns` &amp; `nftables`](lessons/0075-linux-networking-and-iproute2.html) | Network namespaces, `veth` pairs, Linux bridges, VRFs, policy routing, `ss`, `nft` |
-| 0076 | [Network Lab Emulation: Containerlab &amp; FRR](lessons/0076-network-lab-emulation-containerlab.html) | Containerlab YAML, FRRouting (`zebra`/`vtysh`), GNS3 &amp; EVE-NG comparison |
-| 0036 | [Physical Media, Optics &amp; LACP ★ Core NetEng](lessons/0036-physical-media-and-optics.html) | SMF/MMF optics, dBm loss budgets, SFP28/QSFP28, 802.3ad LACP bundling |
+### Module 1A · Foundations (Steps 1–3)
 
-### Module 4B: Enterprise Switching, IGP &amp; FHRP (Sessions 0037–0041, 0077–0078)
-| # | Session | Core Focus |
-|---|---|---|
-| 0037 | [Enterprise Switching Internals](lessons/0037-enterprise-switching.html) | Cut-through vs store-and-forward ASICs, TCAM, broadcast storms |
-| 0038 | [VLANs &amp; IEEE 802.1Q Trunking](lessons/0038-vlans-and-8021q.html) | 4B tags, native VLAN traps, double-tagging defense |
-| 0039 | [Inter-VLAN Routing &amp; SVIs ★ Core NetEng](lessons/0039-inter-vlan-routing.html) | Router-on-a-stick vs L3 Switch SVIs |
-| 0040 | [Spanning Tree Protocol (STP/RSTP) ★ Core NetEng](lessons/0040-spanning-tree-protocol.html) | Root election, BPDUs, PortFast, BPDU Guard |
-| 0041 | [OSPF Routing Protocol ★ Core NetEng](lessons/0041-ospf-routing.html) | Dijkstra SPF, LSAs, areas, DR/BDR election |
-| 0077 | [FHRP (HSRP, VRRP) &amp; Anycast Gateway](lessons/0077-fhrp-hsrp-vrrp-and-anycast-gw.html) | Virtual MACs + GARP, STP Root alignment, EVPN Anycast GW |
-| 0078 | [IS-IS, BFD, ECMP &amp; Segment Routing](lessons/0078-isis-bfd-and-ecmp-resilience.html) | IS-IS L2/TLVs, BFD sub-second failover, 5-tuple ECMP polarization, SR-MPLS/SRv6 |
+- **Step 1 · [Packets and Delay](lessons/0001-packets-and-delay.html)** — Packet switching, the four delays (transmission, propagation, queuing, processing), latency vs bandwidth vs throughput, and the bandwidth-delay product.
+- **Step 2 · [Layers and Encapsulation](lessons/0002-layers-and-encapsulation.html)** — Why layers exist, the 5-, 7- and 4-layer models, encapsulation and its overhead, and your first packet capture.
+- **Step 3 · [Review: Foundations](lessons/0003-review-foundations.html)** — Retrieval practice on Steps 1–2: explain from memory, mixed questions, a slow-page bottleneck classifier and interview phrasing.
 
-### Module 4C: BGP, Overlays &amp; Data Center Fabrics (Sessions 0042–0044, 0047, 0079)
-| # | Session | Core Focus |
-|---|---|---|
-| 0042 | [BGP Fundamentals](lessons/0042-bgp-fundamentals.html) | ASNs, eBGP vs iBGP split-horizon, peering &amp; Route Reflectors |
-| 0043 | [BGP Path Selection &amp; Traffic Engineering](lessons/0043-bgp-attributes-and-peering.html) | Local-Pref, AS-Path prepending, MED, Communities |
-| 0044 | [Routing Security &amp; RPKI](lessons/0044-routing-security-and-rpki.html) | BGP hijacks, route leaks, RPKI ROAs &amp; Route Origin Validation |
-| 0047 | [Overlay Encapsulation: VXLAN](lessons/0047-overlay-encapsulation-vxlan.html) | MAC-in-UDP 4789, VTEPs, VNI scaling &amp; jumbo MTU headroom |
-| 0079 | [MP-BGP EVPN &amp; Spine-Leaf Clos Fabrics](lessons/0079-bgp-evpn-and-spine-leaf-fabrics.html) | Clos ECMP, EVPN Type-2/3/5 routes, ARP suppression, Symmetric IRB |
+### Module 1B · Link & Internet Layers (Steps 4–12)
 
-### Module 4D: Security, VPNs, Wireless, SD-WAN, QoS, Telemetry &amp; Multicast (Sessions 0045–0046, 0089, 0048–0049, 0080, 0088, 0081, 0050)
-| # | Session | Core Focus |
-|---|---|---|
-| 0045 | [Perimeter Firewalls &amp; Stateful ACLs](lessons/0045-perimeter-firewalls.html) | Conntrack state, DMZ zones, asymmetric drop pathology |
-| 0046 | [Enterprise VPNs: IPsec &amp; WireGuard](lessons/0046-enterprise-vpns.html) | IKEv2/ESP transport vs tunnel, WireGuard Cryptokey Routing, MSS clamping |
-| 0089 | [NGFW, IDS/IPS &amp; Enterprise SD-WAN](lessons/0089-ngfw-ids-ips-and-sdwan.html) | L7 App-ID, TLS inspection bypass, SPAN/TAP IDS vs inline IPS, SD-WAN SLA steering |
-| 0048 | [Quality of Service (QoS) ★ Core NetEng](lessons/0048-quality-of-service.html) | DSCP markings, shaping vs policing, Priority Queuing + WFQ |
-| 0049 | [Network Telemetry (SNMP &amp; gNMI) ★ Core NetEng](lessons/0049-network-telemetry.html) | SNMPv3 vs streaming gNMI, NetFlow/IPFIX, active synthetic probing |
-| 0080 | [802.1X, AAA (RADIUS/TACACS+) &amp; ZTNA](lessons/0080-campus-access-security-8021x-aaa.html) | EAPOL port NAC, TACACS+ RBAC, DHCP Snooping + DAI, NTP/NTS, ZTNA/SASE |
-| 0088 | [Enterprise Wireless: 802.11 RF, WPA3 &amp; Roaming](lessons/0088-enterprise-wireless-wifi-and-rf.html) | 2.4/5/6 GHz channels, CSMA/CA hidden node, WPA3-SAE/Enterprise, 802.11k/v/r |
-| 0081 | [IP Multicast Essentials](lessons/0081-ip-multicast-essentials.html) | Class D `224.0.0.0/4`, 32:1 MAC aliasing, IGMP Snooping, PIM-SM &amp; RPF |
-| 0050 | [Review: Core Network Engineering](lessons/0050-review-network-engineering.html) | Enterprise L1–L4 switching, routing &amp; security integration |
+- **Step 4 · [MAC Addresses and Frames](lessons/0004-mac-addresses-and-frames.html)** — MAC addresses and OUIs, the Ethernet II frame, how switches learn and flood, and why a MAC address only lasts one hop.
+- **Step 5 · [IPv4 and ICMP](lessons/0005-ipv4-and-icmp.html)** — IPv4 addresses, IP's best-effort promise, the header, TTL, ICMP errors, and MTU, DF and fragmentation.
+- **Step 6 · [Subnets and CIDR](lessons/0006-subnets-and-cidr.html)** — Prefixes and masks in three spellings, the AND method, same subnet or via the gateway, and where "class C" comes from.
+- **Step 7 · [ARP](lessons/0007-arp.html)** — ARP request and reply, the cache, why ARP stays inside your subnet, ARP's lack of authentication and NDP; catch an exchange.
+- **Step 8 · [DHCP](lessons/0008-dhcp.html)** — Talking without an address: Discover, Offer, Request, Ack, lease timers and renewal, relay agents, and the tell-tale 169.254.
+- **Step 9 · [Routing](lessons/0009-routing.html)** — Forwarding vs routing, the routing table, longest-prefix match and default routes, and how traceroute makes each router identify itself.
+- **Step 10 · [NAT](lessons/0010-nat.html)** — Private addresses, NAT/PAT translation state, what NAT breaks, NAT on top of NAT (CGNAT); find your own NATs.
+- **Step 11 · [IPv6](lessons/0011-ipv6.html)** — Reading IPv6 addresses, address types, SLAAC, Neighbor Discovery replacing ARP, the simpler header and life without NAT.
+- **Step 12 · [Mixed review: Steps 1–11](lessons/0012-review-link-and-internet.html)** — Interleaved practice: the hop-by-hop packet journey, a subnet sprint, break-fix triage and interview practice.
 
-### Module 5: Cloud, Kubernetes, eBPF &amp; Edge Infrastructure (Sessions 0051–0065)
-| # | Session | Core Focus |
-|---|---|---|
-| 0051 | [SDN &amp; Control/Data Plane Split](lessons/0051-sdn-fundamentals.html) | Programmable controllers, OpenFlow concepts, intent APIs |
-| 0052 | [Cloud VPC Architecture](lessons/0052-cloud-vpc-architecture.html) | Subnets, implicit VPC router, AZs, route tables |
-| 0053 | [Cloud Egress &amp; Gateways](lessons/0053-cloud-egress-and-gateways.html) | IGW vs NAT Gateway vs Egress-Only IGW, NAT hairpinning |
-| 0054 | [Security Groups &amp; Network ACLs](lessons/0054-security-groups-and-nacls.html) | Stateful SGs vs stateless NACLs + ephemeral return ranges |
-| 0055 | [VPC Peering &amp; Transit Gateways](lessons/0055-vpc-interconnects-and-tgw.html) | Non-transitive peering mesh vs hub-and-spoke TGW |
-| 0056 | [PrivateLink &amp; VPC Endpoints](lessons/0056-privatelink-and-vpc-endpoints.html) | Private ENIs solving overlapping CIDRs cleanly |
-| 0057 | [Hybrid Cloud Interconnects](lessons/0057-hybrid-cloud-interconnect.html) | Direct Connect / Interconnect + BGP failover over IPsec |
-| 0058 | [Anycast &amp; Global CDNs](lessons/0058-anycast-and-cdns.html) | Anycast BGP POP routing, CDN cache hit mechanics |
-| 0059 | [Cloud Load Balancing: NLB vs ALB](lessons/0059-cloud-load-balancing-alb-nlb.html) | L4 DSR/Maglev vs L7 proxy termination &amp; health checks |
-| 0060 | [Kubernetes Network Model](lessons/0060-kubernetes-network-model.html) | Flat Pod IPs, Pod-to-Pod without NAT, pause netns |
-| 0061 | [Kubernetes CNI Plugins](lessons/0061-kubernetes-cni-plugins.html) | Overlay (VXLAN/Geneve) vs Native VPC ENI underlays |
-| 0062 | [Kubernetes Services &amp; kube-proxy](lessons/0062-kubernetes-services-and-kubeproxy.html) | ClusterIP DNAT, iptables O(N) vs IPVS O(1) vs Ingress/Gateway API |
-| 0063 | [eBPF Networking &amp; Cilium](lessons/0063-ebpf-networking-and-cilium.html) | XDP DDoS drop, socket bypass, kube-proxy replacement |
-| 0064 | [Service Mesh &amp; Envoy](lessons/0064-service-mesh-and-envoy.html) | Sidecar mTLS/SPIFFE, sidecar tax vs ambient/eBPF |
-| 0065 | [Review: Cloud &amp; Modern Infra](lessons/0065-review-cloud-and-modern-infra.html) | End-to-end VPC + K8s + Cilium debugging |
+### Module 2 · Transport & Sockets (Steps 13–20)
 
-### Module 6A: NetDevOps, Automation &amp; GitOps (Sessions 0082–0085)
-| # | Session | Core Focus |
-|---|---|---|
-| 0082 | [NetDevOps: YANG, NETCONF, RESTCONF &amp; gNMI](lessons/0082-netdevops-yang-netconf-restconf.html) | Typed schemas, OpenConfig, atomic `confirmed-commit` rollback |
-| 0083 | [Python Network Automation](lessons/0083-python-network-automation.html) | Netmiko, NAPALM replace vs merge diffs, Nornir concurrency, TextFSM |
-| 0084 | [Ansible Network Automation](lessons/0084-ansible-network-automation.html) | Control-node modules, `group_vars`/`host_vars`, Jinja2, `--check --diff` |
-| 0085 | [Terraform Networking IaC &amp; GitOps](lessons/0085-terraform-and-gitops-networking.html) | Remote state locking, `prevent_destroy` guards, Batfish/pyATS CI validation |
+- **Step 13 · [Ports and Sockets](lessons/0013-ports-and-sockets.html)** — The 5-tuple, port ranges, what a socket really is, and how the kernel demultiplexes connections; inspect your Mac's sockets.
+- **Step 14 · [UDP: The Minimal Transport](lessons/0014-udp.html)** — The 8-byte UDP header, message vs stream semantics, and why real-time systems choose an unreliable transport.
+- **Step 15 · [TCP Connections: Handshake, Teardown, and TIME_WAIT](lessons/0015-tcp-connections.html)** — The TCP header, three-way handshake, FIN vs RST teardown, TIME_WAIT and 2MSL, CLOSE_WAIT; capture a handshake.
+- **Step 16 · [TCP Reliability: Sequence Numbers and ACKs](lessons/0016-tcp-reliability.html)** — Sequence numbers that count bytes, cumulative ACKs, SACK, and loss detection by retransmission timeout vs fast retransmit.
+- **Step 17 · [TCP Flow & Congestion Control](lessons/0017-tcp-flow-and-congestion.html)** — Receive window vs congestion window, the bandwidth-delay product and window scaling, slow start, CUBIC and BBR.
+- **Step 18 · [Transport Dilemmas: Nagle, Delayed ACKs, and Head-of-Line Blocking](lessons/0018-tcp-dilemmas.html)** — Nagle vs delayed ACK and the 200 ms stall, coalescing writes and TCP_NODELAY, keepalive, and TCP head-of-line blocking.
+- **Step 19 · [Sockets in Code: Raw TCP Server](lessons/0019-tcp-sockets-in-code.html)** — The Berkeley sockets API in Java, a multithreaded raw TCP server, virtual threads, and framing a byte stream.
+- **Step 20 · [Review: Transport Layer Mastery](lessons/0020-review-transport.html)** — Mixed review of ports, UDP, TCP handshakes, congestion control and framing, with connection-failure triage and interview drills.
 
-### Module 6B: Outage Autopsies, Capstone 2 &amp; Final Exam (Sessions 0070–0071, 0086–0087, 0072)
-| # | Session | Core Focus |
-|---|---|---|
-| 0070 | [Outage 1: Facebook Oct 2021 (BGP + DNS)](lessons/0070-outage-autopsy-facebook-2021.html) | Backbone withdrawal, authoritative DNS invisibility, OOB lockouts |
-| 0071 | [Outage 2: Path MTU Black Holes](lessons/0071-outage-autopsy-mtu-black-holes.html) | ICMP Fragmentation Needed drops &amp; TLS handshake hang pathology |
-| 0086 | [Outage 3: Automation Blast Radius &amp; DNS/Config Cascade](lessons/0086-outage-autopsy-automation-and-dnssec.html) | Zero-canary fleet blasts, retry storms, OOB separation &amp; circuit breakers |
-| 0087 | [Capstone 2 (Part 2): Automated Multi-Site Hybrid Fabric](lessons/0087-capstone-hybrid-network-fabric.html) | Containerlab Clos EVPN-VXLAN + BFD + IPsec symmetry + Terraform TGW + chaos failover |
-| 0072 | [Final Master Challenge](lessons/0072-final-master-challenge.html) | Comprehensive multi-layer architecture &amp; debugging exam |
+### Module 3A · DNS & HTTP/Web Protocols (Steps 21–29)
+
+- **Step 21 · [DNS Architecture](lessons/0021-dns-architecture.html)** — The naming tree, root, TLD and authoritative servers, recursive vs iterative resolution; trace from the root with dig +trace.
+- **Step 22 · [DNS in Practice: Records, Caching and Security](lessons/0022-dns-in-practice.html)** — Record types including SVCB/HTTPS, the zone-apex CNAME trap, TTLs and negative caching, DNSSEC, and DoT/DoH/DoQ.
+- **Step 23 · [HTTP/1.1 Message Anatomy](lessons/0023-http1-anatomy.html)** — Request and status lines, headers and CRLF framing, the mandatory Host header, keep-alive and chunked encoding; speak HTTP with nc.
+- **Step 24 · [HTTP Semantics: Methods and Caching](lessons/0024-http-semantics.html)** — Safe vs idempotent methods, status code families, Cache-Control, ETags and conditional requests; get a real 304.
+- **Step 25 · [Statelessness, Cookies, and State](lessons/0025-cookies-and-state.html)** — How stateless HTTP keeps logins: the cookie handshake, HttpOnly, Secure and SameSite, CSRF, and session IDs vs JWTs.
+- **Step 26 · [Browser Security: SOP and CORS](lessons/0026-cors-and-sop.html)** — The Same-Origin Policy, what CORS relaxes, simple vs preflighted requests, and fixing CORS errors on the server.
+- **Step 27 · [HTTP/2: Binary Framing & Multiplexing](lessons/0027-http2.html)** — Why HTTP/1.1 hit a wall: binary framing, multiplexed streams on one connection, HPACK, and the TCP head-of-line limit.
+- **Step 28 · [HTTP/3 and QUIC](lessons/0028-http3-and-quic.html)** — QUIC over UDP: a combined transport and TLS handshake, connection IDs that survive roaming, independent streams; HTTP/3 with curl.
+- **Step 29 · [Real-Time Web: WebSockets and SSE](lessons/0029-realtime-web.html)** — Polling vs Server-Sent Events vs WebSockets: the upgrade handshake, bidirectional messages, and when each fits.
+
+### Module 3B · TLS, RPC & Client Resilience (Steps 30–35)
+
+- **Step 30 · [Cryptographic Foundations for Networking](lessons/0030-crypto-foundations.html)** — Hashes, MACs and AEAD, symmetric vs asymmetric keys, Diffie-Hellman forward secrecy, and the 2027 post-quantum hybrid key share.
+- **Step 31 · [PKI, Certificates, and Chains of Trust](lessons/0031-pki-and-certificates.html)** — Digital signatures, X.509 certificates, chains of trust, revocation in 2027 (CRLs are back), shrinking lifetimes and ACME automation.
+- **Step 32 · [The TLS 1.3 Handshake & HTTPS](lessons/0032-tls13-handshake.html)** — The 1-RTT handshake with the X25519MLKEM768 key share, SNI and Encrypted Client Hello, 0-RTT replay risk, and SSLKEYLOGFILE decryption.
+- **Step 33 · [High-Performance RPC: REST vs gRPC](lessons/0033-grpc-and-rpc.html)** — JSON vs Protocol Buffers, gRPC over HTTP/2, the four streaming models, deadlines and what seniors configure in production.
+- **Step 34 · [Resilient Client Architecture](lessons/0034-client-resilience.html)** — The fallacies of distributed computing, connect vs read timeouts, connection pools, retries with backoff and jitter, and circuit breakers.
+- **Step 35 · [Review: Web Protocols and Developer Networking](lessons/0035-review-developer-track.html)** — Mixed review of DNS, HTTP/1.1–3, WebSockets, TLS 1.3, gRPC and client resilience, ending in an architecture gauntlet.
+
+### Module 3C · Senior Dev Edge & Capstone 1 (Steps 36–41)
+
+- **Step 36 · [Mobile, Android & Edge Client Networking](lessons/0073-mobile-and-edge-networking.html)** — Happy Eyeballs v2 (RFC 8305), OkHttp 5 vs Cronet/HttpEngine, radio wake-ups, QUIC connection migration, captive portals, and Certificate Transparency over pinning.
+- **Step 37 · [Reverse Proxies, L7 Routing & Graceful Draining](lessons/0074-reverse-proxies-and-graceful-draining.html)** — What a reverse proxy changes on the wire, CL.TE/TE.CL request smuggling, rate limiting and load shedding, idle-timeout 502s and SIGTERM draining.
+- **Step 38 · [Capstone: The URL Question](lessons/0066-the-url-question.html)** — From Enter to pixels in 2027: DNS with HTTPS records, address choice, the path to the edge, TCP+TLS or QUIC, and what happens behind the edge.
+- **Step 39 · [The Network Diagnostic Playbook](lessons/0067-network-diagnostic-playbook.html)** — Layer-by-layer triage, the socket-error Rosetta Stone with the Java exceptions you'll see, refusal vs timeout, and a five-minute terminal runbook.
+- **Step 40 · [Capstone 1 (Part A): Raw-Socket HTTP/1.1 Server](lessons/0068-project-raw-socket-http-server-1.html)** — Read bytes off a TCP socket, find where the request head ends, parse it per RFC 9112 and answer with correct status codes.
+- **Step 41 · [Capstone 1 (Part B): Virtual Threads, Reverse Proxy & Graceful Draining](lessons/0069-project-raw-socket-http-server-2.html)** — One virtual thread per connection, keep-alive, safe static files, /healthz, an /api/* reverse proxy with X-Forwarded-For, and zero-drop SIGTERM shutdown.
+
+---
+
+## Part 2 · Senior Network Engineer, Cloud & NetDevOps (Steps 42–94)
+
+### Module 4A · Linux Stack, Lab Platform & Physical Layer (Steps 42–44)
+
+- **Step 42 · [Linux Networking: iproute2, netns & nftables](lessons/0075-linux-networking-and-iproute2.html)** — Linux namespaces, veth, nftables tracing and policy routing; set up your OrbStack Linux VM.
+- **Step 43 · [Network Lab Emulation: Containerlab, FRR & GNS3/EVE-NG](lessons/0076-network-lab-emulation-containerlab.html)** — Install Containerlab and run your first 4-router FRR lab: OSPF, ECMP, packet capture and failure with netem.
+- **Step 44 · [Physical Media & Optics](lessons/0036-physical-media-and-optics.html)** — Optics in 2027 (QSFP-DD/OSFP, PAM4+FEC, 400ZR, 802.3dj), fibre hygiene, interface errors, LACP (802.1AX); bond lab. (CCNA v2.0 §1.1, §2.1.c)
+
+### Module 4B · Enterprise Switching, IGP & FHRP (Steps 45–51)
+
+- **Step 45 · [Enterprise Switching & CAM Tables](lessons/0037-enterprise-switching.html)** — MAC learning, flooding, cut-through vs store-and-forward, storm control, port security; first switch lab. (CCNA v2.0 §2.4, §4.7.c, §4.7.e)
+- **Step 46 · [VLANs & 802.1Q Trunking](lessons/0038-vlans-and-8021q.html)** — 802.1Q, trunks and native VLAN, voice VLAN, pruning outages, VLAN hopping/DTP, QinQ. (CCNA v2.0 §2.1.b, §2.2)
+- **Step 47 · [Inter-VLAN Routing: ROAS vs L3 Switches](lessons/0039-inter-vlan-routing.html)** — Router-on-a-stick vs SVIs, migrating between them, what really happens at L3. (CCNA v2.0 §2.1.a, §2.1.d)
+- **Step 48 · [Spanning Tree Protocol: 802.1D & RSTP](lessons/0040-spanning-tree-protocol.html)** — 802.1t bridge ID, STP/RSTP/MSTP, PortFast and the guards, UDLD; root steal and BPDU Guard lab. (CCNA v2.0 §2.1.c, §2.5)
+- **Step 49 · [Enterprise IGP: OSPF](lessons/0041-ospf-routing.html)** — Adjacency states, LSA types, areas, network types, reference bandwidth, auth, OSPFv3, ExStart MTU. (CCNA v2.0 §3.1, §3.3)
+- **Step 50 · [First-Hop Redundancy: HSRP and VRRP](lessons/0077-fhrp-hsrp-vrrp-and-anycast-gw.html)** — Virtual IP/MAC + GARP, HSRP vs VRRP, RFC 9568 timers, preemption, tracking, STP-root alignment. (CCNA v2.0 §3.4)
+- **Step 51 · [IS-IS, BFD, ECMP and Segment Routing](lessons/0078-isis-bfd-and-ecmp-resilience.html)** — IS-IS vs OSPF, BFD detection-time maths, ECMP hashing/polarization, eBGP underlays, SR/TI-LFA.
+
+### Module 4C · BGP, MPLS, Overlays & Data-Centre Fabrics (Steps 52–57)
+
+- **Step 52 · [BGP Fundamentals: Global Peering](lessons/0042-bgp-fundamentals.html)** — ASNs (4-byte, private), path vector, BGP messages, FSM and timers, eBGP vs iBGP, next-hop-self and route reflectors; read Route Views and bring up eBGP in FRR. (CCNA v2.0 §3.1)
+- **Step 53 · [BGP Attributes & Path Selection](lessons/0043-bgp-attributes-and-peering.html)** — Transit vs peering, attributes, the full best-path order, LOCAL_PREF/prepending/communities, RFC 8212, export filters and max-prefix; hands-on policy lab.
+- **Step 54 · [Routing Security: Hijacks & RPKI](lessons/0044-routing-security-and-rpki.html)** — Hijacks, forged origins and leaks; RPKI ROV and what it misses; IRR, RFC 9234 roles, ASPA, BGPsec; hijack and defend in FRR with StayRTR.
+- **Step 55 · [MPLS L3VPN, VRFs & Route Policy](lessons/0090-mpls-l3vpn-vrfs-and-route-policy.html)** ✦ **new** — VRFs on Linux and FRR, route-maps and redistribution pitfalls, MPLS labels, RFC 4364 L3VPN (RD, RT, VPNv4), SR-MPLS/SRv6; VRF-lite and MPLS L3VPN labs.
+- **Step 56 · [Overlay Networks: GRE & VXLAN](lessons/0047-overlay-encapsulation-vxlan.html)** — Why overlays: VXLAN header, 50/70-byte overhead, no fragmentation, flood-and-learn vs multicast vs head-end replication, Geneve and GRE; static VXLAN on the FRR fabric.
+- **Step 57 · [MP-BGP EVPN & Spine-Leaf Clos Fabrics](lessons/0079-bgp-evpn-and-spine-leaf-fabrics.html)** — EVPN route types 1–5, ARP suppression, symmetric IRB with L3VNI and anycast gateway, multihoming (ESI, DF) replacing MLAG; multi-subnet EVPN fabric in FRR.
+
+### Module 4D · Security, QoS, AI Fabrics, Telemetry, Campus & Design (Steps 58–69)
+
+- **Step 58 · [Perimeter Firewalls & Stateful Inspection](lessons/0045-perimeter-firewalls.html)** — Stateless ACLs vs conntrack; asymmetric routing, ICMP, state exhaustion, HA sync, egress filtering; nftables firewall in the wan lab. (CCNA v2.0 §4.6)
+- **Step 59 · [Enterprise VPNs: IPsec & WireGuard](lessons/0046-enterprise-vpns.html)** — IKEv2/IPsec (exchanges, NAT-T, PFS, DPD, overhead), route-based VPNs and BGP over IPsec, WireGuard, PQC; strongSwan beside WireGuard. (CCNA v2.0 §4.5)
+- **Step 60 · [NGFW, IDS/IPS & Enterprise SD-WAN Architecture](lessons/0089-ngfw-ids-ips-and-sdwan.html)** — NGFW, IDS/IPS and Suricata rules, JA4/ECH/QUIC visibility, SD-WAN app-aware routing, SASE = SD-WAN + SSE.
+- **Step 61 · [Quality of Service: DSCP & Queuing](lessons/0048-quality-of-service.html)** — DSCP and RFC 4594, trust boundaries, LLQ under hierarchical shaping, policing vs shaping, ECN/FQ-CoDel/L4S.
+- **Step 62 · [AI/ML Data-Centre Fabrics: RoCEv2 & Lossless Ethernet](lessons/0091-ai-ml-datacenter-fabrics.html)** ✦ **new** — AI training traffic, RoCEv2, PFC/ECN/DCQCN and failure modes, incast, rails, packet spraying and Ultra Ethernet, IB vs Ethernet.
+- **Step 63 · [Network Telemetry: SNMP, Syslog, Flows & gNMI](lessons/0049-network-telemetry.html)** — Syslog severities, SNMP/IF-MIB and SNMPv3, NetFlow/IPFIX vs sFlow, gNMI SAMPLE/ON_CHANGE on SR Linux. (CCNA v2.0 §5.4, §5.6)
+- **Step 64 · [Network Observability: Prometheus, Grafana, sFlow & OpenTelemetry](lessons/0092-network-observability.html)** ✦ **new** — Prometheus/PromQL/Grafana/alerts over gNMI and SNMP, flows, OTel Collector, network SLOs, cardinality.
+- **Step 65 · [802.1X, AAA (RADIUS/TACACS+), L2 Defenses & ZTNA](lessons/0080-campus-access-security-8021x-aaa.html)** — 802.1X, RADIUS vs TACACS+, Blast-RADIUS; FreeRADIUS + radtest lab, port locking, DHCP snooping/DAI built by hand against real ARP and DHCP attacks; NTS and ZTNA. (CCNA v2.0 §4.1, §4.7)
+- **Step 66 · [Enterprise Wireless: 802.11 RF, CSMA/CA, WPA3 & Wi-Fi 7](lessons/0088-enterprise-wireless-wifi-and-rf.html)** — Wi-Fi as a shared medium: 2.4/5/6 GHz channel plans, Wi-Fi 6/7 (MLO, 320 MHz, 4K-QAM), WPA3/SAE-H2E/OWE, roaming with 802.11k/v/r; read your Mac's link with system_profiler and wdutil. (CCNA v2.0 §1.5, §1.6)
+- **Step 67 · [IP Multicast: IGMP, MLD, Snooping & PIM-SM](lessons/0081-ip-multicast-essentials.html)** — Multicast groups and MACs (IPv4 23-bit, IPv6 33:33), IGMPv3/MLD and snooping, PIM-SM RP→SPT, RPF and SSM; FRR PIM on the routing lab.
+- **Step 68 · [Network Design & Architecture: Campus, DC, WAN & HA](lessons/0093-network-design-and-architecture.html)** ✦ **new** — Design as defended trade-offs: campus tiers, Clos sizing and oversubscription, WAN/SD-WAN/cloud patterns, HA without shared fate, addressing, segmentation, OOB and source of truth; design a small enterprise. (CCNA v2.0 §1.3)
+- **Step 69 · [Mixed Review: Network Engineering (Steps 42–68)](lessons/0050-review-network-engineering.html)** — Interleaved review of Steps 42–68 plus Part 1, four incident drills, and a Containerlab break-fix with hidden redundancy faults.
+
+### Module 5 · Cloud VPC, Kubernetes, eBPF & Edge (Steps 70–85)
+
+- **Step 70 · [SDN Fundamentals: Control & Data Planes](lessons/0051-sdn-fundamentals.html)** — SDN in 2027: OpenFlow's fate, intent controllers, SONiC/P4, cloud overlays; be the controller in OVS. (CCNA v2.0 §5.3)
+- **Step 71 · [Cloud VPC Architecture: Subnets & AZs](lessons/0052-cloud-vpc-architecture.html)** — VPC design: CIDR planning, reserved IPs, AZs, dual-stack; build a VPC in netns. (CCNA v2.0 §1.3, §1.4)
+- **Step 72 · [Cloud Egress: Internet & NAT Gateways](lessons/0053-cloud-egress-and-gateways.html)** — Egress: IGW, zonal/regional/private NAT, IPv6 egress, costs. (CCNA v2.0 §4.3)
+- **Step 73 · [Cloud Security: Security Groups & NACLs](lessons/0054-security-groups-and-nacls.html)** — Security groups vs NACLs: state, ephemeral ports, conntrack limits. (CCNA v2.0 §4.6)
+- **Step 74 · [VPC Interconnects: Peering & Transit Gateway](lessons/0055-vpc-interconnects-and-tgw.html)** — Peering vs Transit Gateway: route tables, appliance mode, Cloud WAN. (CCNA v2.0 §3.1)
+- **Step 75 · [Private SaaS: PrivateLink & VPC Endpoints](lessons/0056-privatelink-and-vpc-endpoints.html)** — PrivateLink and endpoints: private DNS, overlapping CIDRs, endpoint policies.
+- **Step 76 · [Hybrid Cloud: Direct Connect & VPN Failover](lessons/0057-hybrid-cloud-interconnect.html)** — Direct Connect + VPN: TGW route priority, BFD, resiliency models. (CCNA v2.0 §3.2.d, §4.5)
+- **Step 77 · [Global Anycast & Content Delivery Networks](lessons/0058-anycast-and-cdns.html)** — Anycast vs DNS-steered CDNs, origin shield, PoP draining.
+- **Step 78 · [Cloud Load Balancing: ALB vs NLB](lessons/0059-cloud-load-balancing-alb-nlb.html)** — Two-leg proxies vs flow forwarding, host/path routing, client IP preservation and X-Forwarded-For trust, health checks, draining and cross-zone behaviour.
+- **Step 79 · [Kubernetes Network Model: IP-per-Pod](lessons/0060-kubernetes-network-model.html)** — The network model's rules, netns isolation, veth pairs and shared-localhost Pods; build two Pods by hand, then your first kind cluster.
+- **Step 80 · [Container Network Interfaces (CNI)](lessons/0061-kubernetes-cni-plugins.html)** — The CNI 1.1 contract and who calls the plugin, VXLAN overlays vs native routing, AWS VPC CNI, Calico BGP, and your kind cluster's kindnet.
+- **Step 81 · [Kubernetes Services & kube-proxy](lessons/0062-kubernetes-services-and-kubeproxy.html)** — ClusterIP, NodePort and LoadBalancer, why a ClusterIP doesn't answer ping, iptables vs nftables modes and IPVS on its way out, conntrack and traffic policies.
+- **Step 82 · [Kubernetes Gateway API & NetworkPolicy](lessons/0094-kubernetes-gateway-api-and-networkpolicy.html)** ✦ **new** — Why Ingress was frozen and ingress-nginx retired; Gateway API roles, HTTPRoute precedence and GAMMA; default-deny NetworkPolicy with DNS and AND/OR gotchas; ClusterNetworkPolicy status; hands-on with kind, Cilium, Envoy Gateway and Hubble.
+- **Step 83 · [eBPF Modern Networking & Cilium](lessons/0063-ebpf-networking-and-cilium.html)** — eBPF, socket-LB and kube-proxy-free Cilium, with Hubble.
+- **Step 84 · [Service Mesh Architecture & Envoy](lessons/0064-service-mesh-and-envoy.html)** — Envoy, Istio sidecar vs ambient (ztunnel, waypoints, HBONE), SPIFFE mTLS.
+- **Step 85 · [Mixed Review: Cloud & Modern Infrastructure](lessons/0065-review-cloud-and-modern-infra.html)** — Mixed review of cloud, hybrid, overlay and Kubernetes networking, with four incident drills.
+
+### Module 6A · NetDevOps, Automation & GitOps (Steps 86–89)
+
+- **Step 86 · [NetDevOps: YANG, NETCONF, RESTCONF & gNMI](lessons/0082-netdevops-yang-netconf-restconf.html)** — YANG; NETCONF candidate and confirmed commit (session loss, persist); RESTCONF; gNMI Get/Set/Subscribe with ncclient and gnmic on SR Linux. (CCNA v2.0 §5.3)
+- **Step 87 · [Python NetDevOps: Netmiko, NAPALM, Nornir & Idempotency](lessons/0083-python-network-automation.html)** — Netmiko, NAPALM and Nornir on SR Linux and FRR: who talks to what, fleet timing maths, idempotent diffs, uv environments. (CCNA v2.0 §5.3)
+- **Step 88 · [Ansible for Networks: Inventories, Jinja2 & Dry-Run Diffs](lessons/0084-ansible-network-automation.html)** — Ansible for networks: connection plugins, inventory, collections and resource modules, check/diff, serial with max_fail_percentage and a health gate (nokia.srlinux). (CCNA v2.0 §5.5)
+- **Step 89 · [Terraform Networking, State Safety & GitOps Validation](lessons/0085-terraform-and-gitops-networking.html)** — Terraform/OpenTofu: state and S3 lockfile, reading JSON plans, tofu test with mock providers, a Java plan gate, Batfish. (CCNA v2.0 §5.3)
+
+### Module 6B · Outage Autopsies, Capstone 2 & Final Exam (Steps 90–94)
+
+- **Step 90 · [Outage Autopsy: Meta (Facebook), 4 October 2021](lessons/0070-outage-autopsy-facebook-2021.html)** — Meta's 2021 outage from its own reports: an audit command, DNS anycast withdrawal, and a circuit breaker for health checks; reproduce it in the bgp lab.
+- **Step 91 · [Outage Autopsy: MTU Black Holes & Silent TCP Stalls](lessons/0071-outage-autopsy-mtu-black-holes.html)** — MTU black holes: PMTUD, filtered ICMP, MSS clamping and PLPMTUD; break and fix it in the wan lab. (CCNA v2.0 §2.4)
+- **Step 92 · [Outage Autopsy 3: Automation Blast Radius & Config Cascades](lessons/0086-outage-autopsy-automation-and-dnssec.html)** — Autopsy of Rogers 2022, Cloudflare 2022 and Cloudflare 2025 config cascades; AI agents under the same guardrails (CCNA v2.0 §5.1–5.2); drill: canary, health gate and dead-man timer on SR Linux.
+- **Step 93 · [Capstone 2: Hybrid Network Fabric](lessons/0087-capstone-hybrid-network-fabric.html)** — Build a hybrid fabric (EVPN DC + WireGuard branch + cloud edge) from a skeleton; 20 acceptance checks, netem chaos tests, runbook and post-mortem. (CCNA v2.0 §2.4, §3.2)
+- **Step 94 · [The Final Master Challenge](lessons/0072-final-master-challenge.html)** — Cumulative final: 32 interleaved questions, 6 scenarios, a timed interview and a frame-parser lab, mapped to CCNA v2.0 and the mission. (CCNA v2.0 §2.4)

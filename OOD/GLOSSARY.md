@@ -1,6 +1,6 @@
 # Object-Oriented Design & Low-Level Design Glossary
 
-Canonical terminology for this teaching workspace. Per the `/teach` workflow, full reference definitions for all 15 modules live in [reference/glossary.html](reference/glossary.html), while terms are promoted into `GLOSSARY.md` only as you demonstrate mastery of them across lessons.
+Canonical terminology for this teaching workspace. Per the `/teach` workflow, full reference definitions for all modules live in [reference/glossary.html](reference/glossary.html), while terms are promoted into `GLOSSARY.md` only as you demonstrate mastery of them across lessons.
 
 ## Terms
 

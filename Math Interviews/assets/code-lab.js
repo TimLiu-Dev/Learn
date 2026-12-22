@@ -1,6 +1,7 @@
 /* ==========================================================================
    CodeLab — Reusable In-Browser JavaScript Example & Unit-Test Practice Runner
    Works offline (file://) with zero external dependencies.
+   Includes inline `code` hint formatting & Plain-Text No-Compiler Exam Mode.
    ========================================================================== */
 (function () {
   "use strict";
@@ -20,6 +21,19 @@
     } catch (_) {
       return String(val);
     }
+  }
+
+  function appendFormattedHint(parent, text) {
+    const parts = String(text).split(/`([^`]+)`/g);
+    parts.forEach((part, idx) => {
+      if (idx % 2 === 1) {
+        const codeEl = document.createElement("code");
+        codeEl.textContent = part;
+        parent.appendChild(codeEl);
+      } else if (part) {
+        parent.appendChild(document.createTextNode(part));
+      }
+    });
   }
 
   function deepEqual(a, b, tolerance) {
@@ -106,6 +120,7 @@
     const cfg = JSON.parse(cfgEl.textContent);
 
     const editor = container.querySelector(".code-editor");
+    const headerEl = container.querySelector(".lab-header");
     const runBtn = container.querySelector('[data-action="run-tests"]');
     const resetBtn = container.querySelector('[data-action="reset-code"]');
     const hintBtn = container.querySelector('[data-action="next-hint"]');
@@ -123,8 +138,18 @@
     if (!editor) return;
 
     const storageKey = cfg.id ? "math_interview_lab_" + cfg.id : null;
-    const savedCode = storageKey ? localStorage.getItem(storageKey + "_code") : null;
+    let savedCode = null;
+    let prevPassed = false;
+    try {
+      savedCode = storageKey ? localStorage.getItem(storageKey + "_code") : null;
+      prevPassed = storageKey ? localStorage.getItem(storageKey + "_passed") === "1" : false;
+    } catch (_) {}
     editor.value = savedCode !== null ? savedCode : cfg.starterCode;
+
+    if (prevPassed && statusEl) {
+      statusEl.textContent = "Previously passed ✓";
+      statusEl.className = "lab-status pass";
+    }
 
     if (solPre && cfg.solution) {
       solPre.textContent = cfg.solution;
@@ -140,6 +165,66 @@
       hintBtn.disabled = hints.length === 0;
     }
 
+    // Optional Epic Plain-Text No-Compiler Exam Mode
+    let examMode = Boolean(cfg.defaultExamMode);
+    let examSubmitted = false;
+
+    const scratchpad = document.createElement("div");
+    scratchpad.className = "exam-scratchpad";
+    scratchpad.hidden = !examMode;
+    scratchpad.innerHTML =
+      `<strong>Epic No-Compiler Dry-Run Mode:</strong> Hints &amp; repeated test runs are locked. ` +
+      `Trace at least 1 edge case and 1 normal input below before submitting your single plain-text attempt.`;
+    const traceArea = document.createElement("textarea");
+    traceArea.placeholder = "Manual trace table (e.g., edge input [] -> ... | normal input -> i=0: ..., i=1: ... -> return ...)";
+    traceArea.setAttribute("aria-label", "Manual Dry-Run Trace Scratchpad");
+    scratchpad.appendChild(traceArea);
+    editor.parentNode.insertBefore(scratchpad, editor);
+
+    const examBtn = document.createElement("button");
+    examBtn.type = "button";
+    examBtn.className = "btn btn-sm" + (examMode ? " btn-exam-active" : " btn-ghost");
+    examBtn.textContent = examMode ? "No-Compiler Mode: ON" : "No-Compiler Mode";
+    examBtn.title = "Simulate Epic's plain-text coding box: dry-run by hand before a single final submission.";
+    if (headerEl) {
+      headerEl.appendChild(examBtn);
+    }
+
+    function syncExamUi() {
+      scratchpad.hidden = !examMode;
+      examBtn.className = "btn btn-sm" + (examMode ? " btn-exam-active" : " btn-ghost");
+      examBtn.textContent = examMode ? "No-Compiler Mode: ON" : "No-Compiler Mode";
+      if (examMode) {
+        if (hintsBox) hintsBox.hidden = true;
+        if (solBox) solBox.hidden = true;
+        if (hintBtn) hintBtn.disabled = true;
+        if (solBtn) {
+          solBtn.disabled = true;
+          solBtn.textContent = "Reveal Final Answer";
+        }
+        if (runBtn) {
+          runBtn.textContent = examSubmitted ? "Attempt Graded (Reset to Retry)" : "Submit Final No-Compiler Attempt";
+          runBtn.disabled = examSubmitted;
+        }
+      } else {
+        examSubmitted = false;
+        if (hintBtn) hintBtn.disabled = hintIdx >= hints.length || hints.length === 0;
+        if (solBtn) solBtn.disabled = false;
+        if (runBtn) {
+          runBtn.textContent = "Run & Check";
+          runBtn.disabled = false;
+        }
+      }
+    }
+
+    examBtn.addEventListener("click", () => {
+      examMode = !examMode;
+      examSubmitted = false;
+      if (outBox && examMode) outBox.hidden = true;
+      syncExamUi();
+    });
+    syncExamUi();
+
     // Tab indentation & Cmd/Ctrl+Enter run shortcut
     editor.addEventListener("keydown", (e) => {
       if (e.key === "Tab") {
@@ -150,7 +235,7 @@
         editor.selectionStart = editor.selectionEnd = start + 2;
       } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         e.preventDefault();
-        runBtn && runBtn.click();
+        if (runBtn && !runBtn.disabled) runBtn.click();
       }
     });
 
@@ -165,6 +250,8 @@
     if (resetBtn) {
       resetBtn.addEventListener("click", () => {
         editor.value = cfg.starterCode;
+        traceArea.value = "";
+        examSubmitted = false;
         if (storageKey) {
           try {
             localStorage.removeItem(storageKey + "_code");
@@ -176,6 +263,7 @@
           statusEl.textContent = "";
           statusEl.className = "lab-status";
         }
+        syncExamUi();
       });
     }
 
@@ -185,9 +273,11 @@
           hintsBox.hidden = false;
           const card = document.createElement("div");
           card.className = "hint-card";
-          card.innerHTML = `<strong>Hint ${hintIdx + 1}:</strong> `;
+          const strong = document.createElement("strong");
+          strong.textContent = `Hint ${hintIdx + 1}: `;
+          card.appendChild(strong);
           const span = document.createElement("span");
-          span.textContent = hints[hintIdx];
+          appendFormattedHint(span, hints[hintIdx]);
           card.appendChild(span);
           hintsBox.appendChild(card);
           hintIdx += 1;
@@ -223,17 +313,31 @@
 
     if (runBtn) {
       runBtn.addEventListener("click", () => {
+        if (examMode && !traceArea.value.trim()) {
+          if (statusEl) {
+            statusEl.textContent = "Write a quick hand-trace in the yellow scratchpad first!";
+            statusEl.className = "lab-status fail";
+          }
+          traceArea.focus();
+          return;
+        }
+
         outBox.hidden = false;
         testList.innerHTML = "";
         consoleBox.hidden = true;
         consoleBox.textContent = "";
+
+        if (examMode) {
+          examSubmitted = true;
+          syncExamUi();
+        }
 
         let compiled;
         try {
           compiled = runSandboxedCode(editor.value, cfg.functionName);
         } catch (err) {
           if (statusEl) {
-            statusEl.textContent = "Syntax / Runtime Error";
+            statusEl.textContent = examMode ? "No-Compiler Attempt: Syntax Error" : "Syntax / Runtime Error";
             statusEl.className = "lab-status fail";
           }
           consoleBox.hidden = false;
@@ -304,19 +408,23 @@
 
         const allPass = passedCount === tests.length;
         if (statusEl) {
-          statusEl.textContent = `${passedCount}/${tests.length} tests passed`;
+          const prefix = examMode && allPass ? "First-Try No-Compiler PASS! " : "";
+          statusEl.textContent = `${prefix}${passedCount}/${tests.length} tests passed`;
           statusEl.className = "lab-status " + (allPass ? "pass" : "fail");
         }
 
         if (storageKey) {
           try {
             localStorage.setItem(storageKey + "_passed", allPass ? "1" : "0");
+            if (examMode && allPass) {
+              localStorage.setItem(storageKey + "_nocompiler_pass", "1");
+            }
           } catch (_) {}
         }
 
         document.dispatchEvent(
           new CustomEvent("codelab:evaluated", {
-            detail: { id: cfg.id, passedCount, total: tests.length, allPass }
+            detail: { id: cfg.id, passedCount, total: tests.length, allPass, examMode }
           })
         );
       });

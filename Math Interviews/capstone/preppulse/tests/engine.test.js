@@ -55,6 +55,14 @@ test("miis/lexer: rejects invalid character and unterminated string", () => {
   assert.throws(() => tokenize('WRITE "oops'), /Unterminated/);
 });
 
+test("miis/lexer: rejects malformed multi-dot numeric literals", () => {
+  assert.throws(() => tokenize("SET X = 1.2.3;"), /Invalid numeric literal/);
+});
+
+test("miis/interpreter: coerces concatenated string back to number on math op", () => {
+  assert.equal(evalTokens(tokenize("2 _ 3 + 4"), {}), 27);
+});
+
 test("miis/interpreter: coerces leading numeric prefixes and defaults non-numeric to 0", () => {
   assert.equal(toMiisNumber("12abc"), 12);
   assert.equal(toMiisNumber(" -4.5x"), -4.5);
@@ -137,6 +145,32 @@ test("exam/stateMachine: FINISH action ends session immediately and locks state"
   assert.equal(st.status, "finished");
   const after = reduceExam(st, { type: "ANSWER", isCorrect: true, given: "4" });
   assert.equal(after, st);
+});
+
+test("exam/stateMachine: epicMiis mode supports skipping and +1/0 scoring", () => {
+  let st = createExamState("epicMiis", [
+    { topic: "miis_spec", prompt: "2 + 3 * 4", answer: 20 },
+    { topic: "miis_spec", prompt: "2 _ 3 + 4", answer: 27 }
+  ]);
+  st = reduceExam(st, { type: "SKIP" });
+  assert.equal(st.skippedCount, 1);
+  assert.equal(st.score, 0);
+  st = reduceExam(st, { type: "ANSWER", isCorrect: true, given: "27" });
+  assert.equal(st.score, 1);
+  assert.equal(st.status, "finished");
+});
+
+test("exam/stateMachine: shl Verify mode enforces forward-only no-skip navigation", () => {
+  let st = createExamState("shl", [{ topic: "shl_tables", prompt: "t", answer: 25 }]);
+  const afterSkip = reduceExam(st, { type: "SKIP" });
+  assert.equal(afterSkip.index, 0);
+  assert.equal(afterSkip.skippedCount, 0);
+});
+
+test("adaptive/elo: sustained wins advance difficulty from 1 to 3", () => {
+  let r = DEFAULT_RATING;
+  for (let i = 0; i < 20; i++) r = updateRating(r, 3, true);
+  assert.equal(chooseDifficulty(r), 3);
 });
 
 test("adaptive/elo: expectedScore is 0.5 at equal ratings and monotonic", () => {

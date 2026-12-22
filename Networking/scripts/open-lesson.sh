@@ -2,8 +2,8 @@
 # Helper script to open any networking lesson or course home in the default browser on macOS.
 # Usage:
 #   ./scripts/open-lesson.sh        -> opens index.html (Course Home)
-#   ./scripts/open-lesson.sh 1      -> opens Session 1
-#   ./scripts/open-lesson.sh 15     -> opens Session 15
+#   ./scripts/open-lesson.sh 1      -> opens Step 1
+#   ./scripts/open-lesson.sh 36     -> opens Step 36 (learner order, not file 0036)
 
 set -euo pipefail
 
@@ -21,14 +21,15 @@ if [ $# -eq 0 ]; then
   exit 0
 fi
 
-# Format number with 4 leading zeros
-NUM=$(printf "%04d" "$1")
-LESSON_FILE=$(find "$WORKSPACE_DIR/lessons" -name "${NUM}-*.html" | head -n 1)
+# Step N = line N of scripts/lesson-order.txt (learner order; filenames keep their 00NN numbers)
+LESSON_NAME=$(grep -v '^#' "$SCRIPT_DIR/lesson-order.txt" | sed -n "${1}p")
+LESSON_FILE=""
+[ -n "$LESSON_NAME" ] && LESSON_FILE="$WORKSPACE_DIR/lessons/$LESSON_NAME"
 
 if [ -n "$LESSON_FILE" ] && [ -f "$LESSON_FILE" ]; then
-  echo "Opening Session $1: $(basename "$LESSON_FILE")..."
+  echo "Opening Step $1: $(basename "$LESSON_FILE")..."
   open "$LESSON_FILE"
 else
-  echo "Error: Lesson session $1 (${NUM}) not found in lessons/." >&2
+  echo "Error: Step $1 not found (see scripts/lesson-order.txt)." >&2
   exit 1
 fi

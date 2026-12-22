@@ -1,0 +1,595 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Step 64 · Network Observability: Prometheus, Grafana, sFlow &amp; OpenTelemetry</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+<article class="page">
+
+<header>
+  <p class="crumbs"><a href="../index.html">Networking</a> · Part 2 — Senior Network Engineer · Step 64</p>
+  <h1>Network Observability: Prometheus, Grafana, sFlow &amp; OpenTelemetry</h1>
+  <p class="subtitle">From raw telemetry to answers: the Prometheus data model and PromQL, exporters for SNMP and gNMI, Grafana dashboards and alerts, flow pipelines, the OpenTelemetry Collector, SLOs for networks, and the cardinality trap</p>
+  <div class="meta"><span>~150–180 min</span><span>Tools: Docker Compose in the OrbStack VM, Prometheus 3.17, Grafana 13.4, gnmic 0.50, snmp_exporter 0.31, Java 25</span><span class="badge interview">★★ interview</span><span class="badge prod">⚡ production</span></div>
+</header>
+
+<section>
+  <div class="win">
+    <span class="box-label">Your win today</span>
+    <p>You'll run a real monitoring stack next to your SR Linux routers: gNMI streams and SNMP polls flow into Prometheus, Grafana draws them, and an alert fires when you flap a link. You'll write the PromQL that turns counters into bit rates and latency buckets into percentiles, and you'll be able to define an SLO for a network path and say how much error budget it has left.</p>
+  </div>
+
+  <div class="warmup">
+    <span class="box-label">Warm-up · from earlier steps</span>
+    <p>Two minutes, from memory, before you read on (Step 63, Network Telemetry):</p>
+    <div class="recall" data-key="0092-warmup-telemetry">
+      <p class="r-prompt">Which gNMI stream mode suits a counter and which suits an interface's state? And how do you turn two readings of an octet counter into bits per second, including when it wrapped?</p>
+      <div class="keypoints">
+        SAMPLE for counters (every leaf every interval), ON_CHANGE for state (sent only when it changes, with a heartbeat to prove the stream is alive). Rate = (new − old) × 8 ÷ seconds; if the new value is smaller, the counter wrapped (add 2<sup>32</sup> or 2<sup>64</sup>), unless sysUpTime also went backwards, which means a reboot and the delta must be discarded.
+      </div>
+    </div>
+  </div>
+
+  <h2>Why telemetry alone isn't enough</h2>
+  <p class="lede">In Step 63 you collected telemetry: syslog lines, SNMP counters, a gNMI stream. On its own that's a pile of numbers in different tools. At 3 a.m. the question is never "what is ifHCInOctets on port 5?" but "is the network the reason checkout is slow, and where?"<span class="sn"></span><span class="sidenote">Google SRE book: <a href="https://sre.google/sre-book/monitoring-distributed-systems/">Monitoring Distributed Systems</a>.</span></p>
+  <p><strong>Observability</strong> means you can answer new questions about the system from the data you already collect, without shipping new code or adding probes in the middle of an incident. For a network that takes three things: all the signals in one queryable store with consistent labels, a query language to turn counters into rates and distributions, and alerts on the symptoms users feel.</p>
+
+  <h3>Four signals, mapped to networks</h3>
+  <table class="session-table" style="margin: 1.2rem 0;">
+    <thead><tr><th>Signal</th><th>Network examples</th><th>Typical store</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Metrics</strong>: numbers over time</td><td>Interface bit rates, errors, discards, CPU, BGP prefixes, probe RTT</td><td>Prometheus (time-series database)</td></tr>
+      <tr><td><strong>Logs</strong>: timestamped events</td><td>Syslog, configuration changes, AAA records</td><td>Loki, Elasticsearch/OpenSearch, Splunk</td></tr>
+      <tr><td><strong>Traces</strong>: one request across services</td><td>Client-side spans for DNS, TCP connect and TLS (Step 34): where a request's time went</td><td>Tempo, Jaeger</td></tr>
+      <tr><td><strong>Flows</strong>: who talked to whom</td><td>sFlow samples, IPFIX/NetFlow records</td><td>Column stores such as ClickHouse, or a flow SaaS</td></tr>
+    </tbody>
+  </table>
+  <p>The Google SRE book's <strong>four golden signals</strong> translate directly: <em>latency</em> (RTT and jitter between sites), <em>traffic</em> (bits and packets per second), <em>errors</em> (CRC errors, drops, probe loss) and <em>saturation</em> (link utilisation, queue depth, discards, and table usage such as conntrack entries or TCAM).</p>
+
+  <h2>The Prometheus data model</h2>
+  <p>Prometheus <strong>pulls</strong>: every <code>scrape_interval</code> it fetches <code>http://target/metrics</code>, a plain-text page listing current values, and stores them. A <strong>time series</strong> is identified by a metric name plus a set of key/value <strong>labels</strong>; each <strong>sample</strong> is a float with a millisecond timestamp:</p>
+  <pre><code>gnmic_interface_statistics_in_octets{source="clab-auto-srl2:57401", interface_name="ethernet-1/2"}  1.2804e+07</code></pre>
+  <ul>
+    <li><strong>Counter</strong>: only goes up (and resets to 0 when the process restarts). Octets, packets, errors. You almost never graph a raw counter; you graph its rate.</li>
+    <li><strong>Gauge</strong>: goes up and down. Temperature, optical power, queue depth, BGP prefix count.</li>
+    <li><strong>Histogram</strong>: counts observations into buckets, so you can compute percentiles later. A classic histogram is several series: <code>_bucket{le="0.01"}</code> (cumulative: everything ≤ 10 ms), …, <code>_bucket{le="+Inf"}</code>, plus <code>_sum</code> and <code>_count</code>. <strong>Native histograms</strong> store all buckets in one series with automatic, fine-grained bounds; they are stable since Prometheus 3.8 but you still enable them per scrape with <code>scrape_native_histograms: true</code>.</li>
+    <li><strong>Untyped</strong>: no declared type. gnmic exports every gNMI leaf this way, so it is <em>you</em> who knows <code>in_octets</code> is a counter.</li>
+  </ul>
+
+  <h3>PromQL: counters into rates</h3>
+  <p><code>rate(x[5m])</code> takes every sample of counter <code>x</code> in the last five minutes and returns the average increase per second. It treats any drop in value as a counter reset (an exporter or device restart) and keeps counting from the new value, so a restart never produces a huge negative spike. It also extrapolates to the edges of the window, which is why <code>increase()</code> (rate × window) can return non-integers.<span class="sn"></span><span class="sidenote">Prometheus docs: <a href="https://prometheus.io/docs/prometheus/latest/querying/functions/">Query functions</a> (rate, irate, increase, histogram_quantile).</span></p>
+  <table class="session-table" style="margin: 1.2rem 0;">
+    <thead><tr><th>Question</th><th>PromQL</th></tr></thead>
+    <tbody>
+      <tr><td>Receive bit rate per interface</td><td><code>rate(gnmic_interface_statistics_in_octets[1m]) * 8</code></td></tr>
+      <tr><td>Total per router</td><td><code>sum by (source) (rate(gnmic_interface_statistics_in_octets[1m]) * 8)</code></td></tr>
+      <tr><td>Top 5 busiest interfaces</td><td><code>topk(5, rate(gnmic_interface_statistics_in_octets[5m]) * 8)</code></td></tr>
+      <tr><td>Did it flap in the last hour?</td><td><code>increase(gnmic_interface_statistics_carrier_transitions[1h]) &gt; 0</code></td></tr>
+      <tr><td>p99 probe RTT from a classic histogram</td><td><code>histogram_quantile(0.99, sum by (le) (rate(probe_rtt_seconds_bucket[5m])))</code></td></tr>
+    </tbody>
+  </table>
+  <p>Three rules save hours:</p>
+  <ul>
+    <li><strong>rate, then sum.</strong> <code>sum(rate(x[5m]))</code> is right; <code>rate(sum(x)[5m])</code> breaks reset handling, because the sum drops when any one series resets.</li>
+    <li><strong>Keep <code>le</code> when you aggregate buckets</strong>, or <code>histogram_quantile</code> has nothing to work with.</li>
+    <li><strong>The window must cover at least two scrapes</strong>, preferably four: with a 10-second scrape, use <code>[1m]</code> or more. <code>irate()</code> uses only the last two samples, which is good for spiky zoomed-in graphs and bad for alerts.</li>
+  </ul>
+
+  <h2>Getting network data into Prometheus</h2>
+  <p>An <strong>exporter</strong> translates something that doesn't speak Prometheus into a <code>/metrics</code> page:</p>
+  <ul>
+    <li><strong>snmp_exporter</strong> polls SNMP agents on demand. Prometheus asks the exporter, passing the router as a URL parameter (<code>/snmp?target=r1&amp;module=if_mib&amp;auth=public_v2</code>); its generator turns MIB files into modules. This is how most fleets start.</li>
+    <li><strong>gnmic</strong> subscribes to gNMI and offers a <code>prometheus</code> output that Prometheus scrapes; metric names come from the YANG path, path keys become labels. It can also write to Kafka, InfluxDB or Prometheus remote-write.</li>
+    <li><strong>node_exporter</strong> exposes Linux host metrics (CPU, memory, and every NIC's counters from <code>/proc/net/dev</code>): your servers, your Linux routers, the VM itself.</li>
+    <li><strong>blackbox_exporter</strong> probes from outside: ICMP, TCP connect, DNS, HTTP and TLS, each with a latency histogram. Network SLOs are usually built on probes like these, because they measure what a user experiences.</li>
+  </ul>
+  <p>Prometheus can also <em>receive</em>: with <code>--web.enable-remote-write-receiver</code> or <code>--web.enable-otlp-receiver</code> other systems push to it. Pull stays the default because a failed scrape is itself a signal: the automatic <code>up</code> metric becomes 0.</p>
+
+  <h3>Flows don't belong in Prometheus</h3>
+  <p>Flow records carry source and destination addresses and ports: millions of distinct values. Turned into Prometheus labels, they would create millions of series. Flow pipelines therefore use a collector (for example the open-source goflow2 or pmacct) that decodes sFlow or IPFIX, enriches records with ASN, site and application, and writes them to a column store built for that cardinality. Prometheus keeps the aggregates (bytes per site, per application), not the flows.</p>
+
+  <h3>The OpenTelemetry Collector</h3>
+  <p><strong>OpenTelemetry</strong> (OTel) is the CNCF's vendor-neutral standard for traces, metrics and logs, with one wire protocol, OTLP (gRPC on 4317, HTTP on 4318). Its <strong>Collector</strong> is a pipeline: <em>receivers</em> take data in, <em>processors</em> batch, filter and add attributes, <em>exporters</em> send it on. For networks, the contrib distribution has a Prometheus receiver (beta), an SNMP receiver (alpha), a syslog receiver, and a NetFlow/IPFIX/sFlow receiver (alpha) that turns flow records into <em>logs</em>, not metrics. Use it when your organisation already standardises on OTel; check each component's stability level before you depend on it.<span class="sn"></span><span class="sidenote"><a href="https://opentelemetry.io/docs/collector/">OpenTelemetry Collector docs</a>.</span></p>
+
+  <h2>Dashboards and alerts that people trust</h2>
+  <p><strong>Grafana</strong> queries Prometheus (and Loki, ClickHouse…) and draws dashboards. For interfaces, a good default layout is the USE method: <em>utilisation</em> (bit rate against capacity), <em>saturation</em> (discards and queue drops) and <em>errors</em> (CRC, input errors), with a variable to pick the device. Keep dashboards as JSON in Git and provision them, as this lab does.</p>
+  <p><strong>Alerts</strong> are PromQL expressions with a duration. Prometheus evaluates the rules and sends firing alerts to Alertmanager, which groups, silences and routes them (or you use Grafana's own alerting). Alert on <em>symptoms</em> (probe loss between sites, a link at 95% for 15 minutes, a flapping interface) rather than every cause, and add <code>for:</code> so one bad sample doesn't page anyone.</p>
+  <pre><code>- alert: InterfaceFlapping
+  expr: increase(gnmic_interface_statistics_carrier_transitions[5m]) &gt; 0
+  labels: {severity: warning}
+  annotations:
+    summary: "{{ $labels.source }} {{ $labels.interface_name }} changed carrier state"</code></pre>
+
+  <h2>SLOs for networks</h2>
+  <p>A <strong>service level indicator (SLI)</strong> is a measured ratio of good events to all events; a <strong>service level objective (SLO)</strong> is the target for it over a window.<span class="sn"></span><span class="sidenote">Google SRE book: <a href="https://sre.google/sre-book/service-level-objectives/">Service Level Objectives</a>.</span> For a WAN path between two sites:</p>
+  <ul>
+    <li><strong>SLI:</strong> the fraction of one-minute windows in which probes between the sites saw loss below 1% and p99 RTT below 30 ms.</li>
+    <li><strong>SLO:</strong> 99.9% of minutes over 30 days.</li>
+    <li><strong>Error budget:</strong> 0.1% of 43,200 minutes = <strong>43.2 minutes</strong> of bad minutes a month. Spend it on maintenance windows and risky changes; when it is gone, freeze changes and fix reliability.</li>
+  </ul>
+  <p>Instead of alerting on every bad minute, alert on the <strong>burn rate</strong>: how fast you are spending the budget. A burn rate of 14.4 sustained for an hour spends 2% of a 30-day budget, which is worth a page; a burn rate of 1 means you'll use exactly the budget by the end of the window.</p>
+
+  <h2>Cardinality: the way Prometheus falls over</h2>
+  <p>Every unique combination of label values is a new series held in memory. 2,000 switches × 48 ports × 12 interface metrics is about 1.2 million series: fine for one well-sized Prometheus. Add one innocent-looking label with many values (a client IP, a flow 5-tuple, a request ID, a timestamp) and you multiply that by thousands. The Prometheus docs are blunt: never use labels for unbounded values such as user IDs or email addresses. Before adding a label, ask how many distinct values it can take; check what you already have with <code>count by (__name__) ({__name__=~".+"})</code> and the TSDB status page.<span class="sn"></span><span class="sidenote">Prometheus docs: <a href="https://prometheus.io/docs/practices/naming/">Metric and label naming</a> (the cardinality caution) and <a href="https://prometheus.io/docs/practices/instrumentation/">Instrumentation</a>.</span></p>
+
+  <h3>On Cisco IOS XE</h3>
+  <p>IOS XE streams model-driven telemetry by <em>dial-out</em>: the router connects to your collector (often Telegraf, or gnmic in collector mode) instead of waiting for it:</p>
+  <pre><code>telemetry ietf subscription 101
+ encoding encode-kvgpb
+ filter xpath /interfaces-ios-xe-oper:interfaces/interface/statistics
+ stream yang-push
+ update-policy periodic 1000
+ receiver ip address 192.0.2.50 57500 protocol grpc-tcp
+show telemetry ietf subscription 101 detail</code></pre>
+  <p><code>update-policy periodic</code> is in hundredths of a second, so 1000 means every 10 s. It also supports gNMI dial-in, like SR Linux in the lab.</p>
+
+  <!-- Interactive Fill-In Drill -->
+  <h3>Practice: observability</h3>
+  <div class="widget fill-in">
+    <ol style="margin:.4rem 0; padding-left:1.3rem;">
+      <li style="margin-bottom:.8rem;">
+        Which PromQL function gives a counter's average per-second increase over a window, handling resets?<br>
+        Function = <input class="blank" data-answer="rate|rate()" size="8" aria-label="PromQL function">
+      </li>
+      <li style="margin-bottom:.8rem;">
+        Which label holds each classic histogram bucket's upper bound?<br>
+        Label = <input class="blank" data-answer="le" size="4" aria-label="Bucket label">
+      </li>
+      <li style="margin-bottom:.8rem;">
+        On which TCP port does OTLP over gRPC listen by default?<br>
+        Port = <input class="blank" data-answer="4317" size="6" aria-label="OTLP gRPC port">
+      </li>
+      <li>
+        A 99.9% SLO over 30 days allows how many bad minutes?<br>
+        Minutes = <input class="blank" data-answer="43.2|43,2" size="6" aria-label="Error budget minutes">
+      </li>
+    </ol>
+  </div>
+</section>
+
+<section>
+  <h2>Hands-on: Prometheus + Grafana + gnmic + snmp_exporter next to SR Linux [VM]</h2>
+  <div class="callout"><small>Verified against docs 2026-12 (prometheus.io configuration and querying docs, gnmic.openconfig.net targets/subscriptions/prometheus output, Grafana provisioning docs, snmp_exporter README, containerlab.dev management network); not yet run on your Mac — tell your teacher if any step's output differs.</small></div>
+  <p>Everything is in <code>labs/auto/step-64/</code>: <code>compose.yaml</code>, <code>gnmic.yaml</code>, <code>prometheus.yml</code>, <code>alerts.yml</code> and Grafana provisioning with one dashboard. Read each file first; the comments explain every line. The four containers join Containerlab's management network <code>clab</code> (172.20.20.0/24), so they reach the routers by name. The image tags are pinned (Prometheus v3.17.0, Grafana 13.4.0, gnmic 0.50.0, snmp_exporter v0.31.0, all with arm64 builds); you'll need about 1 GB of RAM on top of the lab.</p>
+  <ol class="steps" data-key="0092-observability-lab">
+    <li><strong>[VM]</strong> Make sure the <code>auto</code> lab from Step 63 is running (deploy it if not), and that its management network exists:
+      <pre><code><span class="prompt">$ </span>cd "$COURSE/labs/auto" &amp;&amp; clab inspect -t auto.clab.yml
+<span class="prompt">$ </span>docker network inspect clab --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}}{{end}}'</code></pre>
+      Expect three running nodes and <code>clab 172.20.20.0/24</code>. (The base and step-64 router configs are identical, so either deployment works.)
+    </li>
+    <li>Start the stack and check that all four services are up:
+      <pre><code><span class="prompt">$ </span>cd "$COURSE/labs/auto/step-64" &amp;&amp; docker compose up -d
+<span class="prompt">$ </span>docker compose ps
+<span class="prompt">$ </span>docker compose logs gnmic | tail -5</code></pre>
+      Expect <code>obs-gnmic-1</code>, <code>obs-snmp-exporter-1</code>, <code>obs-prometheus-1</code> and <code>obs-grafana-1</code> running, and gnmic logging that both targets' subscriptions started. Errors such as <code>connection refused</code> mean SR Linux is still booting; gnmic retries on its own.
+    </li>
+    <li>Ask Prometheus which scrapes work:
+      <pre><code><span class="prompt">$ </span>curl -s 'localhost:9090/api/v1/query?query=up' | python3 -c \
+    'import json,sys; [print(r["metric"]["job"], r["metric"]["instance"], r["value"][1]) for r in json.load(sys.stdin)["data"]["result"]]'</code></pre>
+      Expect <code>up</code> = 1 for <code>prometheus</code> and <code>gnmic</code>. The two <code>snmp</code> targets show 1 if SR Linux's SNMP answered in Step 63, otherwise 0, and that is a perfectly good observation: an <code>up</code> of 0 is exactly what the <code>TelemetryTargetDown</code> alert watches. From your <strong>[Mac]</strong> browser the same is at <code>http://localhost:9090/targets</code> (OrbStack forwards the VM's ports to the Mac; <code>http://clab.orb.local:9090</code> also works).
+    </li>
+    <li>See what gnmic created, then put traffic on srl2's <code>ethernet-1/2</code>:
+      <pre><code><span class="prompt">$ </span>curl -s localhost:9090/api/v1/label/__name__/values | tr ',' '\n' | grep gnmic_interface | head
+<span class="prompt">$ </span>docker exec -d clab-auto-frr1 ping -i 0.02 -s 1200 -c 30000 10.0.23.0</code></pre>
+      Expect names such as <code>"gnmic_interface_statistics_in_octets"</code>, <code>…_out_octets</code>, <code>…_in_error_packets</code> and <code>…_carrier_transitions</code>: the YANG path with <code>/</code> and <code>-</code> turned into <code>_</code>. If yours carry a YANG module name as well (for example <code>gnmic_srl_nokia_interfaces_interface_statistics_in_octets</code>), that's because this gnmic version keeps the module prefixes that <code>json_ietf</code> encoding adds. Use the names you see in the queries below, and tell your teacher, because the dashboard and alert rules expect the shorter names. The ping runs for about 10 minutes (if frr1's ping rejects <code>-i 0.02</code>, drop the option; rates will just be smaller).
+    </li>
+    <li><strong>[Mac]</strong> Open <code>http://localhost:9090/query</code>, switch to the Graph tab, and run these one at a time. Predict the shape before you press Execute:
+      <pre><code>gnmic_interface_statistics_in_octets{interface_name="ethernet-1/2"}
+rate(gnmic_interface_statistics_in_octets{interface_name="ethernet-1/2"}[1m]) * 8
+irate(gnmic_interface_statistics_in_octets{interface_name="ethernet-1/2"}[1m]) * 8
+sum by (source) (rate(gnmic_interface_statistics_in_octets[1m]) * 8)
+rate(ifHCInOctets{ifName="ethernet-1/2"}[2m]) * 8</code></pre>
+      Expect: a straight rising line (a raw counter tells you nothing at a glance); a flat line near 0.5 Mb/s for srl2's <code>ethernet-1/2</code>, where frr1's pings arrive; the same level but more jagged with <code>irate</code>; one line per router; and, if SNMP works, the same rate measured by polling. That last line uses the SNMP exporter's labels (<code>ifName</code>, <code>instance</code>), a reminder that two pipelines rarely agree on label names until you relabel them.
+    </li>
+    <li><strong>[Mac]</strong> Open Grafana at <code>http://localhost:3000</code> (no login: anonymous admin, lab only), then <em>Dashboards</em> → <em>Step 64 · Lab interfaces</em>. Expect four panels: receive and transmit rate from gNMI, receive rate from SNMP, and errors plus discards (flat at 0). Edit a panel to see its PromQL, and change the legend or unit to get a feel for the editor.
+    </li>
+    <li>Fire an alert. Flap the link and watch Prometheus' <em>Alerts</em> page (<code>http://localhost:9090/alerts</code>):
+      <pre><code><span class="prompt">$ </span>docker exec clab-auto-frr1 ip link set eth1 down; sleep 5; docker exec clab-auto-frr1 ip link set eth1 up</code></pre>
+      Expect <code>InterfaceFlapping</code> to turn <em>firing</em> for <code>clab-auto-srl2:57401</code> / <code>ethernet-1/2</code> within about 20 seconds (the next 10-second sample plus one rule evaluation), and to clear by itself five minutes later when the flap leaves the <code>[5m]</code> window. The rate panel in Grafana shows a 5-second gap.
+    </li>
+    <li>Measure your cardinality, the habit that keeps Prometheus alive:
+      <pre><code>count({__name__=~"gnmic_.*"})
+count by (__name__) ({__name__=~"gnmic_.*"})
+count by (job) ({__name__=~".+"})</code></pre>
+      Expect a few hundred series from gnmic (two routers × a handful of interfaces × every statistics leaf) and the SNMP job's share. Multiply by 2,000 routers to see your production budget. The <em>Status → TSDB status</em> page lists the metric names and labels with the most series.
+    </li>
+    <li>Stop the stack with <code>docker compose down</code> (add <code>-v</code> to delete stored data). Keep the <code>auto</code> lab if you're continuing; Step 86 uses it again.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>Free recall practice</h2>
+  <div class="recall" data-key="0092-recall">
+    <p class="r-prompt">From memory: describe the Prometheus data model and explain how rate() handles counter resets. How do you get SNMP, gNMI and flow data into an observability stack, and why don't flows go into Prometheus? Finally, define an SLO for a WAN path and its error budget.</p>
+    <div class="keypoints">
+      <p><strong>Key points to compare against:</strong></p>
+      <ul>
+        <li><strong>Model:</strong> Prometheus scrapes <code>/metrics</code>; a series = metric name + labels; samples are float + timestamp. Counters (rate them), gauges, histograms (<code>_bucket{le}</code>, <code>_sum</code>, <code>_count</code>; native histograms stable since 3.8 with <code>scrape_native_histograms</code>). <code>rate()</code> treats any decrease as a reset and extrapolates; rate then sum; keep <code>le</code> for <code>histogram_quantile</code>; window ≥ 4 scrapes.</li>
+        <li><strong>Pipelines:</strong> snmp_exporter (Prometheus passes the target as a parameter), gnmic's prometheus output (path → name, keys → labels, untyped), node_exporter, blackbox_exporter for probes; remote-write and OTLP receivers for push. Flows have unbounded label values, so they go to a flow collector and a column store; Prometheus keeps aggregates. The OTel Collector (OTLP 4317/4318) chains receivers, processors and exporters; its SNMP and NetFlow receivers are alpha.</li>
+        <li><strong>Operations:</strong> Grafana dashboards as code (USE: utilisation, saturation, errors); alerts on symptoms with <code>for:</code>, routed by Alertmanager. Golden signals: latency, traffic, errors, saturation. SLI = good minutes / all minutes; 99.9% over 30 days = 43.2 bad minutes of budget; alert on burn rate. Cardinality = product of label values: never label with IPs, flows or IDs.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+  <h2>Code example: a minimal Prometheus exporter in Java &amp; Kotlin</h2>
+  <p>An exporter is just an HTTP endpoint that prints text. This one fakes ten latency probes a second and exposes a counter and a classic histogram. Run it on your Mac and <code>curl -s localhost:9400/metrics</code> a few times to watch the buckets fill.</p>
+  <div class="code-tabs">
+    <div class="code-tabs-nav">
+      <button type="button" class="tab-btn active" data-lang="java">Java 25</button>
+      <button type="button" class="tab-btn" data-lang="kotlin">Kotlin</button>
+      <button type="button" class="code-copy-btn" aria-label="Copy code">Copy</button>
+    </div>
+    <div class="tab-panel active" data-lang="java">
+      <pre><code>// TinyExporter.java · run: java TinyExporter.java   then: curl -s localhost:9400/metrics
+// A minimal Prometheus exporter: one counter and one histogram in the text exposition format.
+import com.sun.net.httpserver.HttpServer;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.Random;
+import java.util.concurrent.atomic.AtomicLong;
+
+public class TinyExporter {
+    static final double[] BOUNDS = {0.005, 0.01, 0.025, 0.05, 0.1};   // "le" upper bounds, seconds
+    static final long[] buckets = new long[BOUNDS.length + 1];         // last one is +Inf
+    static final AtomicLong probes = new AtomicLong();
+    static double sum = 0;
+
+    // Pretend we ran a probe and it took `seconds`: count it into every bucket it fits.
+    static synchronized void observe(double seconds) {
+        probes.incrementAndGet();
+        sum += seconds;
+        for (int i = 0; i &lt; BOUNDS.length; i++) if (seconds &lt;= BOUNDS[i]) buckets[i]++;
+        buckets[BOUNDS.length]++;                                       // +Inf counts everything
+    }
+
+    static synchronized String exposition() {
+        var sb = new StringBuilder();
+        sb.append("# HELP probe_total Probes sent.\n# TYPE probe_total counter\n");
+        sb.append("probe_total{target=\"10.0.23.0\"} ").append(probes.get()).append('\n');
+        sb.append("# HELP probe_rtt_seconds Probe round-trip time.\n# TYPE probe_rtt_seconds histogram\n");
+        for (int i = 0; i &lt; BOUNDS.length; i++)
+            sb.append("probe_rtt_seconds_bucket{le=\"").append(BOUNDS[i]).append("\"} ").append(buckets[i]).append('\n');
+        sb.append("probe_rtt_seconds_bucket{le=\"+Inf\"} ").append(buckets[BOUNDS.length]).append('\n');
+        sb.append("probe_rtt_seconds_sum ").append(sum).append('\n');
+        sb.append("probe_rtt_seconds_count ").append(buckets[BOUNDS.length]).append('\n');
+        return sb.toString();
+    }
+
+    public static void main(String[] args) throws Exception {
+        var rnd = new Random(42);
+        Thread.ofVirtual().start(() -&gt; {                                // fake probes, 10 per second
+            while (true) {
+                observe(0.002 + Math.abs(rnd.nextGaussian()) * 0.01);
+                try { Thread.sleep(100); } catch (InterruptedException e) { return; }
+            }
+        });
+        var server = HttpServer.create(new InetSocketAddress(9400), 0);
+        server.createContext("/metrics", ex -&gt; {
+            byte[] body = exposition().getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "text/plain; version=0.0.4");
+            ex.sendResponseHeaders(200, body.length);
+            try (var os = ex.getResponseBody()) { os.write(body); }
+        });
+        server.start();
+        System.out.println("Serving http://localhost:9400/metrics (Ctrl-C to stop)");
+    }
+}
+/* Example output of curl after a few seconds:
+# HELP probe_total Probes sent.
+# TYPE probe_total counter
+probe_total{target="10.0.23.0"} 35
+# HELP probe_rtt_seconds Probe round-trip time.
+# TYPE probe_rtt_seconds histogram
+probe_rtt_seconds_bucket{le="0.005"} 6
+probe_rtt_seconds_bucket{le="0.01"} 15
+probe_rtt_seconds_bucket{le="0.025"} 34
+probe_rtt_seconds_bucket{le="0.05"} 35
+probe_rtt_seconds_bucket{le="0.1"} 35
+probe_rtt_seconds_bucket{le="+Inf"} 35
+probe_rtt_seconds_sum 0.39262733
+probe_rtt_seconds_count 35 */</code></pre>
+    </div>
+    <div class="tab-panel" data-lang="kotlin">
+      <pre><code>// TinyExporter.kt
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
+import kotlin.math.abs
+
+val bounds = doubleArrayOf(0.005, 0.01, 0.025, 0.05, 0.1)   // "le" upper bounds, seconds
+val buckets = LongArray(bounds.size + 1)                     // last one is +Inf
+var probes = 0L
+var sum = 0.0
+val lock = Any()
+
+fun observe(seconds: Double) = synchronized(lock) {
+    probes++
+    sum += seconds
+    bounds.forEachIndexed { i, b -&gt; if (seconds &lt;= b) buckets[i]++ }
+    buckets[bounds.size]++                                   // +Inf counts everything
+}
+
+fun exposition(): String = synchronized(lock) {
+    buildString {
+        append("# HELP probe_total Probes sent.\n# TYPE probe_total counter\n")
+        append("probe_total{target=\"10.0.23.0\"} $probes\n")
+        append("# HELP probe_rtt_seconds Probe round-trip time.\n# TYPE probe_rtt_seconds histogram\n")
+        bounds.forEachIndexed { i, b -&gt; append("probe_rtt_seconds_bucket{le=\"$b\"} ${buckets[i]}\n") }
+        append("probe_rtt_seconds_bucket{le=\"+Inf\"} ${buckets[bounds.size]}\n")
+        append("probe_rtt_seconds_sum $sum\n")
+        append("probe_rtt_seconds_count ${buckets[bounds.size]}\n")
+    }
+}
+
+fun main() {
+    val rnd = java.util.Random(42)
+    Thread.ofVirtual().start {                               // fake probes, 10 per second
+        while (true) {
+            observe(0.002 + abs(rnd.nextGaussian()) * 0.01)
+            Thread.sleep(100)
+        }
+    }
+    val server = HttpServer.create(InetSocketAddress(9400), 0)
+    server.createContext("/metrics") { ex -&gt;
+        val body = exposition().toByteArray()
+        ex.responseHeaders.set("Content-Type", "text/plain; version=0.0.4")
+        ex.sendResponseHeaders(200, body.size.toLong())
+        ex.responseBody.use { it.write(body) }
+    }
+    server.start()
+    println("Serving http://localhost:9400/metrics (Ctrl-C to stop)")
+}</code></pre>
+    </div>
+  </div>
+
+  <h2>Interactive Code Practice: PromQL's increase(), rate() and histogram_quantile()</h2>
+  <div class="code-practice" data-key="0092-promql-functions">
+    <div class="practice-bar">
+      <span class="practice-title">Interactive Code Practice · Java 25</span>
+      <span class="runner-badge" title="Daemon connection status">checking runner…</span>
+    </div>
+    <p class="practice-desc">Re-implement the three PromQL functions you used most today (without Prometheus' edge extrapolation). <code>increase</code> sums the counter's rises and treats any drop as a reset to 0, so the new value is the increase since the reset. <code>rate</code> divides that by the time between the first and last sample (0 for fewer than two samples). <code>histogramQuantile</code> works on classic cumulative buckets: find the bucket holding rank q × total, interpolate linearly inside it (the first bucket starts at 0), return the highest finite bound if the rank lands in +Inf, and NaN for an empty histogram or q outside [0, 1]. 11 tests.</p>
+    <div class="editor-shell">
+      <textarea class="practice-editor" spellcheck="false" autocomplete="off" autocapitalize="off" rows="30">import java.util.*;
+
+public class Solution {
+    // One scraped sample of a counter: timestamp in seconds and value.
+    public record Sample(double t, double v) {}
+
+    // Total rise of the counter across the samples. A decrease is a reset:
+    // the counter restarted from 0, so the new value itself is the rise since the reset.
+    public static double increase(List<Sample> samples) {
+        // TODO
+        return 0;
+    }
+
+    // increase / (last.t - first.t); 0 if fewer than two samples.
+    public static double rate(List<Sample> samples) {
+        // TODO
+        return 0;
+    }
+
+    // upperBounds: the "le" values in ascending order, the last one +Infinity.
+    // counts: cumulative, counts[i] = observations <= upperBounds[i].
+    public static double histogramQuantile(double q, double[] upperBounds, double[] counts) {
+        // TODO 1: NaN if q < 0, q > 1, or there are no observations.
+        // TODO 2: rank = q * total; find the first bucket whose count >= rank.
+        // TODO 3: in +Inf? return the highest finite bound. Else interpolate between
+        //         the previous bound (0 for the first bucket) and this bucket's bound.
+        return 0;
+    }
+}</textarea>
+    </div>
+    <div class="practice-actions">
+      <button type="button" class="btn btn-run">▶ Run &amp; Check</button>
+      <button type="button" class="btn btn-secondary btn-reset">Reset</button>
+      <button type="button" class="btn btn-secondary btn-hint">💡 Hint</button>
+      <button type="button" class="btn btn-secondary btn-solution">Show Solution</button>
+    </div>
+    <div class="practice-hints" hidden></div>
+    <div class="practice-solution" hidden></div>
+    <div class="practice-console" hidden>
+      <div class="console-head">Test Output:</div>
+      <pre class="console-body"></pre>
+    </div>
+    <script type="text/plain" class="starter-code">import java.util.*;
+
+public class Solution {
+    // One scraped sample of a counter: timestamp in seconds and value.
+    public record Sample(double t, double v) {}
+
+    // Total rise of the counter across the samples. A decrease is a reset:
+    // the counter restarted from 0, so the new value itself is the rise since the reset.
+    public static double increase(List<Sample> samples) {
+        // TODO
+        return 0;
+    }
+
+    // increase / (last.t - first.t); 0 if fewer than two samples.
+    public static double rate(List<Sample> samples) {
+        // TODO
+        return 0;
+    }
+
+    // upperBounds: the "le" values in ascending order, the last one +Infinity.
+    // counts: cumulative, counts[i] = observations <= upperBounds[i].
+    public static double histogramQuantile(double q, double[] upperBounds, double[] counts) {
+        // TODO 1: NaN if q < 0, q > 1, or there are no observations.
+        // TODO 2: rank = q * total; find the first bucket whose count >= rank.
+        // TODO 3: in +Inf? return the highest finite bound. Else interpolate between
+        //         the previous bound (0 for the first bucket) and this bucket's bound.
+        return 0;
+    }
+}</script>
+    <script type="text/plain" class="test-harness">
+// __STUDENT_CODE__
+
+import java.util.*;
+
+public class Lab {
+    static int passed = 0, total = 0;
+
+    static void check(String name, double expected, double actual) {
+        total++;
+        boolean ok = (Double.isNaN(expected) && Double.isNaN(actual)) || Math.abs(expected - actual) < 1e-9;
+        if (ok) { passed++; System.out.println("PASS " + name); }
+        else System.out.println("FAIL " + name + ": expected " + expected + ", got " + actual);
+    }
+
+    static List<Solution.Sample> s(double... tv) {
+        List<Solution.Sample> out = new ArrayList<>();
+        for (int i = 0; i < tv.length; i += 2) out.add(new Solution.Sample(tv[i], tv[i + 1]));
+        return out;
+    }
+
+    public static void main(String[] args) {
+        // Octet counter scraped every 10 s
+        var steady = s(0, 1000, 10, 2000, 20, 3500, 30, 4000);
+        check("1 increase of a steady counter", 3000, Solution.increase(steady));
+        check("2 rate = increase / 30 s", 100, Solution.rate(steady));
+        // The exporter restarted between t=10 and t=20: 2000 -> 300 is a reset, not -1700
+        var reset = s(0, 1000, 10, 2000, 20, 300, 30, 800);
+        check("3 increase across a counter reset", 1000 + 300 + 500, Solution.increase(reset));
+        check("4 rate across a reset never goes negative", 1800.0 / 30, Solution.rate(reset));
+        check("5 one sample has no rate", 0, Solution.rate(s(0, 5)));
+
+        // Latency histogram (seconds): le=0.005, 0.01, 0.025, 0.05, 0.1, +Inf; cumulative counts
+        double[] le = {0.005, 0.01, 0.025, 0.05, 0.1, Double.POSITIVE_INFINITY};
+        double[] c = {20, 60, 90, 96, 99, 100};
+        check("6 median falls in (0.005, 0.01]", 0.005 + 0.005 * (50 - 20) / 40, Solution.histogramQuantile(0.5, le, c));
+        check("7 p90 lands exactly on a bucket bound", 0.025, Solution.histogramQuantile(0.9, le, c));
+        check("8 p98 interpolates in (0.05, 0.1]", 0.05 + 0.05 * 2 / 3, Solution.histogramQuantile(0.98, le, c));
+        check("9 p10 in the first bucket starts from 0", 0.0025, Solution.histogramQuantile(0.1, le, c));
+        check("10 p999 in +Inf returns the highest finite bound", 0.1, Solution.histogramQuantile(0.999, le, c));
+        check("11 empty histogram gives NaN", Double.NaN, Solution.histogramQuantile(0.5, le, new double[6]));
+
+        System.out.printf("Passed %d of %d tests.%nSUMMARY:%d/%d%n", passed, total, passed, total);
+        if (passed != total) System.exit(1);
+    }
+}
+</script>
+    <script type="text/plain" class="solution-code">import java.util.*;
+
+public class Solution {
+    // One scraped sample of a counter: timestamp in seconds and value.
+    public record Sample(double t, double v) {}
+
+    public static double increase(List<Sample> samples) {
+        double total = 0;
+        for (int i = 1; i < samples.size(); i++) {
+            double prev = samples.get(i - 1).v(), curr = samples.get(i).v();
+            total += curr >= prev ? curr - prev : curr;     // a drop is a reset to 0
+        }
+        return total;
+    }
+
+    public static double rate(List<Sample> samples) {
+        if (samples.size() < 2) return 0;
+        double seconds = samples.get(samples.size() - 1).t() - samples.get(0).t();
+        return seconds > 0 ? increase(samples) / seconds : 0;
+    }
+
+    public static double histogramQuantile(double q, double[] upperBounds, double[] counts) {
+        int n = counts.length;
+        double total = counts[n - 1];                        // the +Inf bucket counts everything
+        if (q < 0 || q > 1 || total == 0) return Double.NaN;
+        double rank = q * total;
+        int b = 0;
+        while (b < n - 1 && counts[b] < rank) b++;
+        if (Double.isInfinite(upperBounds[b])) return upperBounds[n - 2];
+        double lower = b == 0 ? 0 : upperBounds[b - 1];
+        double below = b == 0 ? 0 : counts[b - 1];
+        double inBucket = counts[b] - below;
+        if (inBucket == 0) return upperBounds[b];
+        return lower + (upperBounds[b] - lower) * (rank - below) / inBucket;
+    }
+}</script>
+    <script type="application/json" class="hints-data">["increase: loop from the second sample; add curr - prev when curr >= prev, otherwise add curr (the counter reset to 0 and climbed to curr).", "rate: return 0 for fewer than two samples; otherwise increase(samples) / (last.t() - first.t()).", "histogramQuantile: total = counts[last]; rank = q * total; walk b forward while counts[b] < rank. If upperBounds[b] is infinite, return upperBounds[n - 2]. Otherwise lower = previous bound (0 if b == 0), below = previous count (0 if b == 0), and the answer is lower + (upper - lower) * (rank - below) / (counts[b] - below)."]</script>
+  </div>
+
+<section>
+  <h2>Check yourself</h2>
+  <div class="quiz">
+    <div class="q" data-answer="1">
+      <p class="q-prompt">A router's exporter restarts and its octet counter drops from 9 billion to 2 million. What does <code>rate(x[5m])</code> show?</p>
+      <ol class="options">
+        <li data-why="rate() never goes negative for a counter; it detects the drop as a reset instead of subtracting.">a large negative spike for that five-minute window</li>
+        <li data-why="Any decrease is treated as a reset: rate() counts the new value as growth since 0, so the graph stays continuous and positive.">a normal positive rate, since it treats the drop as a reset</li>
+        <li data-why="rate() keeps working across resets; it only returns nothing when there are fewer than two samples in the window.">no data at all until five minutes after the restart</li>
+        <li data-why="Prometheus doesn't rewrite stored samples; the raw counter keeps its drop, and rate() handles it at query time.">it rewrites the old samples so the counter looks continuous</li>
+      </ol>
+      <div class="q-explain">Counter resets are expected (restarts, cleared counters), so rate() and increase() adjust for them automatically. That's also why you rate first and sum afterwards.</div>
+    </div>
+    <div class="q" data-answer="3">
+      <p class="q-prompt">A colleague wants to add a <code>client_ip</code> label to the interface byte counters "to see who uses the link". What's the problem?</p>
+      <ol class="options">
+        <li data-why="Prometheus accepts any label value, including addresses; the problem is how many series they create, not the format.">Prometheus label values can't contain dots or colons</li>
+        <li data-why="Interface counters are already per interface; the issue isn't accuracy but the series explosion the label causes.">interface counters lose precision when labels are added</li>
+        <li data-why="Grafana can graph any number of label values; it's the database underneath that runs out of memory.">Grafana can only display ten label values per panel</li>
+        <li data-why="Each distinct client IP makes a new series per counter, so series grow with every client: that's unbounded cardinality. Per-client questions belong in flow data.">each client IP creates new series, so cardinality explodes</li>
+      </ol>
+      <div class="q-explain">Never use unbounded values (IPs, flows, user IDs) as labels. Keep per-flow detail in a flow pipeline (sFlow/IPFIX into a column store) and aggregates in Prometheus.</div>
+    </div>
+    <div class="q" data-answer="0">
+      <p class="q-prompt">Why must <code>sum by (le)</code> keep the <code>le</code> label before calling <code>histogram_quantile</code> on classic buckets?</p>
+      <ol class="options">
+        <li data-why="Each bucket is a separate series identified by le; drop it and the buckets merge into one number with nothing left to interpolate.">le identifies each bucket, so without it buckets merge</li>
+        <li data-why="The function needs bucket bounds, not timestamps; le carries bounds, and timestamps come with every sample anyway.">le stores the sample timestamps the function needs</li>
+        <li data-why="Bucket counts are cumulative by definition; keeping le doesn't sort or convert anything.">le converts cumulative counts into per-bucket counts</li>
+        <li data-why="Native histograms don't use le at all; for classic ones, le is required regardless of storage settings.">le is only needed when native histograms are enabled</li>
+      </ol>
+      <div class="q-explain">Aggregate with <code>sum by (le)</code> (plus any grouping you want), then <code>histogram_quantile(0.99, …)</code> interpolates within the bucket that holds the 99th percentile.</div>
+    </div>
+    <div class="q" data-answer="2">
+      <p class="q-prompt">Your WAN path SLO is 99.9% good minutes over 30 days, and 30 bad minutes have been used after 10 days. What should the team do?</p>
+      <ol class="options">
+        <li data-why="30 of 43.2 minutes is about 70% of the budget gone in a third of the window; at this pace it runs out well before day 30.">nothing yet, since 30 minutes is well under the budget</li>
+        <li data-why="Raising the objective makes the remaining budget smaller, so the team would be in breach even sooner.">raise the objective to 99.99% so problems are caught early</li>
+        <li data-why="The budget is 43.2 minutes and 70% is spent at one third of the window: slow risky changes and fix the cause of the bad minutes.">slow down risky changes, since the budget is burning fast</li>
+        <li data-why="The SLO window is fixed; resetting it to hide spent budget defeats its purpose.">reset the 30-day window, since the current one looks bad</li>
+      </ol>
+      <div class="q-explain">0.1% of 43,200 minutes is 43.2 minutes. Spending 30 in 10 days is a burn rate of about 2.1: alert, slow changes, and work on reliability.</div>
+    </div>
+    <div class="q" data-answer="1">
+      <p class="q-prompt">You want per-flow "who talks to whom" from your data-centre switches next to your Prometheus metrics. Which design fits?</p>
+      <ol class="options">
+        <li data-why="snmp_exporter reads MIB counters; IF-MIB has no per-flow data, and flow records would explode Prometheus cardinality anyway.">poll every flow through snmp_exporter into Prometheus</li>
+        <li data-why="Switches export sampled headers (sFlow) or records (IPFIX) to a collector that enriches them and stores them in a column store; Prometheus keeps aggregates.">sFlow or IPFIX into a flow collector and a column store</li>
+        <li data-why="gNMI streams counters and state from YANG models; it doesn't carry per-flow records from data-centre switches.">a gNMI ON_CHANGE subscription to every flow on the switch</li>
+        <li data-why="Full packet capture at data-centre rates is far too much data to keep; it's for targeted, short captures.">full packet capture on every port, stored in Prometheus</li>
+      </ol>
+      <div class="q-explain">Flows have unbounded cardinality, so they live in a flow pipeline; join them with metrics in Grafana through shared labels such as site or interface.</div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="source">
+    <span class="box-label">Primary source</span>
+    <p><a href="https://prometheus.io/docs/prometheus/latest/querying/basics/">Prometheus docs: Querying basics</a> and <a href="https://prometheus.io/docs/prometheus/latest/querying/functions/">Query functions</a> (read rate, increase and histogram_quantile closely), with the <a href="https://prometheus.io/docs/practices/naming/">naming and cardinality guidance</a>.</p>
+    <p>Then: Google SRE book, <a href="https://sre.google/sre-book/service-level-objectives/">Service Level Objectives</a> and <a href="https://sre.google/sre-book/monitoring-distributed-systems/">Monitoring Distributed Systems</a>; <a href="https://gnmic.openconfig.net/user_guide/outputs/prometheus_output/">gnmic's Prometheus output</a>; <a href="https://github.com/prometheus/snmp_exporter">snmp_exporter</a>; <a href="https://opentelemetry.io/docs/collector/">OpenTelemetry Collector</a>; <a href="https://sflow.org/sflow_version_5.txt">sFlow v5</a>.</p>
+  </div>
+  <div class="ask">
+    <span class="box-label">Ask your teacher</span>
+    <p>Anything unclear, or anything here you think is wrong: ask your teacher in chat. Bring a PromQL query that returns something you didn't expect, your <code>count by (__name__)</code> numbers, or an SLO you'd like to set for your own network, and we'll work through it.</p>
+  </div>
+</section>
+
+<nav class="lesson-nav">
+  <a class="prev" href="0049-network-telemetry.html"><small>&larr; Previous</small>Step 63 · Network Telemetry: SNMP, Syslog, Flows &amp; gNMI</a>
+  <a class="next" href="0080-campus-access-security-8021x-aaa.html"><small>Next &rarr;</small>Step 65 · 802.1X, AAA (RADIUS/TACACS+), L2 Defenses &amp; ZTNA</a>
+</nav>
+
+</article>
+
+<script src="../assets/quiz.js"></script>
+<script src="../assets/steps.js"></script>
+<script src="../assets/fill-in.js"></script>
+<script src="../assets/recall.js"></script>
+<script src="../assets/code-tabs.js"></script>
+<script src="../assets/code-practice.js"></script>
+</body>
+</html>

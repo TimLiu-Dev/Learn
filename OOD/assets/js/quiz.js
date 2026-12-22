@@ -160,7 +160,7 @@ class QuizEngine {
 
     return `
       <div>
-        <strong>${isCorrect ? '✅ Spot-on Senior/Staff judgment.' : '❌ Watch out — examine the trade-off breakdown below.'}</strong>
+        <strong>${isCorrect ? '✅ Spot-on senior judgment.' : '❌ Watch out — examine the trade-off breakdown below.'}</strong>
         <p style="margin-top: 6px;">${q.explanation}</p>
       </div>
       ${breakdownHTML}

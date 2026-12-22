@@ -3,164 +3,191 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>61 · Container Network Interfaces (CNI)</title>
+<title>Step 80 · Container Network Interfaces (CNI)</title>
 <link rel="stylesheet" href="../assets/course.css">
 </head>
 <body>
 <article class="page">
 
 <header>
-  <p class="crumbs"><a href="../index.html">Networking</a> · Part 5 — Track C: Cloud &amp; Infra · Session 61</p>
+  <p class="crumbs"><a href="../index.html">Networking</a> · Part 2 — Senior Network Engineer · Step 80</p>
   <h1>Container Network Interfaces (CNI): Overlay vs Native Routing</h1>
-  <p class="subtitle">The CNI specification, Flannel &amp; Calico VXLAN, AWS VPC CNI native routing, and BGP peering</p>
-  <div class="meta"><span>~25 minutes</span><span>Tools: <code>/etc/cni/net.d</code> &amp; Calico CLI</span><span class="badge interview">★ interview</span><span class="badge prod">⚡ production</span></div>
+  <p class="subtitle">The CNI 1.1 contract, who calls the plugin, VXLAN overlays, AWS VPC CNI native IPs, Calico BGP blocks, and your kind cluster's kindnet</p>
+  <div class="meta"><span>~90 min</span><span>Tools: kind, <code>docker exec</code>, <code>/etc/cni/net.d</code></span><span class="badge interview">★ interview</span><span class="badge prod">⚡ production</span></div>
 </header>
 
 <section>
   <div class="win">
     <span class="box-label">Your win today</span>
-    <p>You'll understand how Kubernetes delegates packet routing to Container Network Interface (CNI) plugins, contrast the universal flexibility of VXLAN overlay networks with the raw wire speed of native routed CNIs (AWS VPC CNI), and debug CNI configuration files.</p>
+    <p>You'll trace what happens between "Pod scheduled" and "Pod has an IP", read your own cluster's CNI configuration and IPAM state, and choose between an overlay and a native-routed CNI from the constraints (underlay control, IP space, MTU, performance).</p>
   </div>
 
   <div class="warmup">
-    <span class="box-label">Warm-up · from earlier sessions</span>
-    <p>Two minutes, from memory, before you read on:</p>
+    <span class="box-label">Warm-up · from earlier steps</span>
+    <p>Two minutes, from memory, before you read on (Step 56, Overlay Networks: GRE &amp; VXLAN):</p>
     <div class="recall" data-key="0061-warmup-vxlan-port">
-      <p class="r-prompt">What destination port and protocol does VXLAN use to encapsulate Ethernet frames over an IP network?</p>
+      <p class="r-prompt">Which destination port and protocol does VXLAN use, and how many bytes does it add to each frame on an IPv4 underlay?</p>
       <div class="keypoints">
-        VXLAN encapsulates frames inside standard <strong>UDP datagrams on destination port 4789</strong>, adding 50 bytes of outer encapsulation overhead.
+        VXLAN wraps the inner Ethernet frame in a UDP datagram to destination port <strong>4789</strong> (IANA's port; Linux overlays such as Flannel and Cilium default to the kernel's 8472). Against the underlay's IP MTU, outer IPv4 (20) + UDP (8) + VXLAN (8) + the inner Ethernet header (14) cost <strong>50 bytes</strong>, so a 1500-byte underlay leaves 1450 bytes for the inner packet.
       </div>
     </div>
   </div>
 
-  <h2>Kubernetes implements zero networking code</h2>
-  <p class="lede">Kubernetes mandates the three golden rules of networking (Session 60), but the Kubernetes core codebase does not contain a single line of code that provisions IP addresses, configures bridges, or routes packets.<span class="sn"></span><span class="sidenote">CNCF Container Network Interface: <a href="https://github.com/containernetworking/cni">CNI Specification v1.0</a>.</span></p>
+  <h2>Kubernetes ships no Pod networking</h2>
+  <p class="lede">Step 79 listed the rules of the Kubernetes network model. Kubernetes itself does not wire Pods up: it delegates that to a plugin that follows the <strong class="term"><a href="../reference/glossary.html#cni">Container Network Interface (CNI)</a></strong> specification.<span class="sn"></span><span class="sidenote"><a href="https://www.cni.dev/docs/spec/">CNI Specification 1.1.0</a> (cni.dev).</span></p>
 
-  <p>Instead, Kubernetes defines an open specification called the <strong class="term">Container Network Interface (CNI)</strong>. When the <code>kubelet</code> creates a Pod, it simply executes an external CNI binary on the host (e.g. <code>calico</code>, <code>flannel</code>, or <code>aws-cni</code>) passing <code>ADD</code>, the network namespace path, and the container ID. The CNI plugin handles 100% of the network configuration.</p>
+  <p>The chain on a modern node (Kubernetes 1.24+, after dockershim's removal):</p>
+  <ol>
+    <li>The <code>kubelet</code> asks the <strong>container runtime</strong> (containerd or CRI-O) over the CRI to create the Pod sandbox.</li>
+    <li>The runtime creates the Pod's network namespace, reads the first config file in <code>/etc/cni/net.d/</code>, and <strong>executes the plugin binaries</strong> from <code>/opt/cni/bin/</code>, passing the verb (<code>ADD</code>), the container ID and the netns path in environment variables, and the JSON config on stdin.</li>
+    <li>The plugin creates the interface (often a veth pair), asks an IPAM plugin for an address, sets up routes, and prints the result (IP, gateway) as JSON. The runtime hands it back to the kubelet.</li>
+  </ol>
+  <p>CNI spec 1.1 defines six verbs: <code>ADD</code>, <code>DEL</code>, <code>CHECK</code>, <code>VERSION</code>, and two added in 1.1: <code>GC</code> (clean up leaked resources such as stale IP reservations) and <code>STATUS</code> (is the plugin ready to accept <code>ADD</code>s).</p>
 
-  <h2>The Great Divide: Overlay vs Native Routed CNI</h2>
-  <p>When Pod A on Worker Node 1 transmits a packet to Pod B on Worker Node 2, CNI plugins choose between two fundamentally distinct architectural models:</p>
+  <h2>The great divide: overlay vs native routing</h2>
+  <p>When Pod A on node 1 sends to Pod B on node 2, the plugin has two broad options:</p>
 
   <table class="session-table" style="margin: 1.2rem 0;">
     <thead>
-      <tr><th>Architectural Property</th><th>Overlay CNI (Flannel / Calico VXLAN)</th><th>Native Routed CNI (AWS VPC CNI / Calico BGP)</th></tr>
+      <tr><th>Property</th><th>Overlay (Flannel VXLAN, Calico VXLAN/IP-in-IP, Cilium tunnel)</th><th>Native routing (AWS VPC CNI, Calico BGP, Cilium native)</th></tr>
     </thead>
     <tbody>
-      <tr><td><strong>Encapsulation</strong></td><td>Wraps Pod packets in <strong>VXLAN (UDP 4789) or IP-in-IP</strong></td><td><strong>Zero encapsulation</strong> (raw IP packet on wire)</td></tr>
-      <tr><td><strong>Pod IP Routability</strong></td><td>Pod IPs are virtual overlay addresses; invisible to VPC</td><td>Pod IPs are <strong>real VPC subnet IPs</strong></td></tr>
-      <tr><td><strong>Performance</strong></td><td>Slight CPU overhead for encap/decap; MTU reduced by 50B</td><td><strong>100% line rate hardware speed</strong>; standard 1500 MTU</td></tr>
-      <tr><td><strong>Infrastructure Fit</strong></td><td>Runs on any cloud, on-prem, or bare metal out-of-the-box</td><td>Requires deep cloud integration or physical BGP switches</td></tr>
-      <tr><td><strong>IP Exhaustion Risk</strong></td><td>Zero risk: uses private overlay CIDRs (e.g. <code>10.244.0.0/16</code>)</td><td>High risk: large clusters burn hundreds of VPC subnet IPs</td></tr>
+      <tr><td><strong>Encapsulation</strong></td><td>Pod packet wrapped in VXLAN or IP-in-IP between nodes. Flannel and Cilium send VXLAN to UDP 8472, the Linux kernel default, not IANA's 4789 (Step 56)</td><td>None: the Pod's packet goes on the wire as is</td></tr>
+      <tr><td><strong>Who knows Pod IPs</strong></td><td>Only the nodes; the underlay sees node-to-node traffic</td><td>The underlay must route Pod IPs (cloud route tables, BGP, or Pod IPs taken from the VPC itself)</td></tr>
+      <tr><td><strong>Cost</strong></td><td>Encap/decap CPU and a smaller inner MTU (−50 bytes for VXLAN)</td><td>No encap overhead; the full underlay MTU is available</td></tr>
+      <tr><td><strong>Where it fits</strong></td><td>Anywhere, without touching the underlay</td><td>When you control the underlay (BGP to ToR switches) or the cloud provides it</td></tr>
+      <tr><td><strong>IP planning</strong></td><td>Pod range is private to the cluster, but must not overlap networks the Pods talk to</td><td>Pod IPs consume real VPC/DC address space</td></tr>
     </tbody>
   </table>
 
   <figure class="fullwidth" style="max-width:37rem">
-    <svg class="dia" viewBox="0 0 600 240" role="img" aria-label="Overlay CNI vs Native Routed CNI: Overlay wraps Pod packets in an outer UDP header. Native routed CNI puts Pod packets directly on the VPC wire.">
+    <svg class="dia" viewBox="0 0 600 240" role="img" aria-label="Overlay CNI vs native routed CNI: the overlay wraps the Pod packet in outer IP, UDP and VXLAN headers between nodes; native routing puts the Pod packet directly on the underlay.">
       <!-- Overlay Model -->
-      <text x="30" y="25" style="font-weight:700; font-size:11px">1. Overlay CNI (Flannel / Calico VXLAN):</text>
+      <text x="30" y="25" style="font-weight:700; font-size:11px">1. Overlay (VXLAN):</text>
       <rect class="box" x="30" y="35" width="100" height="40" rx="3"/><text x="80" y="55" text-anchor="middle" style="font-size:9px">Pod A (10.244.1.5)</text>
-      
+
       <line class="line" x1="130" y1="55" x2="190" y2="55" style="stroke-width:2; stroke:var(--accent);"/>
-      
+
       <!-- Packet on wire -->
       <rect x="190" y="35" width="220" height="40" rx="2" style="fill:var(--panel); stroke:var(--accent); stroke-width:1.5;"/>
       <rect x="195" y="42" width="65" height="26" rx="2" style="fill:var(--layer-link);"/><text x="227" y="58" text-anchor="middle" class="on-fill" style="font-size:8px">Outer IP/UDP</text>
-      <rect x="265" y="42" width="60" height="26" rx="2" style="fill:var(--accent);"/><text x="295" y="58" text-anchor="middle" class="on-fill" style="font-size:8px">VXLAN Hdr</text>
-      <rect x="330" y="42" width="75" height="26" rx="2" style="fill:var(--layer-network);"/><text x="367" y="58" text-anchor="middle" class="on-fill" style="font-size:8px">Inner Pod Pkt</text>
+      <rect x="265" y="42" width="60" height="26" rx="2" style="fill:var(--accent);"/><text x="295" y="58" text-anchor="middle" class="on-fill" style="font-size:8px">VXLAN hdr</text>
+      <rect x="330" y="42" width="75" height="26" rx="2" style="fill:var(--layer-network);"/><text x="367" y="58" text-anchor="middle" class="on-fill" style="font-size:8px">Inner Pod pkt</text>
 
       <line class="line" x1="410" y1="55" x2="470" y2="55" style="stroke-width:2; stroke:var(--accent);"/>
       <rect class="box" x="470" y="35" width="100" height="40" rx="3"/><text x="520" y="55" text-anchor="middle" style="font-size:9px">Pod B (10.244.2.8)</text>
 
       <!-- Native Routed Model -->
-      <text x="30" y="135" style="font-weight:700; font-size:11px">2. Native Routed CNI (AWS VPC CNI / Calico BGP):</text>
+      <text x="30" y="135" style="font-weight:700; font-size:11px">2. Native routing (VPC CNI / Calico BGP):</text>
       <rect class="box" x="30" y="150" width="100" height="40" rx="3"/><text x="80" y="170" text-anchor="middle" style="font-size:9px">Pod A (10.0.1.45)</text>
 
       <line class="line" x1="130" y1="170" x2="230" y2="170" style="stroke-width:2.5; stroke:var(--ok);"/>
 
       <!-- Packet on wire -->
       <rect x="230" y="150" width="140" height="40" rx="2" style="fill:var(--ok);"/>
-      <text x="300" y="170" text-anchor="middle" class="on-fill" style="font-weight:700; font-size:9px">Raw Pod IP Packet</text>
-      <text x="300" y="182" text-anchor="middle" class="on-fill" style="font-size:7px">Direct VPC Routable (No Encap)</text>
+      <text x="300" y="170" text-anchor="middle" class="on-fill" style="font-weight:700; font-size:9px">Pod IP packet</text>
+      <text x="300" y="182" text-anchor="middle" class="on-fill" style="font-size:7px">routed by the underlay, no encap</text>
 
       <line class="line" x1="370" y1="170" x2="470" y2="170" style="stroke-width:2.5; stroke:var(--ok);"/>
       <rect class="box" x="470" y="150" width="100" height="40" rx="3"/><text x="520" y="170" text-anchor="middle" style="font-size:9px">Pod B (10.0.2.89)</text>
     </svg>
-    <figcaption>Overlay vs Native CNI on the Wire: Overlay CNIs hide Pod traffic inside outer UDP tunnels; Native CNIs assign real VPC IPs to Pods for unencapsulated line-rate routing.</figcaption>
+    <figcaption>Overlay CNIs hide Pod traffic inside node-to-node UDP tunnels; native CNIs make the underlay route Pod IPs directly.</figcaption>
   </figure>
 
-  <h2>Deep Dive: AWS VPC CNI (Native Routing)</h2>
-  <p>In Amazon EKS, the default plugin is the <strong class="term">AWS VPC CNI</strong>:</p>
+  <h2>Deep dive: AWS VPC CNI (native IPs from the VPC)</h2>
+  <p>On Amazon EKS the default plugin is the <strong class="term">Amazon VPC CNI</strong>:</p>
   <ul>
-    <li>The plugin talks directly to the AWS EC2 API, attaching multiple secondary Elastic Network Interfaces (ENIs) to each worker node.</li>
-    <li>It allocates secondary private IP addresses from your VPC subnet (e.g. <code>10.0.1.45</code>) and assigns them directly to Pod <code>eth0</code> interfaces!</li>
-    <li><strong class="term">Benefits:</strong> Pods can communicate directly with Amazon RDS databases, on-premise servers over Direct Connect, or external services without any NAT Gateway or double-hop routing! Furthermore, AWS Security Groups can be attached directly to individual Pods.</li>
-    <li><strong class="term">The Tradeoff:</strong> A cluster with 500 Pods consumes 500 private IP addresses from your VPC CIDR. If your subnet is only a <code>/24</code>, your cluster will fail to launch new Pods due to IP address exhaustion!</li>
+    <li>It calls the EC2 API to attach extra ENIs to each node and gives each Pod a secondary private IP from the VPC subnet.</li>
+    <li><strong>Benefit:</strong> Pods are first-class VPC citizens: RDS, Direct Connect and peered VPCs reach them with no overlay, and security groups can be applied per Pod.</li>
+    <li><strong>The trade-off:</strong> IP consumption. Max Pods per node is limited by ENIs × IPs per ENI (an m5.large tops out at 29 Pods), and a busy cluster can drain a small subnet.</li>
+    <li><strong>Exhaustion fixes:</strong> <em>prefix delegation</em> (each ENI slot gets a /28 prefix instead of one IP), <em>custom networking</em> (Pods use subnets from a secondary VPC CIDR, often in 100.64.0.0/10), or an <em>IPv6</em> cluster.<span class="sn"></span><span class="sidenote">AWS: <a href="https://docs.aws.amazon.com/eks/latest/userguide/cni-increase-ip-addresses.html">Assign more IP addresses to EKS nodes with prefixes</a>.</span></li>
   </ul>
 
-  <h2>Deep Dive: Calico &amp; Enterprise BGP Peering</h2>
-  <p>In bare-metal data centers, <strong class="term">Project Calico</strong> implements high-performance native routing without cloud APIs:<span class="sn"></span><span class="sidenote">Project Calico Documentation: Calico BGP Peering and Network Architecture.</span></p>
+  <h2>Deep dive: Calico and BGP in your own data centre</h2>
+  <p>On bare metal, <strong class="term">Calico</strong> can route Pods natively with BGP:<span class="sn"></span><span class="sidenote">Calico docs: <a href="https://docs.tigera.io/calico/latest/networking/ipam/change-block-size">IPAM block size</a> (default /26 for IPv4).</span></p>
   <ul>
-    <li>Every Kubernetes worker node runs a lightweight BGP router daemon (BIRD).</li>
-    <li>The node peers with the data center Top-of-Rack (ToR) physical switches over BGP.</li>
-    <li>When a Pod is scheduled, the worker node advertises that Pod's IP (e.g. <code>192.168.10.5/32</code>) directly to the physical data center routers!</li>
-    <li>Packets route natively across the physical enterprise network at 100 Gbps wire speed with zero encapsulation.</li>
+    <li>Calico's IPAM hands each node <strong>blocks</strong> of Pod addresses, <strong>/26 (64 addresses) by default</strong>; a node gets more blocks as it needs them.</li>
+    <li>Each node runs a BGP speaker (BIRD) and peers with the other nodes or the top-of-rack switches (Steps 52–53, BGP).</li>
+    <li>Nodes advertise their <strong>/26 blocks</strong>, not one route per Pod. A /32 appears only for an address a node "borrowed" from another node's block.</li>
+    <li>Calico also offers VXLAN and IP-in-IP overlay modes for networks that won't learn Pod routes.</li>
+  </ul>
+
+  <h2>The 2027 landscape</h2>
+  <ul>
+    <li><strong>Cilium</strong> (eBPF; Step 83) is the dataplane behind GKE Dataplane V2 and Azure CNI Powered by Cilium, and a common self-managed choice.</li>
+    <li><strong>Multus</strong> is a "meta-plugin" that calls several CNIs so a Pod can have more than one interface (common in telecom).</li>
+    <li><strong>kindnet</strong>, kind's default, is deliberately simple: a <code>ptp</code> veth per Pod, <code>host-local</code> IPAM per node, and node routes. It even enforces NetworkPolicy now, but it is for test clusters.</li>
   </ul>
 
   <!-- Interactive Fill-In Drill -->
-  <h3>Practice: CNI Plugin Mechanics</h3>
+  <h3>Practice: CNI mechanics</h3>
   <div class="widget fill-in">
     <ol style="margin:.4rem 0; padding-left:1.3rem;">
       <li style="margin-bottom:.8rem;">
-        What open specification defines how container runtimes execute external networking plugins?<br>
-        Specification Acronym = <input class="blank" data-answer="CNI|Container Network Interface" size="6" aria-label="Specification">
+        Which CNI verb does the runtime send when a Pod sandbox is created?<br>
+        Verb = <input class="blank" data-answer="ADD|add|Add" size="6" aria-label="CNI verb">
       </li>
       <li style="margin-bottom:.8rem;">
-        In AWS VPC CNI, are Pod IP addresses virtual overlay addresses or real VPC subnet IPs?<br>
-        Pod IP Type = <input class="blank" data-answer="real VPC subnet IPs|real VPC IPs|VPC IPs|real" size="18" aria-label="IP Type">
+        With the AWS VPC CNI, are Pod IPs overlay addresses or real VPC subnet IPs? (one word: overlay or VPC)<br>
+        Answer = <input class="blank" data-answer="VPC|vpc|real VPC|real" size="10" aria-label="IP type">
       </li>
       <li>
-        What routing protocol does Project Calico use to advertise Pod /32 routes to physical data center switches?<br>
-        Protocol = <input class="blank" data-answer="BGP|bgp" size="5" aria-label="Protocol">
+        What prefix length are Calico's default IPv4 IPAM blocks, which nodes advertise over BGP?<br>
+        Block = /<input class="blank" data-answer="26" size="3" aria-label="Prefix length">
       </li>
     </ol>
   </div>
 </section>
 
 <section>
-  <h2>Hands-on: Inspecting CNI configuration on a node</h2>
-  <p>On macOS, spin up a local single-node Kubernetes cluster with <code>kind create cluster</code> (via Docker/OrbStack), then shell into the Linux worker node container with <code>docker exec -it kind-control-plane bash</code> for steps 1–2.</p>
+  <h2>Hands-on: read your cluster's CNI configuration and IPAM state</h2>
+  <div class="callout">
+    <span class="box-label">Lab status</span>
+    <p>Verified against docs 2026-12 (kind v0.33 source); not yet run on your Mac — tell your teacher if any step's output differs. Uses the <code>k8s-lab</code> cluster from Step 79; recreate it with <code>kind create cluster --config labs/k8s/kind-k8s-lab.yaml</code> if you deleted it.</p>
+  </div>
   <ol class="steps" data-key="0061-cni-cli">
-    <li>Inspect the CNI plugin configuration directory on a Kubernetes worker node:
-      <pre><code><span class="prompt">$ </span>ls -la /etc/cni/net.d/</code></pre>
-      Look for configuration files like <code>10-calico.conflist</code>, <code>10-flannel.conflist</code>, or <code>10-aws.conflist</code>.
+    <li>List the CNI config directory on a worker node:
+      <pre><code><span class="prompt">$ </span>docker exec k8s-lab-worker ls -l /etc/cni/net.d/</code></pre>
+      Expect <code>10-kindnet.conflist</code>. On other clusters you'd see files such as <code>10-calico.conflist</code> or <code>05-cilium.conflist</code> (you'll see that one in Step 83).
     </li>
-    <li>Read the JSON configuration of the active CNI plugin:
-      <pre><code><span class="prompt">$ </span>cat /etc/cni/net.d/*.conflist | head -n 25</code></pre>
-      Observe the <code>"cniVersion": "0.3.1"</code>, <code>"type": "calico"</code>, and IPAM (IP Address Management) CIDR blocks.
+    <li>Read it:
+      <pre><code><span class="prompt">$ </span>docker exec k8s-lab-worker cat /etc/cni/net.d/10-kindnet.conflist</code></pre>
+      Expect a plugin chain: <code>"type": "ptp"</code> (a veth pair plus host routes, no bridge) with <code>"ipam": {"type": "host-local", ...}</code> whose <code>ranges</code> hold this node's Pod /24, then <code>"type": "portmap"</code> for <code>hostPort</code>s. Note the <code>"cniVersion"</code> field.
     </li>
-    <li>Inspect Pod IP addresses across nodes in a live Kubernetes cluster:
-      <pre><code><span class="prompt">$ </span>kubectl get pods -o wide</code></pre>
-      Notice whether Pod IPs share the same subnet range as the worker node IPs (Native CNI) or live in a distinct <code>10.244.x.x</code> range (Overlay CNI)!
+    <li>See the binaries the runtime executes:
+      <pre><code><span class="prompt">$ </span>docker exec k8s-lab-worker ls /opt/cni/bin/</code></pre>
+      Expect <code>ptp</code>, <code>host-local</code>, <code>portmap</code> and <code>loopback</code> among others.
+    </li>
+    <li>Read the IPAM state: <code>host-local</code> records each reserved IP as a file named after the address:
+      <pre><code><span class="prompt">$ </span>docker exec k8s-lab-worker ls /run/cni-ipam-state/kindnet/</code></pre>
+      Expect one file per Pod IP on this node (such as <code>10.244.1.2</code>) plus <code>last_reserved_ip.0</code>. That file exists because <code>host-local</code> allocates round-robin: it starts at the address after the last one it reserved and wraps around, so a just-freed address isn't handed straight to the next Pod. The code practice below writes a simpler first-free allocator.
+    </li>
+    <li>Compare Pod and node addresses:
+      <pre><code><span class="prompt">$ </span>kubectl get pods -o wide
+<span class="prompt">$ </span>kubectl get nodes -o wide</code></pre>
+      Pod IPs (10.244.x.x) are not in the node network, yet Step 79 showed plain routes between nodes and no tunnel: kindnet does native routing over the flat Docker network. Keep the cluster for Step 81.
     </li>
   </ol>
 </section>
 
 <section>
-  <h2>Free Recall Practice</h2>
+  <h2>Free recall practice</h2>
   <div class="recall" data-key="0061-recall">
-    <p class="r-prompt">From memory: contrast the advantages and disadvantages of an Overlay CNI (Flannel/VXLAN) versus a Native Routed CNI (AWS VPC CNI).</p>
+    <p class="r-prompt">From memory: what happens between "Pod scheduled" and "Pod has an IP"? Then contrast an overlay CNI with a native-routed CNI (AWS VPC CNI, Calico BGP).</p>
     <div class="keypoints">
       <p><strong>Key points to compare against:</strong></p>
       <ul>
-        <li><strong>Overlay CNI:</strong> Wraps Pod packets in VXLAN/UDP or IP-in-IP tunnels. <em>Advantage:</em> Runs anywhere regardless of underlying network topology without burning host subnet IPs. <em>Disadvantage:</em> Incurs ~50 bytes of encapsulation overhead, requires MTU tuning, adds CPU latency, and hides Pod IPs from external firewalls.</li>
-        <li><strong>Native Routed CNI:</strong> Assigns real underlying subnet IPs directly to Pod ENIs. <em>Advantage:</em> Runs at raw 100% line rate with zero encapsulation overhead, integrates directly with cloud Security Groups, and allows direct on-prem connectivity without NAT. <em>Disadvantage:</em> Rapidly exhausts VPC subnet IP address space in large clusters.</li>
+        <li><strong>The chain:</strong> kubelet → CRI → container runtime (containerd/CRI-O) creates the netns and executes the CNI plugin from <code>/opt/cni/bin</code> with <code>ADD</code>, using the config in <code>/etc/cni/net.d</code>. The plugin creates the interface, calls IPAM, sets routes and returns the IP. Spec 1.1 adds <code>GC</code> and <code>STATUS</code>.</li>
+        <li><strong>Overlay:</strong> wraps Pod packets in VXLAN/IP-in-IP between nodes. Runs anywhere without touching the underlay. Costs: encap CPU, −50 bytes MTU for VXLAN, Pod IPs invisible to outside firewalls.</li>
+        <li><strong>Native:</strong> the underlay routes Pod IPs. AWS VPC CNI gives Pods real VPC IPs (no encap, per-Pod security groups, but IP exhaustion; fixes are prefix delegation, custom networking, IPv6). Calico BGP advertises per-node /26 blocks to peers or ToR switches.</li>
       </ul>
     </div>
   </div>
 </section>
 
 
-  <h2>Code Implementation: Java &amp; Kotlin</h2>
+  <h2>Code example: Java &amp; Kotlin</h2>
+  <p>Address planning arithmetic you'll do in design reviews: how a cluster range splits into node ranges or Calico blocks, and why EKS nodes run out of Pod IPs.</p>
   <div class="code-tabs">
     <div class="tab-buttons">
       <button type="button" class="tab-btn active" data-lang="java">Java 25</button>
@@ -171,40 +198,56 @@
         <span class="code-lang-label">Java 25</span>
         <button type="button" class="btn-copy" title="Copy code">Copy</button>
       </div>
-      <pre><code>// CNI Host-Local IPAM Allocator in Java
-import java.util.*;
+      <pre><code>// PodCidrMath.java · run: java PodCidrMath.java
+public class PodCidrMath {
+    static long count(int bigPrefix, int smallPrefix) { return 1L &lt;&lt; (smallPrefix - bigPrefix); }
+    static long size(int prefix) { return 1L &lt;&lt; (32 - prefix); }
 
-public class CniIpam {
-    public static Optional&lt;String&gt; allocate(String cidr, Set&lt;String&gt; used) {
-        var base = cidr.substring(0, cidr.lastIndexOf('.') + 1);
-        for (int i = 2; i &lt;= 254; i++) {
-            var ip = base + i;
-            if (!used.contains(ip)) return Optional.of(ip);
-        }
-        return Optional.empty();
+    public static void main(String[] args) {
+        System.out.printf("kindnet: 10.244.0.0/16 -&gt; %d node ranges of /24 (%d addresses each)%n",
+                count(16, 24), size(24));
+        System.out.printf("Calico : 10.244.0.0/16 -&gt; %d IPAM blocks of /26 (%d addresses each)%n",
+                count(16, 26), size(26));
+
+        int enis = 3, ipsPerEni = 10;                       // m5.large ENI limits (EC2 docs)
+        int secondaryIpMode = enis * (ipsPerEni - 1) + 2;   // EKS max-pods formula
+        int prefixModeIps = enis * (ipsPerEni - 1) * 16;    // each slot holds a /28 instead of one IP
+        System.out.printf("EKS m5.large: max %d Pods with secondary IPs; %d Pod IPs with /28 prefixes%n",
+                secondaryIpMode, prefixModeIps);
     }
-}</code></pre>
+}
+/* Output:
+kindnet: 10.244.0.0/16 -&gt; 256 node ranges of /24 (256 addresses each)
+Calico : 10.244.0.0/16 -&gt; 1024 IPAM blocks of /26 (64 addresses each)
+EKS m5.large: max 29 Pods with secondary IPs; 432 Pod IPs with /28 prefixes
+(EKS still caps max Pods per node, 110 by default.) */</code></pre>
     </div>
     <div class="tab-panel" data-lang="kotlin">
       <div class="code-block-header">
         <span class="code-lang-label">Kotlin</span>
         <button type="button" class="btn-copy" title="Copy code">Copy</button>
       </div>
-      <pre><code>// CNI Host-Local IPAM Allocator in Kotlin
-fun allocatePodIp(cidr: String, used: Set&lt;String&gt;): String? {
-    val base = cidr.substringBeforeLast(".") + "."
-    return (2..254).map { "$base$it" }.firstOrNull { it !in used }
+      <pre><code>// PodCidrMath.kt
+fun count(bigPrefix: Int, smallPrefix: Int): Long = 1L shl (smallPrefix - bigPrefix)
+fun size(prefix: Int): Long = 1L shl (32 - prefix)
+
+fun main() {
+    println("kindnet: 10.244.0.0/16 -&gt; ${count(16, 24)} node ranges of /24 (${size(24)} addresses each)")
+    println("Calico : 10.244.0.0/16 -&gt; ${count(16, 26)} IPAM blocks of /26 (${size(26)} addresses each)")
+    val enis = 3
+    val ipsPerEni = 10
+    println("EKS m5.large: max ${enis * (ipsPerEni - 1) + 2} Pods; ${enis * (ipsPerEni - 1) * 16} IPs with /28 prefixes")
 }</code></pre>
     </div>
   </div>
 
-  <h2>Interactive Code Practice: CNI IPAM Subnet IP Allocator & Reclaimer</h2>
+  <h2>Interactive Code Practice: CNI IPAM Subnet IP Allocator &amp; Reclaimer</h2>
   <div class="code-practice" data-key="0061-cni-ipam-allocator">
     <div class="practice-bar">
       <span class="practice-title">Interactive Code Practice · Java 25</span>
       <span class="runner-badge" title="Daemon connection status">checking runner…</span>
     </div>
-    <p class="practice-desc">Implement a Container Network Interface (CNI) host-local IPAM allocator. Given a node's podCIDR (e.g. '10.244.1.0/24') and a set of already allocated IP strings, allocate the next available sequential IP starting at .2 (.1 is the host bridge cbr0; .255 is broadcast). Return null if the subnet is exhausted.</p>
+    <p class="practice-desc">Implement a simplified Container Network Interface (CNI) IPAM allocator. Given a node's podCIDR (e.g. '10.244.1.0/24') and a set of already allocated IP strings, return the lowest free IP starting at .2 (.1 is the range gateway, which <code>ptp</code> puts on the host side of each Pod's veth; .255 is broadcast). Return null if the subnet is exhausted. Real <code>host-local</code> is round-robin from <code>last_reserved_ip</code> + 1 instead.</p>
     <div class="editor-shell">
       <textarea class="practice-editor" spellcheck="false" autocomplete="off" autocapitalize="off" rows="15">import java.util.*;
 
@@ -306,34 +349,44 @@ public class Solution {
   <h2>Check yourself</h2>
   <div class="quiz">
     <div class="q" data-answer="1">
-      <p class="q-prompt">What primary architectural risk must an engineer plan for when deploying the AWS VPC CNI?</p>
+      <p class="q-prompt">What capacity risk must you plan for when an EKS cluster uses the AWS VPC CNI?</p>
       <ol class="options">
-        <li data-why="Incorrect: AWS VPC CNI uses native ENI secondary IPs with zero VXLAN encapsulation overhead.">every Pod packet incurs 50 bytes of double VXLAN encapsulation overhead</li>
-        <li data-why="Correct! Because AWS VPC CNI assigns real private VPC IPs to every Pod, small subnets (e.g. /24) can quickly run out of IP addresses as Pods scale.">rapid exhaustion of private IPv4 address space within the VPC subnet</li>
-        <li data-why="Incorrect: Pods on AWS VPC CNI communicate natively across AZs inside the same VPC without needing a Transit Gateway.">Pods cannot communicate across Availability Zones without Transit Gateway</li>
-        <li data-why="Incorrect: Kubelet never deletes the host's root network namespace.">the kubelet will permanently delete the Linux root network namespace</li>
+        <li data-why="Incorrect: the VPC CNI gives Pods real VPC IPs, so there is no VXLAN header at all.">every Pod packet pays 50 bytes of VXLAN overhead</li>
+        <li data-why="Correct! Every Pod consumes a real IP from the VPC subnet, and per-node limits come from ENIs × IPs per ENI, so small subnets and small instances run out. Prefix delegation, custom networking or IPv6 are the fixes.">running out of VPC subnet IPs as Pods scale up</li>
+        <li data-why="Incorrect: Pods in one VPC reach each other across AZs through the VPC's own routing; no Transit Gateway is involved.">Pods in different AZs need a Transit Gateway</li>
+        <li data-why="Incorrect: the kubelet never deletes the node's root network namespace; that would cut the node off.">the kubelet deletes the node's root namespace</li>
       </ol>
-      <div class="q-explain">AWS VPC CNI assigns real VPC subnet IPs to each Pod, which can rapidly exhaust available IP addresses in small subnets.</div>
+      <div class="q-explain">The VPC CNI assigns real subnet IPs to Pods, so IP space, not CPU, is often the first limit.</div>
     </div>
     <div class="q" data-answer="0">
-      <p class="q-prompt">Why do overlay CNIs like Flannel require reducing the network MTU on container interfaces?</p>
+      <p class="q-prompt">Why does an overlay CNI using VXLAN lower the MTU on Pod interfaces?</p>
       <ol class="options">
-        <li data-why="Correct! VXLAN adds 50 bytes of outer headers; lowering Pod MTU (e.g. to 1450 on a 1500-byte underlay) ensures encapsulated packets do not exceed physical link MTU.">to make room for the 50-byte outer IP and VXLAN UDP encapsulation headers</li>
-        <li data-why="Incorrect: Linux handles 1500-byte and 9000-byte packets natively; the reduction leaves headroom for encapsulation.">because the Linux operating system kernel cannot process 1500-byte packets</li>
-        <li data-why="Incorrect: MTU sizing has nothing to do with JSON gzip compression.">to force the application to compress all JSON payloads with gzip</li>
-        <li data-why="Incorrect: Container veth interfaces operate in full-duplex virtual memory.">because Docker containers only support half-duplex Ethernet communication</li>
+        <li data-why="Correct! Outer IP (20), UDP (8), VXLAN (8) and the inner Ethernet header (14) add 50 bytes against the underlay's IP MTU; a 1450-byte Pod MTU on a 1500-byte underlay keeps encapsulated packets from exceeding it.">to leave room for 50 bytes of VXLAN overhead</li>
+        <li data-why="Incorrect: Linux handles 1500-byte and 9000-byte packets fine; the reduction is only headroom for encapsulation.">because Linux can't process 1500-byte packets</li>
+        <li data-why="Incorrect: MTU limits packet size on a link; it has nothing to do with HTTP compression.">to force applications to gzip their JSON payloads</li>
+        <li data-why="Incorrect: veth interfaces are virtual and have no duplex setting that would matter here.">because veth pairs only support half duplex</li>
       </ol>
-      <div class="q-explain">Overlay tunnels add 50 bytes of outer headers; setting Pod MTU to 1450 prevents packets exceeding the 1500-byte physical network limit.</div>
+      <div class="q-explain">VXLAN adds 50 bytes of headers; lowering the Pod MTU to 1450 keeps encapsulated packets within a 1500-byte underlay.</div>
     </div>
     <div class="q" data-answer="2">
-      <p class="q-prompt">How does Project Calico achieve unencapsulated native routing in on-premise enterprise data centers?</p>
+      <p class="q-prompt">With default settings, what does a Calico node advertise to its BGP peers so others can reach its Pods?</p>
       <ol class="options">
-        <li data-why="Incorrect: Calico uses routed L3 networking, never an unmanaged L2 hub.">it turns every worker node into an unmanaged 1980s Ethernet hub</li>
-        <li data-why="Incorrect: Sharing one host IP via port NAT violates the Kubernetes IP-per-Pod model.">it assigns one shared host IP to all Pods using source port NAT</li>
-        <li data-why="Correct! Calico runs a BGP speaker (BIRD) on each node to peer with Top-of-Rack switches, advertising Pod CIDRs directly into the physical L3 fabric with zero encapsulation.">it runs a BGP daemon on each node that peers with physical Top-of-Rack switches</li>
-        <li data-why="Incorrect: Calico never alters TCP sequence numbers.">it replaces all TCP sequence numbers with random cryptographic tokens</li>
+        <li data-why="Incorrect: Calico is a routed design; it doesn't extend one Layer 2 broadcast domain across nodes.">a VLAN trunk carrying every Pod's MAC address</li>
+        <li data-why="Incorrect: a /32 per Pod appears only for addresses borrowed from another node's block; the default is per-block routes.">a separate /32 host route for every single Pod</li>
+        <li data-why="Correct! Calico IPAM gives each node /26 blocks (64 addresses) and the node advertises those blocks over BGP, keeping routing tables small.">the /26 IPAM blocks assigned to that node</li>
+        <li data-why="Incorrect: that would be NAT, which the Kubernetes network model forbids between Pods.">its node IP, with Pods hidden behind port NAT</li>
       </ol>
-      <div class="q-explain">Calico runs BGP on each worker node to advertise Pod /32 routes directly into physical Top-of-Rack switches.</div>
+      <div class="q-explain">Calico advertises per-node /26 blocks by default; /32s show up only for borrowed addresses.</div>
+    </div>
+    <div class="q" data-answer="3">
+      <p class="q-prompt">On a Kubernetes 1.24+ node, which component executes the CNI plugin binary when a Pod is created?</p>
+      <ol class="options">
+        <li data-why="Incorrect: kube-proxy programs Service rules (Step 81); it isn't involved in giving a Pod its IP.">kube-proxy, when it syncs the Service rules</li>
+        <li data-why="Incorrect: the API server only stores the Pod object; it never runs anything on nodes.">the API server, when it stores the Pod object</li>
+        <li data-why="Incorrect: the kubelet used to call CNI through dockershim, which was removed in 1.24; now it asks the runtime over CRI.">the kubelet itself, through the dockershim</li>
+        <li data-why="Correct! The kubelet asks the runtime over CRI; containerd or CRI-O creates the netns and executes the plugin with the ADD verb.">the container runtime, such as containerd</li>
+      </ol>
+      <div class="q-explain">Since dockershim's removal, the CRI runtime (containerd or CRI-O) invokes the CNI plugin on the kubelet's behalf.</div>
     </div>
   </div>
 </section>
@@ -341,18 +394,18 @@ public class Solution {
 <section>
   <div class="source">
     <span class="box-label">Primary source</span>
-    <p><a href="https://github.com/containernetworking/cni/blob/spec-v1.0.0/SPEC.md">Container Network Interface (CNI) Specification v1.0.0</a>.</p>
-    <p>Engineering benchmark: <a href="https://docs.aws.amazon.com/eks/latest/userguide/pod-networking.html">Amazon EKS User Guide: Pod Networking (AWS VPC CNI)</a>.</p>
+    <p><a href="https://www.cni.dev/docs/spec/">Container Network Interface Specification 1.1.0</a> (sections 2 and 3 on verbs and execution).</p>
+    <p>Then: <a href="https://docs.aws.amazon.com/eks/latest/userguide/cni-increase-ip-addresses.html">Amazon EKS: prefix delegation</a> and <a href="https://docs.tigera.io/calico/latest/networking/ipam/change-block-size">Calico IPAM blocks</a>.</p>
   </div>
   <div class="ask">
     <span class="box-label">Ask your teacher</span>
-    <p>Anything unclear, or anything here you think is wrong: ask your teacher in chat. Bring your CNI configuration files or IP exhaustion calculations; I'll give you feedback on your reasoning.</p>
+    <p>Anything unclear, or anything here you think is wrong: ask your teacher in chat. Bring your <code>10-kindnet.conflist</code> or an IP-exhaustion calculation; I'll give you feedback on your reasoning.</p>
   </div>
 </section>
 
 <nav class="lesson-nav">
-  <a class="prev" href="0060-kubernetes-network-model.html"><small>&larr; Previous</small>0060 · Kubernetes Network Model: IP-per-Pod</a>
-  <a class="next" href="0062-kubernetes-services-and-kubeproxy.html"><small>Next &rarr;</small>0062 · Kubernetes Services &amp; kube-proxy</a>
+  <a class="prev" href="0060-kubernetes-network-model.html"><small>&larr; Previous</small>Step 79 · Kubernetes Network Model: IP-per-Pod</a>
+  <a class="next" href="0062-kubernetes-services-and-kubeproxy.html"><small>Next &rarr;</small>Step 81 · Kubernetes Services &amp; kube-proxy</a>
 </nav>
 
 </article>

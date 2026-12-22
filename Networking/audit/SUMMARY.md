@@ -82,3 +82,47 @@ The course skeleton is sound: the order respects prerequisites, the nav chain is
 - Possible new sessions: MPLS L3VPN/VRF/route policy; network design; Gateway API + NetworkPolicy; AI fabrics (RoCEv2/Ultra Ethernet); observability (Prometheus/Grafana, sFlow). Trim SDN/OpenFlow and GLBP.
 - `MISSION.md`: measurable milestones; certification map (CCNA 200-301 v2.0 live 2027-02-03 → ENCOR v1.2 → AWS ANS).
 - Smaller asset bugs: code-tabs localStorage outside `try`; dark-mode print colours; double-escaped titles in 0073–0089.
+
+## Overhaul status (updated 2026-12-21)
+
+| Area | Status |
+|---|---|
+| Steps 1–12 (0001–0012) | ✅ Fixed and verified |
+| Steps 13–24 (0013–0024) | ✅ Fixed and verified (DNSSEC/DoH/SVCB now taught in 0022; labs 0016/0017/0019 corrected) |
+| Steps 25–35 (0025–0035) | ✅ Fixed and verified (TLS now cites RFC 9846; hybrid PQ is RFC 10024) |
+| Steps 36–41 (0073, 0074, 0066–0069, Capstone 1) | ✅ Fixed and verified. Capstone 1 delivers proxy, /healthz and SIGTERM drain; reference server tested on JDK 25 |
+| Steps 42–43 (0075, 0076) + `labs/` infrastructure | ✅ Six shared Containerlab topologies (`routing`, `l2`, `bgp`, `evpn`, `wan`, `auto`) plus `cloud-replica` and `k8s`; `preflight.sh` |
+| Steps 44–51 (0036–0041, 0077, 0078) | ✅ Labs on `l2`/`routing`; 0039's lab bug fixed; BFD formula per RFC 5880 |
+| Steps 52–57 (0042–0044, ✦0090, 0047, 0079) | ✅ BGP/RPKI current to Dec 2026; new MPLS L3VPN/VRF session with VRF-lite fallback |
+| Steps 58–64 (0045, 0046, 0089, 0048, ✦0091, 0049, ✦0092) | ✅ strongSwan + WireGuard, Suricata, tc/FQ-CoDel; new AI-fabric and observability sessions |
+| Steps 65–69 (0080, 0088, 0081, ✦0093, 0050) | ✅ FreeRADIUS, Wi-Fi 7, FRR PIM; new network-design session; 0050 rebuilt as an interleaved review |
+| Steps 70–85 (cloud, Kubernetes, ✦0094) | ✅ netns/Containerlab cloud replicas; kind-based Kubernetes labs; new Gateway API + NetworkPolicy session |
+| Steps 86–89, 92 (0082–0086) | ✅ Real ncclient/gnmic, Netmiko/NAPALM/Nornir, Ansible and `tofu test` runs against SR Linux |
+| Steps 90, 91, 93, 94 (autopsies, Capstone 2, final exam) | ✅ Primary-sourced autopsies with lab reproductions; Capstone 2 runnable (20 acceptance checks, chaos tests, runbook); cumulative final mapped to CCNA v2.0 and the mission |
+| CCNA v2.0 §5.1–5.2 (agentic/generative AI) | ✅ Taught in Step 92 §6 |
+| Reference library | ✅ Glossary 444 terms; cloud-and-k8s and netdevops sheets updated; lab READMEs match step folders |
+| `index.html`, `CURRICULUM.md` | ✅ 94 steps with titles and descriptions; `CURRICULUM.md` rewritten as the step map |
+| `MISSION.md`, `NOTES.md`, `RESOURCES.md` (AI/ML gap filled), learning record 0009 | ✅ |
+| Quiz answer positions | ✅ Checked: 518 questions, A 130 / B 138 / C 136 / D 114; correct option never clearly the longest; no lesson has 3 in a row or >50% in one slot |
+| Navigation | ✅ Regenerated; all 94 prev/next links and title Step numbers verified |
+| Kotlin compile-checks | ⏭ Skipped by learner choice (no `kotlinc`); Java examples all run on JDK 25 |
+| Containerlab labs | ⚠ Doc-verified only; first real run happens when the learner installs OrbStack at Step 42 |
+
+## Independent review of Part 2 (2026-12-22)
+Seven fresh reviewers read Steps 42–94 without seeing the earlier audit. Reports are `audit/review2-steps-*.md`; brief is `REVIEW2-BRIEF.md`.
+
+| | P1 | P2 | P3 | Outcome |
+|---|---|---|---|---|
+| Findings | 9 | 26 | 73 | All fixed or mitigated by five fixers (brief: `FIX2-BRIEF.md`). None rejected; a few were partly right and fixed in part. |
+
+- **Main fault classes:**
+  - permissive graded tests: about 20 labs strengthened, and each was mutation-checked so that plausible wrong solutions now fail;
+  - lab steps whose real behaviour differed from the docs-based expectation (FRR role reset, strongSwan `keyingtries`, FreeRADIUS 3.0 vs 3.2, kube-proxy nftables reject, SR Linux NETCONF);
+  - one wrong quiz key (0057) and one impossible exercise (0052).
+- **Facts held up:** dates, versions, RFCs, outage timelines, cloud quotas and CCNA v2.0 badges mostly matched primary sources.
+- **After the fixes, all checks pass:**
+  - 94/94 labs pass, and every starter fails;
+  - the audit is clean (518 quiz questions; the correct option is never clearly the longest);
+  - 0 broken links or anchors; navigation is in order;
+  - every lab `.sh` passes `bash -n`, and every lab `.py`/`.yml` parses.
+- **Still open:** the items marked "uncertain" in each fix report can only be settled by a real run. The lessons now give the expected alternative output for each.

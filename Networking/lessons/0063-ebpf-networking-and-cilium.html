@@ -3,181 +3,202 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>63 · eBPF Modern Networking &amp; Cilium</title>
+<title>Step 83 · eBPF Modern Networking &amp; Cilium</title>
 <link rel="stylesheet" href="../assets/course.css">
 </head>
 <body>
 <article class="page">
 
 <header>
-  <p class="crumbs"><a href="../index.html">Networking</a> · Part 5 — Track C: Cloud &amp; Infra · Session 63</p>
-  <h1>eBPF Modern Networking: Bypassing iptables with Cilium</h1>
-  <p class="subtitle">Kernel sandboxing, XDP line-rate processing, socket-layer short-circuiting, and replacing kube-proxy</p>
-  <div class="meta"><span>~25 minutes</span><span>Tools: <code>bpftool</code> &amp; Cilium CLI</span><span class="badge interview">★ interview</span><span class="badge prod">⚡ modern</span></div>
+  <p class="crumbs"><a href="../index.html">Networking</a> · Part 2 — Senior Network Engineer · Step 83</p>
+  <h1>eBPF Networking: How Cilium Replaces kube-proxy</h1>
+  <p class="subtitle">Verified programs in kernel hooks, XDP and tc, eBPF maps, socket-LB at connect() time, netkit and BIG TCP, and seeing it all with cilium-dbg, bpftool and Hubble</p>
+  <div class="meta"><span>~120 min</span><span>Tools: kind + Cilium, <code>cilium-dbg</code>, <code>bpftool</code>, Hubble</span><span class="badge interview">★ interview</span><span class="badge prod">⚡ production</span></div>
 </header>
 
 <section>
   <div class="win">
     <span class="box-label">Your win today</span>
-    <p>You'll understand the most important paradigm shift in Linux networking in twenty years: how extended Berkeley Packet Filter (eBPF) allows safe, sandboxed programs to execute inside the kernel, how Cilium completely eliminates kube-proxy and iptables, and how socket-level short-circuiting doubles container throughput.</p>
+    <p>You'll explain where eBPF programs run in the Linux network path, show on your own cluster that Services work with no kube-proxy and no <code>KUBE-SVC</code> rules, find the <code>connect()</code> hook that does the load balancing, and read live flows with Hubble.</p>
   </div>
 
   <div class="warmup">
-    <span class="box-label">Warm-up · from earlier sessions</span>
-    <p>Two minutes, from memory, before you read on:</p>
+    <span class="box-label">Warm-up · from earlier steps</span>
+    <p>Two minutes, from memory, before you read on (Step 81, Services &amp; kube-proxy):</p>
     <div class="recall" data-key="0063-warmup-iptables-limit">
-      <p class="r-prompt">Why does iptables suffer severe performance degradation in massive Kubernetes clusters?</p>
+      <p class="r-prompt">Where does iptables-mode kube-proxy struggle in very large clusters, and which packets of a connection actually walk its NAT rules?</p>
       <div class="keypoints">
-        iptables evaluates packet rules sequentially in <var>O</var>(<var>N</var>) time. When thousands of services generate tens of thousands of sequential rules, packet evaluation latency spikes and updating rules locks the kernel.
+        Only the first packet of each connection walks the NAT rules (conntrack handles the rest), but that walk is a chain with a rule per Service, O(<var>N</var>), and rewriting large rule sets on every change is slow. nftables mode fixes the lookup with verdict maps; eBPF-based Service handling goes further.
       </div>
     </div>
   </div>
 
-  <h2>The 25-year-old Linux kernel bottleneck</h2>
-  <p class="lede">For a quarter of a century, the Linux networking stack followed an immutable path: when a packet hits a network interface, the kernel allocates a heavy data structure (<code>sk_buff</code>), passes it through device drivers, pushes it through Netfilter (iptables), processes TCP checksums, and delivers it to user-space sockets.<span class="sn"></span><span class="sidenote">See <a href="https://cilium.io/">Cilium Documentation</a>: Why eBPF is Replacing iptables in Kubernetes.</span></p>
+  <h2>Why programmable kernels?</h2>
+  <p class="lede">For decades, changing how Linux handles packets meant either living with the fixed paths (netfilter, routing, the socket layer) or writing a kernel module, where one bad pointer could crash the machine.<span class="sn"></span><span class="sidenote"><a href="https://ebpf.io/what-is-ebpf/">ebpf.io: What is eBPF?</a></span></p>
 
-  <p>In a modern Kubernetes node hosting 100 containers, two Pods talking to each other on the <em>exact same physical node</em> traverse this full TCP/IP stack twice (Pod A &rarr; veth &rarr; host Netfilter &rarr; veth &rarr; Pod B), burning massive CPU cycles in redundant serialization, routing lookups, and memory copies. <strong class="term">eBPF</strong> obliterates this overhead.</p>
+  <p>Kubernetes made this painful: every node carries hundreds of Pods, Services and policies that change every second, and Step 81 showed the cost of expressing all of that as netfilter rules. <strong class="term"><a href="../reference/glossary.html#ebpf">eBPF</a></strong> lets you load small, verified programs into hooks the kernel already has, and change them at runtime.</p>
 
-  <h2>What is eBPF? (The Kernel Sandbox)</h2>
-  <p><strong class="term">eBPF (extended Berkeley Packet Filter)</strong> is a revolutionary technology built directly into the modern Linux kernel (4.19+ and 5.x+). It allows engineers to run custom, sandboxed bytecode inside the Linux kernel <em>without modifying the kernel source code or loading risky kernel modules!</em></p>
+  <h2>What is eBPF?</h2>
+  <p>eBPF is an in-kernel virtual machine. A user-space agent (here, the Cilium agent on each node) compiles programs to eBPF bytecode, loads them through the <code>bpf()</code> system call, and attaches them to hooks. Programs share state with each other and with user space through <strong class="term">eBPF maps</strong>: kernel hash tables, arrays and LRU tables. Cilium requires a <strong>Linux kernel 5.10 or newer</strong>; some features need more (below).</p>
 
   <figure class="fullwidth" style="max-width:37rem">
-    <svg class="dia" viewBox="0 0 600 230" role="img" aria-label="eBPF Architecture: User-space program compiles to eBPF bytecode. In-kernel Verifier guarantees safety. JIT compiler produces native machine code executed at XDP and socket hooks.">
+    <svg class="dia" viewBox="0 0 600 230" role="img" aria-label="eBPF architecture: the Cilium agent in user space loads bytecode; the in-kernel verifier checks it, the JIT compiles it to native code, and it runs at XDP, tc and socket hooks, sharing state through eBPF maps.">
       <!-- User Space -->
       <rect x="20" y="30" width="160" height="160" rx="4" style="fill:var(--panel); stroke:var(--rule);"/>
-      <text x="100" y="55" text-anchor="middle" style="font-weight:700">User Space</text>
-      <rect x="35" y="80" width="130" height="35" rx="2" style="fill:var(--layer-app);"/><text x="100" y="102" text-anchor="middle" class="on-fill" style="font-size:9px">Cilium Control Agent</text>
-      <rect x="35" y="130" width="130" height="35" rx="2" style="fill:var(--ok);"/><text x="100" y="152" text-anchor="middle" class="on-fill" style="font-size:9px">eBPF C Bytecode</text>
+      <text x="100" y="55" text-anchor="middle" style="font-weight:700">User space</text>
+      <rect x="35" y="80" width="130" height="35" rx="2" style="fill:var(--layer-app);"/><text x="100" y="102" text-anchor="middle" class="on-fill" style="font-size:9px">Cilium agent</text>
+      <rect x="35" y="130" width="130" height="35" rx="2" style="fill:var(--ok);"/><text x="100" y="152" text-anchor="middle" class="on-fill" style="font-size:9px">eBPF bytecode + maps</text>
 
       <!-- Kernel Space -->
       <rect x="220" y="30" width="360" height="160" rx="4" style="fill:var(--panel); stroke:var(--accent); stroke-width:1.5;"/>
-      <text x="400" y="55" text-anchor="middle" style="font-weight:700; fill:var(--accent)">Linux Kernel Space</text>
+      <text x="400" y="55" text-anchor="middle" style="font-weight:700; fill:var(--accent)">Linux kernel</text>
 
       <!-- Verifier -->
       <rect x="240" y="75" width="140" height="40" rx="3" style="fill:var(--bg); stroke:var(--accent);"/>
-      <text x="310" y="95" text-anchor="middle" style="font-weight:700; font-size:10px; fill:var(--accent)">In-Kernel Verifier</text>
-      <text x="310" y="107" text-anchor="middle" class="muted" style="font-size:7px">Guarantees safety &amp; no panics</text>
+      <text x="310" y="95" text-anchor="middle" style="font-weight:700; font-size:10px; fill:var(--accent)">Verifier</text>
+      <text x="310" y="107" text-anchor="middle" class="muted" style="font-size:7px">bounds, termination, safe helpers</text>
 
       <!-- JIT Engine -->
       <line class="line" x1="165" y1="147" x2="240" y2="95" style="stroke-width:2; stroke:var(--ok);"/>
       <line class="line" x1="380" y1="95" x2="420" y2="95" style="stroke-width:2; stroke:var(--ok);"/>
 
       <rect x="420" y="75" width="140" height="40" rx="3" style="fill:var(--ok);"/>
-      <text x="490" y="95" text-anchor="middle" class="on-fill" style="font-weight:700; font-size:10px">JIT Compiler</text>
-      <text x="490" y="107" text-anchor="middle" class="on-fill" style="font-size:7px">Native CPU Assembly</text>
+      <text x="490" y="95" text-anchor="middle" class="on-fill" style="font-weight:700; font-size:10px">JIT compiler</text>
+      <text x="490" y="107" text-anchor="middle" class="on-fill" style="font-size:7px">native machine code</text>
 
       <!-- Hooks -->
       <rect x="240" y="135" width="320" height="40" rx="3" style="fill:var(--bg); stroke:var(--rule);"/>
-      <text x="400" y="152" text-anchor="middle" style="font-size:9px; font-weight:600">Attached Hooks: XDP (NIC Driver) &amp; Socket Layers (sock_ops)</text>
-      <text x="400" y="166" text-anchor="middle" class="muted" style="font-size:8px">Runs at line rate in nanoseconds!</text>
+      <text x="400" y="152" text-anchor="middle" style="font-size:9px; font-weight:600">Hooks: XDP (driver) · tc (ingress/egress) · cgroup socket (connect, sendmsg)</text>
+      <text x="400" y="166" text-anchor="middle" class="muted" style="font-size:8px">programs share state through eBPF maps</text>
     </svg>
-    <figcaption>eBPF Architecture: Verified bytecode executes inside kernel event hooks at bare-metal line rate without kernel panic risk.</figcaption>
+    <figcaption>eBPF: the agent loads bytecode, the verifier checks it, the JIT compiles it, and it runs at kernel hooks, sharing state through maps.</figcaption>
   </figure>
 
-  <h3>The In-Kernel Verifier: Zero Crashes</h3>
-  <p>In traditional Linux, loading a custom kernel module (.ko) risked crashing the entire server with a kernel panic if a pointer was null. eBPF solves this via the <strong class="term">In-Kernel Verifier</strong>:</p>
+  <h3>The verifier</h3>
+  <p>Before a program is attached, the <strong class="term">in-kernel verifier</strong> walks every possible path. It rejects programs that could read out-of-bounds memory, dereference unchecked pointers, call helpers they aren't allowed to, or fail to terminate (loops must be bounded). Then a JIT compiler turns the bytecode into native instructions. This makes eBPF far safer than a kernel module, though not magic: verifier bugs have been found and fixed over the years.</p>
+
+  <h3>The hooks Cilium uses</h3>
   <ul>
-    <li>Before bytecode executes, the verifier analyzes all possible code paths.</li>
-    <li>It proves that the program <em>never accesses uninitialized memory</em>, <em>never dereferences a null pointer</em>, and <em>guarantees termination</em> (bounded loops).</li>
-    <li>Once verified, a Just-In-Time (JIT) compiler compiles the bytecode into native machine instructions executing at hardware line rate!</li>
+    <li><strong class="term"><a href="../reference/glossary.html#xdp">XDP</a></strong> (eXpress Data Path): runs in the NIC driver before the kernel allocates an <code>sk_buff</code>. Ideal for dropping floods or load-balancing NodePort traffic at very high packet rates; needs driver support.</li>
+    <li><strong class="term">tc</strong> (traffic control) ingress/egress: runs on every interface, including each Pod's host-side device. Cilium does routing, policy and NAT here.</li>
+    <li><strong class="term">cgroup socket hooks</strong> (<code>connect</code>, <code>sendmsg</code>, <code>recvmsg</code>): run when a process makes a socket call. This is where <em>socket-LB</em> lives.</li>
   </ul>
 
-  <h2>How Cilium Replaces kube-proxy</h2>
-  <p><strong class="term">Cilium</strong> is the flagship eBPF-powered CNI for Kubernetes. It runs in <strong class="term">kube-proxy-replacement mode</strong>, completely deleting every iptables rule from your cluster:<span class="sn"></span><span class="sidenote">See Cilium Docs: Kubernetes Without kube-proxy.</span></p>
-
+  <h2>How Cilium replaces kube-proxy</h2>
+  <p>With <code>kubeProxyReplacement=true</code> (your Step 82 cluster), there is no kube-proxy at all and Cilium implements ClusterIP, NodePort, LoadBalancer, externalIPs and hostPort itself:<span class="sn"></span><span class="sidenote">Cilium docs: <a href="https://docs.cilium.io/en/stable/network/kubernetes/kubeproxy-free/">Kubernetes Without kube-proxy</a>.</span></p>
   <ol>
-    <li><strong class="term">eBPF Maps (<var>O</var>(1) Hash Tables):</strong> Instead of 100,000 sequential iptables rules, Cilium maintains shared memory hash tables (eBPF maps) inside the kernel. Service lookups are resolved in constant <var>O</var>(1) time regardless of cluster size!</li>
-    <li><strong class="term">XDP (eXpress Data Path):</strong> Cilium can attach eBPF programs directly to the physical network card driver (XDP hook). Dropping malicious DDoS packets or load-balancing NodePort traffic occurs <em>before the Linux kernel even allocates a single byte of memory!</em></li>
+    <li><strong class="term">Service maps:</strong> Service frontends (VIP, port, protocol) and their backends live in eBPF hash maps that the agent updates incrementally from EndpointSlices. A lookup costs the same with 10 Services or 10,000.</li>
+    <li><strong class="term">Socket-LB:</strong> when a Pod calls <code>connect()</code> (or <code>sendmsg()</code> for UDP) to a ClusterIP, a cgroup eBPF program picks a backend and rewrites the socket's destination <em>before any packet exists</em>. The application still thinks it's talking to the Service IP, but every packet goes straight to the Pod IP: no per-packet DNAT and no NAT conntrack entry for the Service hop.</li>
+    <li><strong class="term">tc/XDP for traffic from outside:</strong> NodePort and LoadBalancer traffic arriving on a node is translated at tc (or XDP, if the NIC driver supports it), optionally with direct server return so replies skip the extra hop.</li>
   </ol>
 
-  <h2>Socket-Level Short-Circuiting (The veth Bypass)</h2>
-  <p>Cilium's greatest performance innovation is <strong class="term">Socket-Level Short-Circuiting</strong> using eBPF <code>sock_ops</code>:</p>
+  <h2>Performance features in 2027</h2>
+  <p>You may read older posts claiming Cilium "short-circuits sockets with <code>sock_ops</code>". That experimental sockops acceleration was deprecated in Cilium 1.13 and <strong>removed in 1.14</strong>. The current features are:</p>
+  <table class="session-table" style="margin: 1.2rem 0;">
+    <thead><tr><th>Feature</th><th>What it does</th><th>Kernel</th></tr></thead>
+    <tbody>
+      <tr><td>Socket-LB</td><td>Service translation at <code>connect()</code>/<code>sendmsg()</code>; no per-packet NAT</td><td>5.10+ baseline</td></tr>
+      <tr><td><strong>netkit</strong></td><td>A replacement for the veth pair whose eBPF program runs as part of the device, removing most of the extra cost of a Pod's network namespace</td><td>6.8+</td></tr>
+      <tr><td><strong>BIG TCP</strong></td><td>Lets GSO/GRO build much larger aggregated packets than 64 KB, so the stack handles fewer, bigger units at high throughput</td><td>IPv6 5.19+, IPv4 6.3+</td></tr>
+      <tr><td>Bandwidth Manager</td><td>Per-Pod egress rate limits with earliest-departure-time pacing (optionally BBR) instead of tc token buckets</td><td>5.10+</td></tr>
+      <tr><td>WireGuard encryption</td><td>Transparent node-to-node encryption of Pod traffic (Helm values <code>encryption.enabled=true</code>, <code>encryption.type=wireguard</code>)</td><td>5.6+</td></tr>
+    </tbody>
+  </table>
+  <p>"No kube-proxy" doesn't mean "no iptables anywhere": depending on settings Cilium may still install a few rules (for example for masquerading). What's gone is the per-Service rule list.<span class="sn"></span><span class="sidenote">Kernel minimums: <a href="https://docs.cilium.io/en/stable/operations/system_requirements/">Cilium system requirements</a>.</span></p>
 
-  <figure class="fullwidth" style="max-width:37rem">
-    <svg class="dia" viewBox="0 0 600 210" role="img" aria-label="Socket-Level Short-Circuiting: Cilium bypasses veth pairs and TCP/IP stack, streaming data directly between container socket buffers.">
-      <!-- Traditional Slow Path -->
-      <text x="30" y="25" style="font-weight:700; font-size:10px">Traditional Linux Path (Double TCP Stack + iptables):</text>
-      <rect class="box" x="30" y="35" width="100" height="30" rx="2"/><text x="80" y="54" text-anchor="middle" style="font-size:9px">Pod A Socket</text>
-      <line class="line" x1="130" y1="50" x2="180" y2="50" style="stroke:var(--rule);"/>
-      <rect class="box" x="180" y="35" width="90" height="30" rx="2"/><text x="225" y="54" text-anchor="middle" style="font-size:8px">veth A &rarr; host</text>
-      <line class="line" x1="270" y1="50" x2="320" y2="50" style="stroke:var(--rule);"/>
-      <rect class="box" x="320" y="35" width="90" height="30" rx="2"/><text x="365" y="54" text-anchor="middle" style="font-size:8px">iptables NAT</text>
-      <line class="line" x1="410" y1="50" x2="460" y2="50" style="stroke:var(--rule);"/>
-      <rect class="box" x="460" y="35" width="100" height="30" rx="2"/><text x="510" y="54" text-anchor="middle" style="font-size:9px">Pod B Socket</text>
-
-      <!-- Cilium eBPF Short-Circuit -->
-      <text x="30" y="115" style="font-weight:700; font-size:10px; fill:var(--ok)">Cilium eBPF Socket Bypass (Zero-Copy Memory Stream):</text>
-      <rect class="box" x="80" y="130" width="130" height="45" rx="3" style="stroke:var(--ok); stroke-width:1.5;"/><text x="145" y="157" text-anchor="middle" style="font-weight:600; font-size:10px">Pod A Socket</text>
-      
-      <!-- Direct Bypass Arrow -->
-      <path d="M 210,152 L 370,152" fill="none" stroke="var(--ok)" stroke-width="3"/>
-      <polygon points="370,152 360,147 360,157" fill="var(--ok)"/>
-      <text x="290" y="142" text-anchor="middle" style="font-size:9px; font-weight:700; fill:var(--ok)">sock_ops Fast-Path</text>
-      <text x="290" y="172" text-anchor="middle" class="muted" style="font-size:8px">Bypasses veth pairs, Netfilter &amp; IP stack entirely!</text>
-
-      <rect class="box" x="370" y="130" width="130" height="45" rx="3" style="stroke:var(--ok); stroke-width:1.5;"/><text x="435" y="157" text-anchor="middle" style="font-weight:600; font-size:10px">Pod B Socket</text>
-    </svg>
-    <figcaption>Cilium Socket Short-Circuiting: eBPF recognizes when two local Pods communicate, streaming data directly between socket buffers and cutting CPU latency in half.</figcaption>
-  </figure>
-
-  <p>When Pod A establishes a TCP connection to Pod B on the same node, Cilium attaches an eBPF program directly to the socket layer (<code>sock_ops</code>). When Pod A calls <code>write()</code> on its socket, eBPF intercepts the data bytes and deposits them <strong>directly into Pod B's socket receive buffer!</strong></p>
-  <p>It completely bypasses the veth pairs, drops, and IP stack traversals. This doubles local pod-to-pod throughput and cuts packet latency by 50%.</p>
+  <h3>Hubble: seeing the dataplane</h3>
+  <p>Because every packet decision happens in Cilium's eBPF programs, Cilium can report them. <strong class="term">Hubble</strong> streams those flow events (source and destination identity, L4 ports, and verdicts like <code>FORWARDED</code> or <code>DROPPED (Policy denied)</code>) per node, and Hubble Relay aggregates the cluster. You used it in Step 82 to watch NetworkPolicy drops.</p>
 
   <!-- Interactive Fill-In Drill -->
-  <h3>Practice: eBPF Mechanics</h3>
+  <h3>Practice: eBPF mechanics</h3>
   <div class="widget fill-in">
     <ol style="margin:.4rem 0; padding-left:1.3rem;">
       <li style="margin-bottom:.8rem;">
-        What in-kernel safety component statically verifies that eBPF bytecode will never crash or hang the operating system?<br>
-        Safety Component = In-Kernel <input class="blank" data-answer="Verifier|verifier" size="10" aria-label="Component">
+        Which in-kernel component checks every eBPF program's paths before it may run?<br>
+        In-kernel <input class="blank" data-answer="verifier|Verifier" size="10" aria-label="Component">
       </li>
       <li style="margin-bottom:.8rem;">
-        What high-performance hook allows eBPF to process or drop packets directly inside the network card driver?<br>
-        Hook Acronym = <input class="blank" data-answer="XDP" size="5" aria-label="Hook">
+        Which hook runs eBPF in the NIC driver, before an <code>sk_buff</code> is allocated?<br>
+        Hook = <input class="blank" data-answer="XDP|xdp" size="5" aria-label="Hook">
       </li>
       <li>
-        What flagship eBPF-based CNI replaces kube-proxy and iptables in modern Kubernetes clusters?<br>
-        CNI Name = <input class="blank" data-answer="Cilium|cilium" size="8" aria-label="CNI Name">
+        Which CLI inside the Cilium agent Pod lists its Service table (it was renamed from <code>cilium</code>)?<br>
+        CLI = <input class="blank" data-answer="cilium-dbg" size="10" aria-label="CLI name">
       </li>
     </ol>
   </div>
 </section>
 
 <section>
-  <h2>Hands-on: Inspecting active eBPF programs with bpftool</h2>
-  <p>eBPF executes inside the Linux kernel (not macOS Darwin/XNU). On macOS, inspect the Linux VM kernel powering Docker/OrbStack/Lima with: <code>docker run --rm -it --privileged --pid=host ubuntu bash -c "apt-get update &amp;&amp; apt-get install -y linux-tools-generic bpftool || true; bash"</code> (or inside a Cilium-enabled <code>kind</code> cluster node container).</p>
+  <h2>Hands-on: prove there is no kube-proxy, and find the eBPF doing its job</h2>
+  <div class="callout">
+    <span class="box-label">Lab status</span>
+    <p>Verified against docs 2026-12 (Cilium 1.20.6); not yet run on your Mac — tell your teacher if any step's output differs. Uses the <code>cilium-lab</code> cluster from Step 82 (with the <code>shop</code> namespace). If you deleted it, redo Step 82's lab steps 1–4.</p>
+  </div>
   <ol class="steps" data-key="0063-ebpf-cli">
-    <li>List all active eBPF programs currently running in the Linux kernel:
-      <pre><code><span class="prompt">$ </span>sudo bpftool prog show</code></pre>
-      Look for program types: <code>type cgroup_skb</code>, <code>type sched_cls</code>, or <code>type xdp</code>!
+    <li>Check the kernel your clusters run on (OrbStack's Linux VM) against Cilium's needs:
+      <pre><code><span class="prompt">$ </span>docker run --rm alpine uname -r</code></pre>
+      Expect a 6.x kernel: well above the 5.10 minimum, and 6.8+ means netkit is available.
     </li>
-    <li>Inspect the in-kernel eBPF maps storing load balancing data:
-      <pre><code><span class="prompt">$ </span>sudo bpftool map list</code></pre>
-      Observe the hash table maps (<code>type hash</code>) that replace sequential iptables rules.
+    <li>Confirm there is no kube-proxy, and that Cilium has taken over:
+      <pre><code><span class="prompt">$ </span>kubectl -n kube-system get ds kube-proxy
+<span class="prompt">$ </span>kubectl -n kube-system exec ds/cilium -- cilium-dbg status | grep KubeProxyReplacement
+<span class="prompt">$ </span>kubectl -n kube-system exec ds/cilium -- cilium-dbg status --verbose | grep -A12 'KubeProxyReplacement Details'</code></pre>
+      Expect <code>NotFound</code> for kube-proxy, <code>KubeProxyReplacement: True</code>, and in the details a <code>Socket LB: Enabled</code> line.
     </li>
-    <li>View live Cilium service endpoints using the Cilium CLI:
-      <pre><code><span class="prompt">$ </span>cilium service list</code></pre>
-      Notice the <var>O</var>(1) mapping of frontend virtual IPs directly to backend Pod endpoints.
+    <li>Read Cilium's Service table and the eBPF map behind it:
+      <pre><code><span class="prompt">$ </span>kubectl -n shop get svc
+<span class="prompt">$ </span>kubectl -n kube-system exec ds/cilium -- cilium-dbg service list
+<span class="prompt">$ </span>kubectl -n kube-system exec ds/cilium -- cilium-dbg bpf lb list | head -20</code></pre>
+      Find the ClusterIPs of <code>web</code>, <code>web-canary</code> and <code>api</code> as frontends (<code>…:80</code>) with Pod IPs on port 3000 as backends.
+    </li>
+    <li>Look for kube-proxy's rule chains on a node, and the CNI config Cilium wrote:
+      <pre><code><span class="prompt">$ </span>docker exec cilium-lab-worker sh -c 'iptables-save | grep -c KUBE-SVC'
+<span class="prompt">$ </span>docker exec cilium-lab-worker ls /etc/cni/net.d/</code></pre>
+      Expect <code>0</code> (no per-Service chains) and <code>05-cilium.conflist</code>.
+    </li>
+    <li>Find the eBPF programs themselves. The kind nodes share OrbStack's kernel, so a privileged container that joins the host's PID and cgroup namespaces sees every program loaded on it:
+      <pre><code><span class="prompt">$ </span>docker run --rm -it --privileged --pid=host --cgroupns=host debian:bookworm bash
+<span class="prompt"># </span>apt-get update &amp;&amp; apt-get install -y bpftool
+<span class="prompt"># </span>bpftool prog show | grep -E 'sched_cls|cgroup_sock_addr|xdp' | head -20
+<span class="prompt"># </span>bpftool cgroup tree | grep -E 'connect|sendmsg' | head
+<span class="prompt"># </span>bpftool map show | grep -i lb | head</code></pre>
+      Expect <code>sched_cls</code> programs (Cilium's tc programs), <code>cgroup_sock_addr</code> programs attached at the IPv4 connect and UDP sendmsg hooks (bpftool prints them as <code>cgroup_inet4_connect</code>/<code>cgroup_udp4_sendmsg</code>, or <code>connect4</code>/<code>sendmsg4</code> in older versions): that's socket-LB, and maps whose names start <code>cilium_lb4_…</code> (the kernel keeps at most 15 characters of a map name, so <code>cilium_lb4_services_v2</code> shows as <code>cilium_lb4_serv</code>; the full name is in its pin path under <code>/sys/fs/bpf/tc/globals/</code>). Type <code>exit</code> to leave.
+    </li>
+    <li>Watch live flows. Generate traffic through the Gateway and watch it with Hubble:
+      <pre><code><span class="prompt">$ </span>export ENVOY_SERVICE=$(kubectl get svc -n envoy-gateway-system \
+    --selector=gateway.envoyproxy.io/owning-gateway-name=shop-gw -o jsonpath='{.items[0].metadata.name}')
+<span class="prompt">$ </span>kubectl -n other exec client -- curl -s -o /dev/null -H 'Host: shop.example.com' \
+    http://$ENVOY_SERVICE.envoy-gateway-system/api/
+<span class="prompt">$ </span>hubble observe -P --namespace shop --last 20</code></pre>
+      Expect flows from the Envoy Pod to <code>shop/api-…:3000</code> marked <code>FORWARDED</code>, with TCP flags (SYN, ACK, FIN). Add <code>--verdict DROPPED</code> to see only drops.
+    </li>
+    <li>Optional (about 10 minutes, creates a <code>cilium-test</code> namespace): run Cilium's own end-to-end checks.
+      <pre><code><span class="prompt">$ </span>cilium connectivity test</code></pre>
+      Expect a summary of successful tests. When you're done with Steps 82–83: <code>kind delete cluster --name cilium-lab</code>.
     </li>
   </ol>
 </section>
 
 <section>
-  <h2>Free Recall Practice</h2>
+  <h2>Free recall practice</h2>
   <div class="recall" data-key="0063-recall">
-    <p class="r-prompt">From memory: how does eBPF ensure safety without risking kernel panics? How does socket-level short-circuiting accelerate local pod communication?</p>
+    <p class="r-prompt">From memory: how does eBPF stay safe without being a kernel module? How does Cilium handle a Pod's connection to a ClusterIP without kube-proxy, and which current features improve Pod networking performance?</p>
     <div class="keypoints">
       <p><strong>Key points to compare against:</strong></p>
       <ul>
-        <li><strong>eBPF kernel safety:</strong> Before execution, the In-Kernel Verifier validates all bytecode paths. It mathematically guarantees that memory access remains within bounds, prevents null pointer dereferences, and verifies bounded termination to make kernel hangs or panics impossible.</li>
-        <li><strong>Socket-level short-circuiting:</strong> By hooking the Linux socket layer (<code>sock_ops</code>), eBPF recognizes when two communicating Pods reside on the same physical host. It copies data directly from the sender's socket buffer into the receiver's socket buffer, completely bypassing veth virtual devices, Netfilter/iptables, and IP stack encapsulation.</li>
+        <li><strong>Safety:</strong> programs are verified before attaching (bounded loops, checked memory access, allowed helpers only), then JIT-compiled. Much safer than a kernel module, not infallible.</li>
+        <li><strong>Services without kube-proxy:</strong> Service frontends and backends live in eBPF hash maps updated incrementally. Socket-LB rewrites the destination at <code>connect()</code>/<code>sendmsg()</code>, so packets go straight to the Pod IP with no per-packet DNAT. Traffic from outside is translated at tc or XDP.</li>
+        <li><strong>Performance today:</strong> socket-LB, netkit (6.8+, replaces veth), BIG TCP (IPv6 5.19+, IPv4 6.3+), Bandwidth Manager; WireGuard for encryption. The old sockops acceleration was removed in Cilium 1.14. Minimum kernel 5.10.</li>
+        <li><strong>Visibility:</strong> <code>cilium-dbg</code> for agent state, <code>bpftool</code> for programs and maps, Hubble for flows and verdicts.</li>
       </ul>
     </div>
   </div>
 </section>
 
 
-  <h2>Code Implementation: Java &amp; Kotlin</h2>
+  <h2>Code example: Java &amp; Kotlin</h2>
+  <p>Why a hash map beats a rule chain as Services grow: a worst-case lookup among 10,000 Services, the iptables way and the map way. Numbers vary by machine; the ratio is the point.</p>
   <div class="code-tabs">
     <div class="tab-buttons">
       <button type="button" class="tab-btn active" data-lang="java">Java 25</button>
@@ -188,43 +209,76 @@
         <span class="code-lang-label">Java 25</span>
         <button type="button" class="btn-copy" title="Copy code">Copy</button>
       </div>
-      <pre><code>// eBPF XDP Packet Filter in Java
-import java.util.*;
+      <pre><code>// MapVsChain.java · run: java MapVsChain.java
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
-public class EbpfXdpSimulator {
-    public static final int XDP_DROP = 1;
-    public static final int XDP_PASS = 2;
+public class MapVsChain {
+    record Rule(String vip, int port, String target) {}
 
-    public static int runXdp(byte[] frame, Set&lt;String&gt; bpfBlockMap) {
-        if (frame.length &lt; 34) return XDP_PASS;
-        int etherType = ((frame[12] &amp; 0xFF) &lt;&lt; 8) | (frame[13] &amp; 0xFF);
-        if (etherType != 0x0800) return XDP_PASS;
-        var src = (frame[26] &amp; 0xFF) + "." + (frame[27] &amp; 0xFF) + "." +
-                  (frame[28] &amp; 0xFF) + "." + (frame[29] &amp; 0xFF);
-        return bpfBlockMap.contains(src) ? XDP_DROP : XDP_PASS;
+    public static void main(String[] args) {
+        int services = 10_000;
+        List&lt;Rule&gt; chain = new ArrayList&lt;&gt;();          // iptables style: one rule per Service, checked in order
+        Map&lt;String, String&gt; map = new HashMap&lt;&gt;();     // nftables verdict map / eBPF hash map style
+        for (int i = 0; i &lt; services; i++) {
+            String vip = "10.96." + (i / 256) + "." + (i % 256);
+            chain.add(new Rule(vip, 80, "svc-" + i));
+            map.put(vip + ":80", "svc-" + i);
+        }
+        String vip = "10.96." + ((services - 1) / 256) + "." + ((services - 1) % 256);  // worst case: last rule
+        String key = vip + ":80";
+
+        int lookups = 20_000;
+        String a = null, b = null;
+        long t0 = System.nanoTime();
+        for (int n = 0; n &lt; lookups; n++) {
+            for (Rule r : chain) {
+                if (r.port() == 80 &amp;&amp; r.vip().equals(vip)) { a = r.target(); break; }
+            }
+        }
+        long t1 = System.nanoTime();
+        for (int n = 0; n &lt; lookups; n++) b = map.get(key);
+        long t2 = System.nanoTime();
+
+        System.out.printf("rule chain: %s in %,.0f ns per lookup%n", a, (t1 - t0) / (double) lookups);
+        System.out.printf("hash map  : %s in %,.0f ns per lookup%n", b, (t2 - t1) / (double) lookups);
     }
-}</code></pre>
+}
+/* Output on an M-series Mac (yours will differ):
+rule chain: svc-9999 in 23,052 ns per lookup
+hash map  : svc-9999 in 15 ns per lookup */</code></pre>
     </div>
     <div class="tab-panel" data-lang="kotlin">
       <div class="code-block-header">
         <span class="code-lang-label">Kotlin</span>
         <button type="button" class="btn-copy" title="Copy code">Copy</button>
       </div>
-      <pre><code>// eBPF XDP Packet Filter in Kotlin
-const val XDP_DROP = 1
-const val XDP_PASS = 2
+      <pre><code>// MapVsChain.kt
+data class Rule(val vip: String, val port: Int, val target: String)
 
-fun runXdp(frame: ByteArray, bpfBlockMap: Set&lt;String&gt;): Int {
-    if (frame.size &lt; 34) return XDP_PASS
-    val etherType = ((frame[12].toInt() and 0xFF) shl 8) or (frame[13].toInt() and 0xFF)
-    if (etherType != 0x0800) return XDP_PASS
-    val src = "${frame[26].toInt() and 0xFF}.${frame[27].toInt() and 0xFF}.${frame[28].toInt() and 0xFF}.${frame[29].toInt() and 0xFF}"
-    return if (src in bpfBlockMap) XDP_DROP else XDP_PASS
+fun main() {
+    val services = 10_000
+    val chain = (0 until services).map { Rule("10.96.${it / 256}.${it % 256}", 80, "svc-$it") }
+    val map = chain.associate { "${it.vip}:${it.port}" to it.target }
+    val vip = chain.last().vip
+
+    val lookups = 20_000
+    var a: String? = null
+    val t0 = System.nanoTime()
+    repeat(lookups) { a = chain.first { r -&gt; r.port == 80 &amp;&amp; r.vip == vip }.target }
+    val t1 = System.nanoTime()
+    var b: String? = null
+    repeat(lookups) { b = map["$vip:80"] }
+    val t2 = System.nanoTime()
+    println("rule chain: $a in ${(t1 - t0) / lookups} ns per lookup")
+    println("hash map  : $b in ${(t2 - t1) / lookups} ns per lookup")
 }</code></pre>
     </div>
   </div>
 
-  <h2>Interactive Code Practice: eBPF XDP Packet Parser & Fast Hash Drop Filter</h2>
+  <h2>Interactive Code Practice: eBPF XDP Packet Parser &amp; Fast Hash Drop Filter</h2>
   <div class="code-practice" data-key="0063-ebpf-xdp-filter">
     <div class="practice-bar">
       <span class="practice-title">Interactive Code Practice · Java 25</span>
@@ -281,7 +335,7 @@ import java.util.*;
 public class Lab {
     public static void main(String[] args) {
         int passed = 0;
-        int total = 3;
+        int total = 5;
 
         Set<String> blocklist = new HashSet<>(Arrays.asList("198.51.100.4", "203.0.113.88"));
 
@@ -319,6 +373,28 @@ public class Lab {
             System.err.println("Test 3 failed: expected XDP_PASS on short packet, got " + a3);
         }
 
+        // Test 4: ARP frame (EtherType 0x0806) whose bytes 26..29 happen to hold a blocked address
+        byte[] pArp = new byte[42];
+        pArp[12] = 0x08; pArp[13] = 0x06;
+        pArp[26] = (byte)198; pArp[27] = 51; pArp[28] = 100; pArp[29] = 4;
+        int a4 = Solution.xdpFilter(pArp, blocklist);
+        if (a4 == Solution.XDP_PASS) {
+            passed++;
+        } else {
+            System.err.println("Test 4 failed: expected XDP_PASS for a non-IPv4 (ARP 0x0806) frame, got " + a4);
+        }
+
+        // Test 5: IPv6 frame (EtherType 0x86DD) with the same bytes at 26..29
+        byte[] pV6 = new byte[54];
+        pV6[12] = (byte)0x86; pV6[13] = (byte)0xDD;
+        pV6[26] = (byte)203; pV6[27] = 0; pV6[28] = 113; pV6[29] = 88;
+        int a5 = Solution.xdpFilter(pV6, blocklist);
+        if (a5 == Solution.XDP_PASS) {
+            passed++;
+        } else {
+            System.err.println("Test 5 failed: expected XDP_PASS for a non-IPv4 (IPv6 0x86DD) frame, got " + a5);
+        }
+
         System.out.printf("Passed %d of %d tests.%nSUMMARY:%d/%d%n", passed, total, passed, total);
         if (passed != total) System.exit(1);
     }
@@ -345,41 +421,61 @@ public class Solution {
         return blockedIps.contains(srcIp) ? XDP_DROP : XDP_PASS;
     }
 }</script>
-    <script type="application/json" class="hints-data">["Offset 12 and 13 represent the 16-bit EtherType: `((pkt[12] & 0xFF) << 8) | (pkt[13] & 0xFF)`.", "IPv4 source address starts at byte offset 26 through 29.", "Format the octets with `& 0xFF` to avoid negative signed byte values."]</script>
+    <script type="application/json" class="hints-data">["Offset 12 and 13 represent the 16-bit EtherType: <code>((pkt[12] &amp; 0xFF) &lt;&lt; 8) | (pkt[13] &amp; 0xFF)</code>.", "IPv4 source address starts at byte offset 26 through 29.", "Format the octets with <code>&amp; 0xFF</code> to avoid negative signed byte values."]</script>
   </div>
 
 <section>
   <h2>Check yourself</h2>
   <div class="quiz">
     <div class="q" data-answer="2">
-      <p class="q-prompt">What primary advantage does XDP (eXpress Data Path) provide for high-throughput packet processing?</p>
+      <p class="q-prompt">What advantage does XDP (eXpress Data Path) give high-rate packet processing?</p>
       <ol class="options">
-        <li data-why="Incorrect: XDP runs at the NIC driver level before Netfilter/iptables is ever reached.">it processes packets after Netfilter iptables completes DNAT lookups</li>
-        <li data-why="Incorrect: TLS handshakes are handled in user space or kTLS, not by XDP driver hooks.">it offloads TLS 1.3 handshake cryptography to user-space Envoy proxies</li>
-        <li data-why="Correct! XDP executes verified eBPF code directly in the NIC driver ring buffer before the kernel allocates an sk_buff, enabling line-rate packet drops and forwarding.">it processes packets at the device driver layer before allocating sk_buffs</li>
-        <li data-why="Incorrect: XDP operates per-packet in kernel driver context without user-space TCP buffering.">it buffers full TCP streams in user space before kernel socket delivery</li>
+        <li data-why="Incorrect: XDP runs in the driver, before netfilter is reached at all.">it runs after netfilter has finished its DNAT lookups</li>
+        <li data-why="Incorrect: TLS handshakes happen in user space or kTLS; XDP sees raw frames in the driver.">it offloads TLS 1.3 handshakes to user-space proxies</li>
+        <li data-why="Correct! XDP programs run in the NIC driver before the kernel allocates an sk_buff, so drops and redirects cost very little per packet.">it runs in the driver before any sk_buff is allocated</li>
+        <li data-why="Incorrect: XDP works per packet in the kernel's driver context; it doesn't buffer TCP streams in user space.">it buffers whole TCP streams in user space first</li>
       </ol>
-      <div class="q-explain">XDP executes directly inside the network interface driver, dropping or routing packets before memory allocations occur.</div>
+      <div class="q-explain">XDP executes in the network driver, so it can drop or redirect packets before memory allocation and the rest of the stack.</div>
     </div>
     <div class="q" data-answer="0">
-      <p class="q-prompt">How does Cilium achieve O(1) constant-time service load balancing lookups in massive clusters?</p>
+      <p class="q-prompt">How does Cilium keep Service lookups fast as the number of Services grows?</p>
       <ol class="options">
-        <li data-why="Correct! Cilium stores service endpoints in in-kernel eBPF hash maps, achieving O(1) constant-time lookups regardless of service count.">by maintaining in-kernel eBPF hash-table maps instead of sequential iptables</li>
-        <li data-why="Incorrect: Sending packets to an external cloud router would add latency; Cilium executes locally in the Linux kernel.">by sending every packet to a centralized cloud router across public fiber</li>
-        <li data-why="Incorrect: Disabling TCP sequence verification would break reliability and security.">by turning off all TCP sequence number verifications inside the kernel</li>
-        <li data-why="Incorrect: /etc/hosts caching handles static hostname lookups, not L4 Service VIP load balancing.">by caching DNS responses inside each container's /etc/hosts file</li>
+        <li data-why="Correct! Service frontends and backends live in eBPF hash maps, so a lookup costs about the same with 10 or 10,000 Services.">it stores Service frontends and backends in eBPF hash maps</li>
+        <li data-why="Incorrect: Cilium resolves Services locally in each node's kernel; a central router would add latency and a bottleneck.">it sends every packet to a central router to be resolved</li>
+        <li data-why="Incorrect: turning off TCP sequence checks would break correctness and security, and doesn't touch Service lookup.">it disables TCP sequence number checks in the kernel</li>
+        <li data-why="Incorrect: /etc/hosts maps names to IPs; Service load balancing happens on IPs and ports after DNS.">it caches every Service in each container's /etc/hosts</li>
       </ol>
-      <div class="q-explain">Cilium stores service endpoints in eBPF hash tables, enabling O(1) instant lookups regardless of cluster scale.</div>
+      <div class="q-explain">eBPF hash maps give near-constant-time Service lookups, updated incrementally by the agent.</div>
     </div>
     <div class="q" data-answer="1">
-      <p class="q-prompt">Why does eBPF not require compiling a custom Linux kernel or loading external kernel modules (.ko)?</p>
+      <p class="q-prompt">Why doesn't eBPF require compiling a custom kernel or loading a kernel module?</p>
       <ol class="options">
-        <li data-why="Incorrect: Cilium routes packets natively without wrapping all traffic in WireGuard.">it links static C libraries directly into user-space application binaries</li>
-        <li data-why="Correct! Cilium attaches eBPF programs directly to the socket layer (<code>sockops</code>) and network device hooks (<code>tc</code>/XDP), doing O(1) BPF map lookups to forward packets directly between sockets, completely bypassing the netfilter iptables stack.">it loads safe bytecode verified at runtime into existing native kernel hooks</li>
-        <li data-why="Incorrect: Cilium operates on standard Linux kernels without proprietary vendor drivers.">it emulates a full Linux guest virtual machine per container Pod</li>
-        <li data-why="Incorrect: Cilium manages pod networking while preserving standard Linux process separation.">it rewrites system call tables without performing memory bounds checks</li>
+        <li data-why="Incorrect: eBPF programs run in the kernel; static libraries linked into user-space binaries never see kernel packets.">it links static C libraries into user-space binaries</li>
+        <li data-why="Correct! Bytecode is loaded at runtime through the bpf() system call, checked by the verifier, JIT-compiled and attached to hooks the kernel already provides.">it loads verified bytecode into hooks the kernel already has</li>
+        <li data-why="Incorrect: eBPF doesn't start virtual machines per Pod; it runs inside the one host kernel.">it boots a separate Linux virtual machine for each Pod</li>
+        <li data-why="Incorrect: skipping bounds checks is exactly what the verifier prevents.">it patches system call tables without bounds checks</li>
       </ol>
-      <div class="q-explain">eBPF loads verified bytecode dynamically into built-in kernel hooks, combining safety, performance, and portability.</div>
+      <div class="q-explain">eBPF loads verified bytecode dynamically into existing kernel hooks, so no rebuilt kernel or module is needed.</div>
+    </div>
+    <div class="q" data-answer="3">
+      <p class="q-prompt">With Cilium's socket-LB, what happens when a Pod calls <code>connect()</code> to a ClusterIP?</p>
+      <ol class="options">
+        <li data-why="Incorrect: that's kube-proxy's model: per-connection DNAT in the NAT hook, with conntrack translating later packets.">the first SYN is DNATed in netfilter, then conntrack takes over</li>
+        <li data-why="Incorrect: socket-LB doesn't involve DNS; the application already resolved the Service name to the ClusterIP.">CoreDNS returns a Pod IP instead, so no translation is needed</li>
+        <li data-why="Incorrect: there is no user-space proxy in the path; the translation happens in a kernel hook.">a user-space proxy on the node accepts and relays the stream</li>
+        <li data-why="Correct! A cgroup eBPF program at connect() picks a backend and rewrites the socket's destination, so every packet already carries the Pod IP and no per-packet NAT is needed.">an eBPF hook rewrites the socket's destination to a Pod IP</li>
+      </ol>
+      <div class="q-explain">Socket-LB translates at the socket layer when the connection is made, before any packet exists, so the datapath needs no Service DNAT.</div>
+    </div>
+    <div class="q" data-answer="2">
+      <p class="q-prompt">An older blog says Cilium "doubles throughput with sock_ops socket short-circuiting". What should you tell a colleague in 2027?</p>
+      <ol class="options">
+        <li data-why="Incorrect: sockops acceleration was deprecated in 1.13 and removed in 1.14, so no current Cilium has it to enable.">it's the default fast path in every Cilium release</li>
+        <li data-why="Incorrect: netkit isn't a renamed sockops; it's a different mechanism that replaces the veth device and needs kernel 6.8+.">it was renamed netkit and works the same way as before</li>
+        <li data-why="Correct! The sockops feature was removed in Cilium 1.14. Current performance work is socket-LB, netkit, BIG TCP and the Bandwidth Manager.">it was removed in Cilium 1.14; look at socket-LB and netkit</li>
+        <li data-why="Incorrect: Cilium never required XDP-only NICs for this; the feature in question simply no longer exists.">it only works on NICs that support XDP offload mode</li>
+      </ol>
+      <div class="q-explain">sockops acceleration was deprecated in Cilium 1.13 and removed in 1.14; socket-LB, netkit and BIG TCP are today's features.</div>
     </div>
   </div>
 </section>
@@ -387,18 +483,18 @@ public class Solution {
 <section>
   <div class="source">
     <span class="box-label">Primary source</span>
-    <p><a href="https://ebpf.io/">eBPF.io: What is eBPF? An Introduction to Modern Kernel Sandboxing</a>.</p>
-    <p>Architecture review: <a href="https://cilium.io/">Cilium Architectural Whitepaper: eBPF-based Networking, Observability, and Security</a>.</p>
+    <p><a href="https://docs.cilium.io/en/stable/network/kubernetes/kubeproxy-free/">Cilium docs: Kubernetes Without kube-proxy</a> (socket-LB, NodePort, XDP acceleration).</p>
+    <p>Then: <a href="https://ebpf.io/what-is-ebpf/">ebpf.io: What is eBPF?</a> and the <a href="https://docs.cilium.io/en/stable/operations/system_requirements/">Cilium system requirements</a> for kernel versions.</p>
   </div>
   <div class="ask">
     <span class="box-label">Ask your teacher</span>
-    <p>Anything unclear, or anything here you think is wrong: ask your teacher in chat. Bring your <code>bpftool</code> outputs or socket bypass questions; I'll give you feedback on your reasoning.</p>
+    <p>Anything unclear, or anything here you think is wrong: ask your teacher in chat. Bring your <code>bpftool</code> or <code>cilium-dbg service list</code> output; I'll help you map each line to the concepts here.</p>
   </div>
 </section>
 
 <nav class="lesson-nav">
-  <a class="prev" href="0062-kubernetes-services-and-kubeproxy.html"><small>&larr; Previous</small>0062 · Kubernetes Services &amp; kube-proxy</a>
-  <a class="next" href="0064-service-mesh-and-envoy.html"><small>Next &rarr;</small>0064 · Service Mesh Architecture &amp; Envoy</a>
+  <a class="prev" href="0094-kubernetes-gateway-api-and-networkpolicy.html"><small>&larr; Previous</small>Step 82 · Kubernetes Gateway API &amp; NetworkPolicy</a>
+  <a class="next" href="0064-service-mesh-and-envoy.html"><small>Next &rarr;</small>Step 84 · Service Mesh Architecture &amp; Envoy</a>
 </nav>
 
 </article>

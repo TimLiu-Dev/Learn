@@ -1,0 +1,62 @@
+# Step 92 drill: roll out one routing-policy edit canary-first, gated on health, with a dead-man timer.
+#   ansible-playbook canary.yml -e policy_result=accept                  # harmless: no diff, nothing to do
+#   ansible-playbook canary.yml -e policy_result=reject                  # the typo: canary fails, reverts itself, srl1 untouched
+#   ansible-playbook canary.yml -e policy_result=reject -e batch=100%    # no canary: both routers hit at once
+- name: Canary rollout of a routing-policy change
+  hosts: srl                      # inventory order: srl2 first, so srl2 is the canary
+  gather_facts: false
+  serial: "{{ batch | default(1) }}"
+  max_fail_percentage: 0
+  vars:
+    policy_result: accept
+    confirm_seconds: 120          # dead-man timer: unconfirmed commits revert after this
+
+  tasks:
+    - name: Pre-check - never start a change on a router that is already unhealthy
+      nokia.srlinux.get:
+        paths:
+          - {path: "/network-instance[name=default]/protocols/bgp", datastore: state}
+      register: bgp
+      failed_when: (bgp.result[0].neighbor | default([]) | map(attribute='afi-safi', default=[]) | flatten
+                    | selectattr('afi-safi-name', 'search', 'ipv4-unicast')
+                    | map(attribute='active-routes', default=0) | map('int') | sum) < min_active_routes
+
+    - name: Change, judge, then confirm or let it revert
+      block:
+        - name: Apply the edit as a confirmed commit
+          nokia.srlinux.config:
+            update:
+              - path: /routing-policy/policy[name=loopbacks]/statement[name=lo]/action/policy-result
+                value: "{{ policy_result }}"
+            confirm_timeout: "{{ confirm_seconds }}"
+          register: change
+
+        - name: Let BGP react before judging
+          when: change.changed
+          ansible.builtin.pause:
+            seconds: 20
+
+        - name: Health gate - the router must still use its BGP routes
+          nokia.srlinux.get:
+            paths:
+              - {path: "/network-instance[name=default]/protocols/bgp", datastore: state}
+          register: bgp
+          until: (bgp.result[0].neighbor | default([]) | map(attribute='afi-safi', default=[]) | flatten
+                  | selectattr('afi-safi-name', 'search', 'ipv4-unicast')
+                  | map(attribute='active-routes', default=0) | map('int') | sum) >= min_active_routes
+          retries: 6
+          delay: 5
+
+        - name: Healthy - confirm the commit so it stays
+          when: change.changed
+          nokia.srlinux.config:
+            datastore: tools
+            update:
+              - path: /system/configuration/confirmed-accept
+
+      rescue:
+        - name: Unhealthy - do not confirm; stop the rollout
+          ansible.builtin.fail:
+            msg: >-
+              Health gate failed on {{ inventory_hostname }}. Not confirming: the router reverts
+              by itself within {{ confirm_seconds }} s. Stopping before the next batch.

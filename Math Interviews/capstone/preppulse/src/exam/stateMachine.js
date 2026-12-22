@@ -12,10 +12,11 @@
 
   const MODES = {
     epicSprint: { label: "Epic 2-Min Speed Sprint", durationSec: 120, rightPts: 1, wrongPts: 0, allowSkip: true, paceSec: null },
-    epicWords:  { label: "Epic Word Problems", durationSec: 300, rightPts: 1, wrongPts: 0, allowSkip: true, paceSec: null },
+    epicWords:  { label: "Epic Word & Logic Problems", durationSec: 420, rightPts: 1, wrongPts: 0, allowSkip: true, paceSec: null },
+    epicMiis:   { label: "Epic MIIS Spec Tracing", durationSec: 240, rightPts: 1, wrongPts: 0, allowSkip: true, paceSec: null },
     ccat:       { label: "CCAT Rapid Switching", durationSec: 180, rightPts: 1, wrongPts: 0, allowSkip: false, paceSec: 18 },
-    shl:        { label: "SHL Data Tables", durationSec: 240, rightPts: 1, wrongPts: 0, allowSkip: true, paceSec: null },
-    quant:      { label: "Quant 80-in-8 (+1/-1)", durationSec: 120, rightPts: 1, wrongPts: -1, allowSkip: false, paceSec: 6 }
+    shl:        { label: "SHL Verify & Data Tables", durationSec: 240, rightPts: 1, wrongPts: 0, allowSkip: false, paceSec: null },
+    quant:      { label: "Quant Speed Sprint (+1/-1)", durationSec: 120, rightPts: 1, wrongPts: -1, allowSkip: false, paceSec: 6 }
   };
 
   /**

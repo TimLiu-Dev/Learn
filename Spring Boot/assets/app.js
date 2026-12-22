@@ -1,7 +1,7 @@
 /**
  * Spring Boot Mastery Course Engine (2027 Senior Backend Engineer)
  * Universal Interactive Engine:
- * - Dual Language Switching (Java 25 LTS / Kotlin 2.x) across snippets and editors
+ * - Dual Language Switching (Java 25 LTS / Kotlin 2.5) across snippets, editors, and solutions
  * - Interactive Code Quiz System with deep per-option explanations & reload persistence
  * - In-Browser Test Runner & Execution Simulator with multi-assertion console
  * - Progressive Hints Drawer (3 levels: Nudge -> Syntax -> Key Snippet)
@@ -66,7 +66,7 @@
       wrapper.title = 'Switch preferred language across all lessons';
       wrapper.innerHTML = `
         <button type="button" class="code-tab-btn java-tab" data-lang="java">Java 25</button>
-        <button type="button" class="code-tab-btn kotlin-tab" data-lang="kotlin">Kotlin 2.x</button>
+        <button type="button" class="code-tab-btn kotlin-tab" data-lang="kotlin">Kotlin 2.5</button>
       `;
       javaBadge.replaceWith(wrapper);
       kotlinBadge.remove();
@@ -95,6 +95,61 @@
       if (langBtn && !container.dataset.userLockedLang) {
         switchPracticeLanguage(container, practiceId, lang, false);
       }
+      syncSolutionDrawerLanguage(container, lang);
+    });
+  }
+
+  function prepareSolutionDrawerBlocks(container) {
+    const drawer = container.querySelector('.solution-drawer');
+    if (!drawer || drawer.dataset.langEnhanced === 'true') return;
+    const preBlocks = Array.from(drawer.querySelectorAll('pre.solution-code'));
+    if (preBlocks.length >= 2) {
+      const langs = ['java', 'kotlin'];
+      preBlocks.slice(0, 2).forEach((pre, idx) => {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'solution-lang-block';
+        wrapper.dataset.solutionLang = langs[idx];
+        const prev = pre.previousElementSibling;
+        if (prev && !prev.classList.contains('solution-header') && !prev.classList.contains('solution-lang-block')) {
+          pre.parentNode.insertBefore(wrapper, prev);
+          wrapper.appendChild(prev);
+          wrapper.appendChild(pre);
+        } else {
+          pre.parentNode.insertBefore(wrapper, pre);
+          wrapper.appendChild(pre);
+        }
+      });
+      const header = drawer.querySelector('.solution-header');
+      if (header && !header.querySelector('.solution-lang-toggle')) {
+        const toggle = document.createElement('div');
+        toggle.className = 'practice-lang-toggle solution-lang-toggle';
+        toggle.style.marginLeft = 'auto';
+        toggle.innerHTML = `
+          <button type="button" class="code-tab-btn java-tab" data-lang="java">Java 25</button>
+          <button type="button" class="code-tab-btn kotlin-tab" data-lang="kotlin">Kotlin 2.5</button>
+          <button type="button" class="btn btn-secondary btn-show-both-sol" style="padding: 3px 10px; font-size: 11.5px;">Show Both</button>
+        `;
+        header.style.justifyContent = 'space-between';
+        header.style.flexWrap = 'wrap';
+        header.appendChild(toggle);
+        toggle.querySelector('.btn-show-both-sol').addEventListener('click', () => {
+          const showingBoth = drawer.dataset.showBoth === 'true';
+          drawer.dataset.showBoth = showingBoth ? 'false' : 'true';
+          toggle.querySelector('.btn-show-both-sol').textContent = showingBoth ? 'Show Both' : 'Active Lang Only';
+          syncSolutionDrawerLanguage(container, currentLanguage);
+        });
+      }
+    }
+    drawer.dataset.langEnhanced = 'true';
+  }
+
+  function syncSolutionDrawerLanguage(container, lang) {
+    prepareSolutionDrawerBlocks(container);
+    const drawer = container.querySelector('.solution-drawer');
+    if (!drawer) return;
+    const showBoth = drawer.dataset.showBoth === 'true';
+    drawer.querySelectorAll('.solution-lang-block[data-solution-lang]').forEach((blk) => {
+      blk.classList.toggle('active', showBoth || blk.dataset.solutionLang === lang);
     });
   }
 
@@ -115,6 +170,7 @@
 
       // Initialize lab language (default to global preference)
       switchPracticeLanguage(container, practiceId, currentLanguage, false);
+      syncSolutionDrawerLanguage(container, currentLanguage);
 
       // Lab Language Switch Buttons (also sync global preference for smooth multi-lesson study)
       container.querySelectorAll('.practice-lang-btn').forEach((btn) => {
@@ -278,7 +334,7 @@
   function executePracticeVerification(practiceId, code, lang, consoleEl, container) {
     if (!consoleEl) return;
 
-    const runtimeLabel = lang === 'kotlin' ? 'KOTLIN 2.x • SPRING BOOT 4.2' : 'JAVA 25 LTS • SPRING BOOT 4.2';
+    const runtimeLabel = lang === 'kotlin' ? 'KOTLIN 2.5 • SPRING BOOT 4.2' : 'JAVA 25 LTS • SPRING BOOT 4.2';
 
     consoleEl.className = 'test-console visible';
     consoleEl.innerHTML = `

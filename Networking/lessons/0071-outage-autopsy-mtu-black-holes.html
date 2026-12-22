@@ -2,215 +2,375 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>Session 71: Outage Autopsy: MTU Black Holes &amp; Silent TCP Freezes — Computer Networking</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Step 91 · Outage Autopsy: MTU Black Holes &amp; Silent TCP Stalls</title>
 <link rel="stylesheet" href="../assets/course.css">
 </head>
 <body>
 
 <article class="page">
 <header>
-  <p class="crumbs"><a href="../index.html">Networking</a> · Part 6 — Capstones · Session 71</p>
-  <h1>Outage Autopsy: MTU Black Holes &amp; Silent TCP Freezes</h1>
-  <p class="subtitle">The anatomy of the most perplexing network failure in systems engineering: why ping and DNS work perfectly, small API calls fly, yet large TLS handshakes and file transfers hang forever.</p>
-  <div class="meta"><span>~25 minutes</span><span>Tools: <code>ping -D -s</code>, PMTUD, MSS Clamping</span><span class="badge prod">⚡ outage autopsy</span><span class="badge interview">★ interview</span></div>
+  <p class="crumbs"><a href="../index.html">Networking</a> · Part 2 — Senior Network Engineer · Step 91</p>
+  <h1>Outage Autopsy: MTU Black Holes &amp; Silent TCP Stalls</h1>
+  <p class="subtitle">Ping works, the TCP handshake works, small API calls work, and big downloads hang forever. Build the failure in the <code>wan</code> lab, prove it on the wire, and fix it three ways: let ICMP through, clamp the MSS, or let the sender probe.</p>
+  <div class="meta"><span>~120–150 min</span><span>Tools: <code>ping -D -s</code> (macOS), <code>ping -M do</code>, <code>tcpdump</code>, <code>ss -ti</code>, nftables, Containerlab <code>wan</code> lab, Java 25</span><span class="badge prod">⚡ outage autopsy</span><span class="badge interview">★★ interview</span><span class="badge interview">CCNA v2.0 §2.4</span></div>
 </header>
 
 <section>
   <div class="win">
     <span class="box-label">Your win today</span>
-    <p>You'll diagnose silent TCP freezes caused by tunnel encapsulation overhead and dropped ICMP Type 3 Code 4 packets, binary-search exact Path MTU on macOS using <code>ping -D -s</code>, and apply the three production fixes (ICMP firewall policy, TCP MSS clamping, and PLPMTUD).</p>
+    <p>You'll recognise an MTU black hole from its symptoms alone, explain it packet by packet (DF bit, ICMP "fragmentation needed", the firewall that ate it), reproduce it in a lab, and fix it with the right tool for each case. You'll also know why MSS clamping does nothing for QUIC, WireGuard or DNS, and what does.</p>
   </div>
 
-  <h2>The Symptom: The "Almost Working" Network</h2>
-  <p>You deploy a new service across a VPN, cloud VPC, or SD-WAN tunnel. The junior engineer tests the connection and reports complete success: <code>ping api.service.internal</code> returns sub-millisecond replies with zero packet loss, <code>curl http://api.service.internal/health</code> returns <code>200 OK</code> in 4&nbsp;ms, and DNS resolves instantly.</p>
-  <p>Ten minutes later, production deploys. Customer reports flood in immediately: users can log in, but viewing order histories hangs indefinitely; SSH sessions connect and allow typing <code>pwd</code>, but executing <code>ls -la</code> or <code>cat config.json</code> freezes the terminal; TLS connections hang during the initial handshake without ever reaching application code.</p>
-  <p>This is the classic signature of an <strong>MTU Black Hole</strong>. It is one of the most widespread, time-consuming diagnostic traps in computer networking.</p>
+  <div class="warmup">
+    <span class="box-label">Warm-up · from earlier steps</span>
+    <p>Two minutes, from memory (Step 5, IPv4 and ICMP; Step 15, TCP Connections; Step 58, Perimeter Firewalls):</p>
+    <div class="recall" data-key="0071-warmup">
+      <p class="r-prompt">What does the DF bit in the IPv4 header tell a router? What is the MSS option in a TCP SYN, and how do the two ends use it? Which conntrack state does an ICMP error about an existing flow get?</p>
+      <div class="keypoints">
+        DF = "don't fragment": if the packet is bigger than the next link's MTU, the router must drop it (and should send ICMP type 3 code 4 back) instead of splitting it. MSS = the largest TCP payload a host wants to receive in one segment; each side announces its own in the SYN, and a sender uses the smaller of its own limit and the peer's. ICMP errors that quote a tracked flow are <code>related</code>.
+      </div>
+    </div>
+  </div>
+
+  <h2>The symptom: an "almost working" network</h2>
+  <p class="lede">A new VPN, cloud interconnect or SD-WAN tunnel goes live. The checks are green: <code>ping</code> answers, DNS resolves, <code>curl /health</code> returns 200 in 4 ms. Then real traffic arrives and users report that log-in works but the order history never loads, SSH connects but <code>ls -la</code> freezes the terminal, and some HTTPS sites hang during the handshake.</p>
+  <p>Everything small works; everything big stalls, silently, with no error. That's the signature of an <a href="../reference/glossary.html#mtu-black-hole">MTU black hole</a>.</p>
 </section>
 
 <section>
-  <h2>The Mechanics: Path MTU Discovery (PMTUD)</h2>
-  <p>Standard Ethernet has a Maximum Transmission Unit (<strong>MTU</strong>) of <strong>1,500 bytes</strong>. A standard TCP/IPv4 segment consumes 20 bytes of IP header and 20 bytes of TCP header, leaving a Maximum Segment Size (<strong>MSS</strong>) of <strong>1,460 bytes</strong>.</p>
-  <p>To avoid the performance degradation of router IP fragmentation (which burdens router CPUs and causes entire packets to be discarded if a single fragment is lost), modern operating systems set the <strong>Don't Fragment (DF=1)</strong> bit in the IPv4 header of all outgoing TCP packets.</p>
-  <p>When packets traverse encapsulation tunnels (such as IPsec, WireGuard, GRE, PPPoE, or AWS VPC Geneve/VXLAN overlay networks), tunnel headers are prepended to the packet. This shrinks the effective payload MTU of the intermediate link from 1500 bytes down to <strong>1420 or 1360 bytes</strong>.</p>
+  <h2>The mechanism</h2>
+  <p>Every link has an <a href="../reference/glossary.html#mtu">MTU</a>: the largest IP packet it carries, 1500 bytes on Ethernet and on most of the Internet. TCP turns that into a segment size: <strong>MSS = MTU − 20 (IPv4 header) − 20 (TCP header)</strong>, so 1460 bytes on Ethernet. For IPv6 the IP header is 40 bytes: MSS = MTU − 60.</p>
+  <p>Hosts don't want routers to fragment their packets (fragments are slow, and losing one fragment loses the whole packet), so TCP sets the <a href="../reference/glossary.html#df-bit">DF bit</a> on every IPv4 packet and runs <a href="../reference/glossary.html#path-mtu-discovery">path MTU discovery</a> (RFC 1191, 1990):</p>
+  <ol>
+    <li>The sender sends full-size packets with DF set.</li>
+    <li>A router whose next link is too small drops the packet and returns ICMP <strong>type 3 code 4</strong>, "fragmentation needed and DF set". RFC 1191 added the <em>Next-Hop MTU</em> field to that message, so the sender learns the exact size that fits.</li>
+    <li>The sender caches the smaller path MTU for that destination (Linux and RFC 1191 both age it out after about 10 minutes) and resends smaller segments.</li>
+  </ol>
+  <p>IPv6 makes this mandatory: "unlike IPv4, fragmentation in IPv6 is performed only by source nodes, not by routers along a packet's delivery path" (RFC 8200 §4.5). Routers send ICMPv6 <strong>Packet Too Big</strong> (type 2) instead, as specified by RFC 8201 (STD 87, 2017). Every IPv6 link must carry at least 1280 bytes.</p>
+  <p><strong>The black hole:</strong> if the ICMP message never reaches the sender, step 3 never happens. The sender retransmits the same oversized packet with exponential backoff, the router drops it every time, and the connection hangs until some application timeout. RFC 8899 §1.1 lists the ways the message gets lost: firewalls and middleboxes that filter ICMP, ICMP rate limiting on routers, tunnels and NATs that don't relay it, and asymmetric or load-balanced paths that deliver it to the wrong host.</p>
 
   <figure class="fullwidth" style="max-width:46rem">
-    <svg viewBox="0 0 760 380" class="dia" role="img" aria-label="Path MTU Black Hole Anatomy: Client sends 1500B DF=1 packet, VPN router with MTU 1420 drops it and emits ICMP Type 3 Code 4, firewall drops ICMP, causing silent TCP freeze.">
+    <svg viewBox="0 0 760 300" class="dia" role="img" aria-label="An MTU black hole: the server sends a 1500-byte packet with DF set, a router with a 1400-byte link drops it and sends ICMP fragmentation needed, and a firewall between them drops the ICMP, so the server keeps retransmitting.">
       <defs>
         <marker id="arr71" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
           <path d="M 0 1 L 10 5 L 0 9 z" style="fill:var(--accent)"/>
         </marker>
       </defs>
-      <rect x="10" y="10" width="740" height="360" rx="8" style="fill:var(--panel); stroke:var(--rule); stroke-width:1.5"/>
-      <text x="30" y="38" style="font-family:var(--mono); font-size:14px; font-weight:700">Path MTU Black Hole Anatomy (RFC 1191)</text>
-
-      <!-- Host A -->
-      <rect x="30" y="60" width="130" height="80" rx="6" style="fill:var(--accent-soft); stroke:var(--accent); stroke-width:1.5"/>
-      <text x="50" y="90" style="font-size:12px; font-weight:700; fill:var(--accent)">Client Host A</text>
-      <text x="45" y="112" style="font-family:var(--mono); font-size:11px">MTU = 1500</text>
-      <text x="45" y="128" style="font-family:var(--mono); font-size:10px; fill:var(--accent)">DF=1 (Don't Frag)</text>
-
-      <!-- Packet 1500 -->
-      <path d="M 160 100 L 258 100" style="stroke:var(--accent); stroke-width:2; fill:none" marker-end="url(#arr71)"/>
-      <rect x="170" y="75" width="80" height="20" rx="3" style="fill:var(--bg); stroke:var(--accent)"/>
-      <text x="210" y="89" text-anchor="middle" style="font-family:var(--mono); font-size:9px; fill:var(--accent)">1500B (DF=1)</text>
-
-      <!-- Intermediate Router / VPN -->
-      <rect x="260" y="60" width="140" height="80" rx="6" style="fill:var(--bg); stroke:var(--layer-link); stroke-width:1.5"/>
-      <text x="272" y="88" style="font-size:11px; font-weight:700; fill:var(--layer-link)">VPN Tunnel Router</text>
-      <text x="272" y="106" style="font-family:var(--mono); font-size:10px">Tunnel MTU=1420</text>
-      <text x="272" y="124" style="font-size:10px; fill:var(--bad)">&times; Packet too big!</text>
-
-      <!-- Dropped Red Cross -->
-      <line x1="395" y1="90" x2="415" y2="110" style="stroke:var(--bad); stroke-width:3"/>
-      <line x1="415" y1="90" x2="395" y2="110" style="stroke:var(--bad); stroke-width:3"/>
-
-      <!-- ICMP Path back -->
-      <path d="M 280 140 L 280 180 L 120 180" style="stroke:var(--bad); stroke-width:2; fill:none" stroke-dasharray="4,4"/>
-      <rect x="140" y="165" width="135" height="26" rx="3" style="fill:var(--bad-soft); stroke:var(--bad)"/>
-      <text x="207" y="182" text-anchor="middle" style="font-family:var(--mono); font-size:10px; fill:var(--bad)">ICMP Type 3 Code 4</text>
-
-      <!-- The Black Hole Firewall -->
-      <rect x="80" y="160" width="40" height="70" rx="4" style="fill:var(--bad); stroke:var(--bad)"/>
-      <text x="98" y="195" text-anchor="middle" class="on-fill" style="font-size:10px; font-weight:700" transform="rotate(-90 98 195)">FIREWALL</text>
-
-      <!-- Blocked ICMP -->
-      <line x1="125" y1="170" x2="135" y2="190" style="stroke:var(--bad); stroke-width:3"/>
-      <line x1="135" y1="170" x2="125" y2="190" style="stroke:var(--bad); stroke-width:3"/>
-      <text x="25" y="245" style="font-size:11px; font-weight:700; fill:var(--bad)">FIREWALL DROPS ALL ICMP!</text>
-      <text x="25" y="260" class="muted" style="font-size:10px">"Security Best Practice" dogma</text>
-      <text x="25" y="275" class="muted" style="font-size:10px">discards ICMP Type 3 Code 4.</text>
-
-      <!-- Destination Server -->
-      <rect x="580" y="60" width="130" height="80" rx="6" style="fill:var(--bg); stroke:var(--rule); stroke-width:1.5"/>
-      <text x="600" y="90" style="font-size:12px; font-weight:700">Server Host B</text>
-      <text x="600" y="112" style="font-family:var(--mono); font-size:11px">MTU = 1500</text>
-      <text x="590" y="130" class="muted" style="font-size:10px">Awaiting data bytes...</text>
-
-      <!-- Bottom Timeline Summary -->
-      <rect x="30" y="295" width="700" height="55" rx="6" style="fill:var(--bg); stroke:var(--rule)"/>
-      <text x="45" y="318" style="font-family:var(--mono); font-size:11px">SYN (64B) &check; &rarr; SYN-ACK (64B) &check; &rarr; ACK (64B) &check; &rarr; GET / (120B) &check; &rarr; 200 OK Small (200B) &check;</text>
-      <text x="45" y="338" style="font-family:var(--mono); font-size:11px; fill:var(--bad)">&times; Large Payload / TLS Certificate (1500B with DF=1) &rarr; DROPPED &rarr; ICMP DROPPED &rarr; SILENT FREEZE!</text>
+      <rect x="10" y="10" width="740" height="280" rx="8" style="fill:var(--panel); stroke:var(--rule); stroke-width:1.5"/>
+      <text x="30" y="38" style="font-family:var(--mono); font-size:14px; font-weight:700">An MTU black hole (the Step 91 lab)</text>
+      <rect x="30" y="60" width="120" height="70" rx="6" style="fill:var(--accent-soft); stroke:var(--accent); stroke-width:1.5"/>
+      <text x="45" y="85" style="font-size:12px; font-weight:700; fill:var(--accent)">ch1 (server)</text>
+      <text x="45" y="105" style="font-family:var(--mono); font-size:10px">MTU 1500, DF=1</text>
+      <text x="45" y="120" style="font-family:var(--mono); font-size:10px">MSS 1460</text>
+      <rect x="200" y="60" width="120" height="70" rx="6" style="fill:var(--bad-soft); stroke:var(--bad); stroke-width:1.5"/>
+      <text x="215" y="85" style="font-size:12px; font-weight:700; fill:var(--bad)">cloud firewall</text>
+      <text x="215" y="105" style="font-size:10px">drops all ICMP</text>
+      <text x="215" y="120" style="font-size:10px">except ping</text>
+      <rect x="370" y="60" width="140" height="70" rx="6" style="fill:var(--bg); stroke:var(--layer-network); stroke-width:1.5"/>
+      <text x="385" y="85" style="font-size:12px; font-weight:700; fill:var(--layer-network)">inet (router)</text>
+      <text x="385" y="105" style="font-family:var(--mono); font-size:10px">next link MTU 1400</text>
+      <text x="385" y="120" style="font-size:10px; fill:var(--bad)">1500 &gt; 1400: drop</text>
+      <rect x="580" y="60" width="140" height="70" rx="6" style="fill:var(--bg); stroke:var(--rule); stroke-width:1.5"/>
+      <text x="595" y="85" style="font-size:12px; font-weight:700">branch → bh1</text>
+      <text x="595" y="105" style="font-size:10px">client waiting for</text>
+      <text x="595" y="120" style="font-size:10px">the download</text>
+      <path d="M 150 80 L 368 80" style="stroke:var(--accent); stroke-width:2; fill:none" marker-end="url(#arr71)"/>
+      <text x="160" y="74" style="font-family:var(--mono); font-size:9px; fill:var(--accent)">1500 B, DF=1</text>
+      <path d="M 440 135 L 440 175 L 270 175 L 270 135" style="stroke:var(--bad); stroke-width:2; fill:none; stroke-dasharray:4 4" marker-end="url(#arr71)"/>
+      <text x="290" y="195" style="font-family:var(--mono); font-size:10px; fill:var(--bad)">ICMP type 3 code 4, next-hop MTU 1400: DROPPED</text>
+      <text x="30" y="235" style="font-family:var(--mono); font-size:11px">SYN, SYN-ACK, ACK (60 B) ✓   GET (100 B) ✓   ping (84 B) ✓</text>
+      <text x="30" y="258" style="font-family:var(--mono); font-size:11px; fill:var(--bad)">first full data segment (1500 B) ✗ → ICMP dropped → retransmit ✗ → backoff … stall</text>
     </svg>
-    <figcaption>The MTU Black Hole: The router drops the oversized packet and generates ICMP Type 3 Code 4, but a firewall drops the ICMP reply. Host A never learns to reduce packet size and hangs indefinitely.</figcaption>
+    <figcaption>The router did its job and the server did its job. The message that connects them was filtered.</figcaption>
   </figure>
+
+  <h3>Why small things work</h3>
+  <ul>
+    <li>The handshake (SYN, SYN-ACK, ACK) and <code>ping</code> with default size are under 100 bytes.</li>
+    <li>A health-check request and its <code>{"status":"UP"}</code> response fit in one small packet.</li>
+    <li>The first data that fills a whole segment is what dies: a big JSON response, a file, <code>ls -la</code> output, or a TLS server's certificate chain, which is often several kilobytes.</li>
+    <li>It's usually <em>one direction</em>: the side sending big packets toward the small hop is stuck; the other side may be fine.</li>
+  </ul>
+
+  <h3>Where the small hops come from</h3>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Path element</th><th>Overhead</th><th>MTU left (from 1500)</th><th>Source</th></tr></thead>
+    <tbody>
+      <tr><td>PPPoE (DSL, some fibre)</td><td>8 B</td><td>1492</td><td>RFC 2516: MRU must not exceed 1492</td></tr>
+      <tr><td>GRE over IPv4</td><td>24 B</td><td>1476</td><td>20 B outer IPv4 + 4 B GRE</td></tr>
+      <tr><td>WireGuard</td><td>60 B (IPv4 outer) / 80 B (IPv6 outer)</td><td>1440 / 1420</td><td>the usual 1420 = 1500 − 80 fits either outer family</td></tr>
+      <tr><td>IPsec ESP, AWS Site-to-Site VPN</td><td>varies by cipher</td><td>1446 (MSS 1406)</td><td>AWS docs: "does not support Path MTU Discovery"</td></tr>
+      <tr><td>VXLAN in a DC fabric</td><td>50 B (inner Ethernet + VXLAN + UDP + outer IPv4)</td><td>the fabric runs jumbo (9000+) instead</td><td>Step 56, Overlay Networks</td></tr>
+      <tr><td>AWS: Internet gateway, VPN, inter-Region (without a transit gateway)</td><td>—</td><td>1500, while inside a VPC instances use 9001 (inter-Region VPC peering: 8500)</td><td>AWS EC2 network MTU docs</td></tr>
+    </tbody>
+  </table>
+  </div>
 </section>
 
 <section>
-  <h2>Why Small Packets Work While Large Packets Freeze</h2>
-  <p>The deceptive nature of an MTU Black Hole arises because TCP handshakes and basic health checks consist of tiny packets:</p>
+  <h2>Three real write-ups</h2>
   <ul>
-    <li><strong>TCP 3-Way Handshake:</strong> SYN, SYN-ACK, and ACK packets contain only protocol headers and options (~40 to 64 bytes). They pass through the 1420-byte tunnel without issue.</li>
-    <li><strong>HTTP Health Checks:</strong> <code>GET /health</code> is ~100 bytes; the response <code>{"status":"UP"}</code> is ~150 bytes. Both easily fit inside any intermediate MTU.</li>
-    <li><strong>ICMP Ping:</strong> Default ping sends 56 or 64 bytes of payload. It easily traverses the link.</li>
-    <li><strong>Large Payloads &amp; TLS Handshakes:</strong> When the server transmits a TLS certificate chain (often 3,000 to 5,000 bytes) or returns a JSON API response larger than 1,420 bytes, TCP segments the data into full 1,500-byte frames with <code>DF=1</code>. The tunnel router cannot transmit them across the 1420-byte link, drops them, and generates an ICMP packet. When the firewall drops that ICMP notification, the connection enters an infinite silent retransmission loop.</li>
+    <li><strong>Cloudflare, 2015: ICMP delivered to the wrong server.</strong> Cloudflare's servers sat behind ECMP routing that hashed TCP flows on the full 4-tuple but ICMP only on source and destination IP. A Packet Too Big message about one server's connection could land on another server, and "when that happens the whole connection gets stuck". The users hit were mostly tunnelling IPv6. The interim fix was to lower the MTU of all IPv6 paths to 1280 and to enable RFC 4821 probing for IPv4; the lasting fix was a daemon that broadcasts every ICMP MTU message to all servers.<span class="sn"></span><span class="sidenote">Marek Majkowski, <a href="https://blog.cloudflare.com/path-mtu-discovery-in-practice/">"Path MTU discovery in practice"</a>, Cloudflare, 4 Feb 2015.</span></li>
+    <li><strong>AWS, documented: "queries appear to hang".</strong> Amazon Redshift's troubleshooting guide describes clients whose queries hang, caused by an MTU difference between 9001-byte jumbo-frame instances and the path. AWS's fix: add a security-group rule that allows ICMP "Destination Unreachable" (type 3, code 4) inbound, or set the client's MTU to 1500. "If you don't explicitly configure this ICMP inbound rule for your Amazon VPC security group, PMTUD is blocked."<span class="sn"></span><span class="sidenote"><a href="https://docs.aws.amazon.com/redshift/latest/mgmt/troubleshooting-connections.html">Amazon Redshift: Troubleshooting connection issues</a>; <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/network_mtu.html">EC2: Network MTU</a>.</span></li>
+    <li><strong>AWS, by design: tunnels that never send ICMP.</strong> AWS Site-to-Site VPN supports an MTU of 1446 bytes and an MSS of 1406, and "does not support Path MTU Discovery". Transit Gateway generates fragmentation-needed only for traffic entering on VPC and Connect attachments, not on VPN, Direct Connect or peering attachments, and it clamps the MSS itself. Behind a device like that, MSS clamping on your side isn't optional.<span class="sn"></span><span class="sidenote"><a href="https://docs.aws.amazon.com/vpn/latest/s2svpn/vpn-limits.html">AWS Site-to-Site VPN quotas: MTU</a>; <a href="https://docs.aws.amazon.com/vpc/latest/tgw/transit-gateway-quotas.html">Transit Gateway quotas: MTU</a>.</span></li>
   </ul>
 </section>
 
 <section>
-  <h2>Hands-On: Terminal Reproduction &amp; Diagnosis</h2>
-  <p>You can identify the exact Path MTU to any remote host using <code>ping</code> by setting the Don't Fragment bit and testing payload sizes.</p>
-
-  <ol class="steps" data-key="0071-mtu-cli">
-    <li>Test with a standard 1,500-byte packet on macOS (1,472 bytes ICMP payload + 8 bytes ICMP header + 20 bytes IPv4 header = 1,500 bytes):
-      <pre><code><span class="prompt">$ </span>ping -D -c 3 -s 1472 1.1.1.1
-<span class="out"># (Linux equivalent: ping -M do -c 3 -s 1472 1.1.1.1)</span></code></pre>
-      If the path supports a full 1,500-byte MTU, pings succeed. Now test 1 byte larger (<code>-s 1473</code>) and observe your kernel reject it immediately with <code>ping: sendto: Message too long</code>!
-    </li>
-    <li>If a VPN or tunnel hangs silently without response at <code>1472</code>, binary-search downward until replies succeed:
-      <pre><code><span class="prompt">$ </span>ping -D -c 3 -s 1392 1.1.1.1   <span class="out"># 1392 + 28 = 1420 bytes (WireGuard / IPsec MTU)</span></code></pre>
-      Add 28 bytes (IPv4 + ICMP headers) to the largest working <code>-s</code> value to find your exact Path MTU.
-    </li>
-    <li>Check your active macOS interface MTUs (compare physical <code>en0</code> against any active <code>utun*</code> VPN interfaces):
-      <pre><code><span class="prompt">$ </span>ifconfig | grep -E '^[a-z0-9]+:|mtu'
-<span class="out"># (On a Linux container/VM, you can also run: tracepath example.com)</span></code></pre>
-    </li>
+  <h2>Diagnosing it</h2>
+  <ol>
+    <li><strong>Find the largest packet that crosses the path</strong> with DF set. Payload + 28 (20 IPv4 + 8 ICMP) = packet size.
+      <pre><code><span class="prompt">$ </span>ping -D -c 2 -s 1472 1.1.1.1     <span class="out"># macOS: -D sets DF; 1472 + 28 = 1500</span>
+<span class="prompt">$ </span>ping -D -c 2 -s 1473 1.1.1.1     <span class="out"># ping: sendto: Message too long (your own interface is 1500)</span>
+<span class="prompt">$ </span>ping -M do -c 2 -s 1372 10.2.0.100   <span class="out"># Linux: -M do sets DF</span></code></pre>
+      If 1472 gets no reply but smaller sizes do, binary-search down. A reply like <code>Frag needed and DF set (mtu = 1400)</code> means PMTUD works and you're done; <em>silence</em> at a size that clearly should fit means ICMP is being lost. On Cisco IOS: <code>ping 10.2.0.100 size 1400 df-bit</code>, or extended <code>ping</code> with "Set DF bit" and "Sweep range of sizes" (that's CCNA v2.0 §2.4 material).</li>
+    <li><strong>Look at the socket.</strong> On Linux, <code>ss -ti</code> on the sending side shows <code>pmtu:1500</code> with growing <code>retrans</code> and <code>backoff</code>; <code>ip route get &lt;dst&gt;</code> shows <code>mtu 1400</code> in its cache line once an ICMP has been accepted.</li>
+    <li><strong>Capture on both sides of the small hop.</strong> The tell-tale <code>tcpdump</code> trace: the same full-size segment retransmitted with growing gaps; near the router you see <code>ICMP … unreachable - need to frag (mtu 1400)</code> leave; near the sender it never arrives.</li>
   </ol>
 </section>
 
 <section>
-  <h2>Three Production Solutions</h2>
+  <h2>The fixes, best first</h2>
+  <h3>1. Stop dropping the ICMP</h3>
+  <p>Let ICMPv4 type 3 (all codes, at least code 4) and ICMPv6 type 2 reach your hosts. A stateful firewall can do this precisely: conntrack marks ICMP errors that quote an existing flow as <code>related</code>, so <code>ct state established,related accept</code> admits them. For IPv6, RFC 4890 §4.3.1 lists Packet Too Big among the messages a firewall must not drop: without it, hosts keep sending packets that can never arrive. Rate-limit echo if you must; don't blanket-drop ICMP.</p>
 
-  <h3>Solution 1: Fix the Firewall (Permit PMTUD ICMP)</h3>
-  <p>The cleanest fix according to RFC 1191 and RFC 4821 is to stop dropping necessary ICMP control packets. Update security groups and firewalls to permit:</p>
+  <h3>2. Clamp the TCP MSS where you can't fix the path</h3>
+  <p>A router rewrites the MSS option in the SYNs it forwards, so both ends agree on segments that fit. It needs no ICMP at all, which is why it's the standard practice on every tunnel and VPN edge.</p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Platform</th><th>Command</th></tr></thead>
+    <tbody>
+      <tr><td>nftables (Linux)</td><td><code>tcp flags syn tcp option maxseg size set rt mtu</code> (route MTU − 40), or <code>… set 1360</code></td></tr>
+      <tr><td>iptables (legacy)</td><td><code>-t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu</code></td></tr>
+      <tr><td>Cisco IOS</td><td><code>interface Tunnel0</code> / <code>ip mtu 1400</code> / <code>ip tcp adjust-mss 1360</code></td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>Two limits. For IPv6 the clamp is MTU − 60, not − 40. And <strong>it only helps TCP</strong>: UDP has no MSS option, so QUIC (HTTP/3), DNS over UDP, WireGuard's own packets and any UDP-based VPN get nothing from it.</p>
+
+  <h3>3. Let the sender find the size itself (PLPMTUD)</h3>
+  <p>Packetization-layer PMTUD (RFC 4821 for TCP; RFC 8899, "DPLPMTUD", for UDP-based transports) treats loss of a big packet, rather than an ICMP message, as the signal, and probes sizes upward. It works through black holes.</p>
   <ul>
-    <li><strong>IPv4:</strong> ICMP Type 3, Code 4 (<em>Destination Unreachable: Fragmentation Needed and DF Set</em>).</li>
-    <li><strong>IPv6:</strong> ICMPv6 Type 2 (<em>Packet Too Big</em>). Note that IPv6 routers <strong>never fragment</strong> packets; Path MTU Discovery is mandatory in IPv6. Blocking ICMPv6 Type 2 breaks IPv6 traffic completely!</li>
+    <li><strong>Linux TCP:</strong> <code>net.ipv4.tcp_mtu_probing</code>: 0 = off (the default), 1 = "disabled by default, enabled when an ICMP black hole detected", 2 = always, starting from <code>tcp_base_mss</code> (kernel ip-sysctl docs).</li>
+    <li><strong>macOS TCP:</strong> black-hole detection is on by default; check with <code>sysctl net.inet.tcp.pmtud_blackhole_detection net.inet.tcp.pmtud_blackhole_mss</code> (1 and 1200 on this course's Mac).</li>
+    <li><strong>QUIC</strong> (RFC 9000 §14): "UDP datagrams MUST NOT be fragmented at the IP layer"; the DF bit "MUST be set if possible"; QUIC "MUST NOT be used if the network path cannot support a maximum datagram size of at least 1200 bytes"; and an endpoint "SHOULD use DPLPMTUD (Section 14.3) or PMTUD (Section 14.2.1)" to find out whether the path supports a larger size. So QUIC starts at 1200 and probes up.</li>
+    <li><strong>DNS:</strong> DNS Flag Day 2020 set the default EDNS buffer to 1232 bytes (1280 − 48 for IPv6 and UDP headers) because "IP fragmentation is unreliable on the Internet today". Bigger answers fall back to TCP.</li>
   </ul>
 
-  <h3>Solution 2: TCP MSS Clamping on Routers</h3>
-  <p>When you do not control external firewalls or intermediate networks, border routers can perform <strong>TCP MSS Clamping</strong>. The router inspects all passing TCP SYN packets, checks the advertised MSS option, and rewrites it to match the tunnel path:</p>
-  <pre><code># Linux iptables MSS Clamping:
-iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+  <h3>4. Size your own tunnels correctly</h3>
+  <p>Set the tunnel interface MTU to what really fits (WireGuard 1420, the IPsec value your cipher allows), so the router <em>you</em> own sends the ICMP and does the clamping, instead of some hop you don't control.</p>
 
-# Or explicitly clamp to 1360 (for 1400 MTU):
-iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360
-
-# Cisco IOS:
-interface Tunnel0
- ip tcp adjust-mss 1360</code></pre>
-  <p>Because both endpoints now believe the maximum segment size is 1,360 bytes, neither host ever transmits a packet larger than 1,400 bytes, completely bypassing the MTU bottleneck!</p>
-
-  <h3>Solution 3: OS-Level Black Hole Detection (PLPMTUD)</h3>
-  <p>RFC 4821 defines Packetization Layer Path MTU Discovery (PLPMTUD). The Linux kernel can automatically detect MTU black holes when TCP experiences repeated retransmissions, dynamically shrinking its segment size without relying on ICMP:</p>
-  <pre><code># Enable TCP MTU Probing in Linux sysctl:
-sudo sysctl -w net.ipv4.tcp_mtu_probing=1</code></pre>
+  <div class="widget fill-in">
+    <ol style="margin:.4rem 0; padding-left:1.3rem;">
+      <li style="margin-bottom:.8rem;">MSS for TCP over IPv4 on a path whose MTU is 1400: <input class="blank" data-answer="1360" size="5" aria-label="MSS for 1400 IPv4"></li>
+      <li style="margin-bottom:.8rem;">Minimum MTU of every IPv6 link (RFC 8200): <input class="blank" data-answer="1280" size="5" aria-label="IPv6 minimum MTU"></li>
+      <li style="margin-bottom:.8rem;">Smallest maximum datagram size a path must support for QUIC (RFC 9000): <input class="blank" data-answer="1200" size="5" aria-label="QUIC minimum"></li>
+      <li style="margin-bottom:.8rem;">The Linux sysctl that enables PLPMTUD for TCP: net.ipv4.<input class="blank" data-answer="tcp_mtu_probing" size="16" aria-label="sysctl name"></li>
+    </ol>
+  </div>
 </section>
 
+<section>
+  <h2>Hands-on: build a black hole in the <code>wan</code> lab, then fix it three ways [VM]</h2>
+  <div class="callout"><small>Verified against docs 2026-12 (nft(8), ping(8) from iputils, ss(8), kernel ip-sysctl, containerlab.dev); not yet run on your Mac — tell your teacher if any step's output differs.</small></div>
+  <p>Step 91's configs are in <code>labs/wan/step-91/</code> (read its <code>README.md</code>). The tunnels are off: bh1 in the branch reaches ch1 in the cloud VPC by plain routing across <code>inet</code>. The branch's access link (branch eth2 ↔ inet eth1) has an MTU of 1400, and the cloud edge firewall (<code>cloud.nft</code>) drops every ICMP message except ping. ch1 serves a 200 000-byte "download" on TCP 8080. The lab needs nftables and netem in the OrbStack kernel; <code>labs/preflight.sh</code> checks them. If you haven't built the edge image yet, do that first: <code>docker build -t neteng/frr-edge:10.7.1 "$COURSE/labs/wan/image"</code>.</p>
+  <ol class="steps" data-key="0071-mtu-lab">
+    <li><strong>[VM]</strong> Deploy and check that small things work:
+      <pre><code><span class="prompt">$ </span>cd "$COURSE/labs/wan"
+<span class="prompt">$ </span>STEP=step-91 clab deploy -t wan.clab.yml --reconfigure
+<span class="prompt">$ </span>docker exec clab-wan-bh1 ping -c2 10.2.0.100
+<span class="prompt">$ </span>docker exec clab-wan-ch1 ss -ltn</code></pre>
+      Expect replies, and listeners on <code>*:8080</code> and <code>*:5201</code>. If 8080 is missing, start it by hand: <code>docker exec -d clab-wan-ch1 socat TCP-LISTEN:8080,reuseaddr,fork SYSTEM:'head -c 200000 /dev/zero'</code>.
+    </li>
+    <li>The download hangs:
+      <pre><code><span class="prompt">$ </span>docker exec clab-wan-bh1 sh -c 'timeout 15 socat -u TCP:10.2.0.100:8080 STDOUT | wc -c'</code></pre>
+      Expect <code>0</code> after 15 seconds. The connection opened (the handshake is small) but not one byte of data arrived. The same with iperf3: <code>docker exec clab-wan-bh1 iperf3 -c 10.2.0.100 -R -t 3</code> (<code>-R</code> = the server sends) reports 0 bits/sec, while <code>iperf3 -c 10.2.0.100 -t 3</code> (the branch sends) works. Why the upload works is step 4.
+    </li>
+    <li>Prove it on the wire. In a second VM terminal capture on inet's link towards the cloud, then repeat the download in the first:
+      <pre><code><span class="prompt">$ </span>sudo ip netns exec clab-wan-inet tcpdump -nni eth3 -c 8 'icmp or (tcp port 8080 and greater 1400)'
+<span class="prompt">$ </span>docker exec clab-wan-bh1 sh -c 'timeout 10 socat -u TCP:10.2.0.100:8080 STDOUT | wc -c'
+<span class="prompt">$ </span>docker exec clab-wan-ch1 ss -ti sport = :8080
+<span class="prompt">$ </span>docker exec clab-wan-cloud nft list chain inet edge forward</code></pre>
+      Expect 1500-byte packets from 10.2.0.100 (tcpdump prints <code>length 1448</code>, the TCP payload; if you also see a multiple such as <code>length 2896</code>, that's a GSO super-packet that the sender's kernel hasn't cut into segments yet: veth passes it through whole, and the retransmissions are single 1448-byte segments) and lines like <code>IP 203.0.113.2 &gt; 10.2.0.100: ICMP 10.1.0.100 unreachable - need to frag (mtu 1400)</code>: inet did its job. <code>ss</code> on ch1 shows <code>pmtu:1500</code> and growing <code>retrans</code>/<code>backoff</code>: ch1 never heard. The counter on the <code>BAD HARDENING</code> rule in cloud's forward chain has gone up by one for every ICMP.
+    </li>
+    <li>Compare the two directions with DF pings (1372 + 28 = 1400 fits; 1373 doesn't):
+      <pre><code><span class="prompt">$ </span>docker exec clab-wan-bh1 ping -c2 -M do -s 1373 10.2.0.100
+<span class="prompt">$ </span>docker exec clab-wan-ch1 ping -c2 -W1 -M do -s 1373 10.1.0.100
+<span class="prompt">$ </span>docker exec clab-wan-ch1 ping -c2 -M do -s 1372 10.1.0.100</code></pre>
+      From bh1, expect <code>From 10.1.0.1 icmp_seq=1 Frag needed and DF set (mtu = 1400)</code>: branch itself is the router before the small link, and no firewall sits between it and bh1. That's why uploads work. From ch1, expect plain <code>100% packet loss</code>, with no message at all: that's the black hole. 1372 works both ways.
+    </li>
+    <li><strong>Fix 1, the real fix:</strong> let ICMP errors through, then retry:
+      <pre><code><span class="prompt">$ </span>docker exec clab-wan-cloud nft -f /lab/cloud-fixed.nft
+<span class="prompt">$ </span>docker exec clab-wan-bh1 sh -c 'timeout 15 socat -u TCP:10.2.0.100:8080 STDOUT | wc -c'
+<span class="prompt">$ </span>docker exec clab-wan-ch1 ip route get 10.1.0.100</code></pre>
+      Expect <code>200000</code> within a second, and a route line ending in <code>cache expires …sec mtu 1400</code>: ch1 learned the path MTU from the ICMP and will remember it for about 10 minutes.
+    </li>
+    <li>Put the mistake back and make ch1 forget what it learned:
+      <pre><code><span class="prompt">$ </span>docker exec clab-wan-cloud nft -f /lab/cloud.nft
+<span class="prompt">$ </span>docker exec clab-wan-ch1 ip route flush cache</code></pre>
+    </li>
+    <li><strong>Fix 2, MSS clamping on the branch router.</strong> Capture SYNs crossing the small link in the second terminal, load the clamp, retry:
+      <pre><code><span class="prompt">$ </span>sudo ip netns exec clab-wan-inet tcpdump -nni eth1 -c 2 'tcp[tcpflags] &amp; tcp-syn != 0'
+<span class="prompt">$ </span>docker exec clab-wan-branch nft -f /lab/branch-mss.nft
+<span class="prompt">$ </span>docker exec clab-wan-bh1 sh -c 'timeout 15 socat -u TCP:10.2.0.100:8080 STDOUT | wc -c'</code></pre>
+      Expect bh1's SYN to show <code>options [mss 1360,…]</code> on the wire (bh1 itself sent 1460), and <code>200000</code>. ch1 never needed an ICMP: it sends 1360-byte segments because that's what bh1 "asked for". Remove the clamp: <code>docker exec clab-wan-branch nft delete table ip mss</code>.
+    </li>
+    <li>The limit of fix 2: with the clamp still loaded, UDP and ICMP are untouched. Load it again and try <code>docker exec clab-wan-ch1 ping -c2 -W1 -M do -s 1400 10.1.0.100</code>: still silent loss. A QUIC server or a DNS server sending big UDP answers would be stuck the same way. Remove the clamp again.</li>
+    <li><strong>Fix 3, PLPMTUD on the sender</strong> (the firewall is still broken, no clamp):
+      <pre><code><span class="prompt">$ </span>docker exec clab-wan-ch1 ip route flush cache
+<span class="prompt">$ </span>docker exec clab-wan-ch1 sysctl -w net.ipv4.tcp_mtu_probing=1
+<span class="prompt">$ </span>docker exec clab-wan-bh1 bash -c 'time (timeout 30 socat -u TCP:10.2.0.100:8080 STDOUT | wc -c)'</code></pre>
+      Expect <code>200000</code>, but only after a pause: Linux first has to notice the black hole through a retransmission timeout, then it drops to a smaller segment (search starts from <code>tcp_base_mss</code>) and probes upward. It's a safety net, not a fix. Set it back with <code>sysctl -w net.ipv4.tcp_mtu_probing=0</code>.
+    </li>
+    <li>Clean up, or keep the lab for Step 93: <code>clab destroy -t wan.clab.yml --cleanup</code>.</li>
+  </ol>
+</section>
 
-  <h2>Code Implementation: Java &amp; Kotlin</h2>
+<section>
+  <h2>Free recall practice</h2>
+  <div class="recall" data-key="0071-pmtud-blackhole">
+    <p class="r-prompt">From memory: why can a server finish the TCP handshake and send small responses, yet hang forever on a 5 KB response across a VPN? Then give the three fixes in order of preference, with one limit of each.</p>
+    <div class="keypoints">
+      <ul>
+        <li>The handshake and small responses fit under the tunnel's MTU. The 5 KB response is cut into full-size segments (MSS 1460 → 1500-byte packets) with DF set.</li>
+        <li>The router before the small link drops them and sends ICMP type 3 code 4 (IPv6: Packet Too Big) with the next-hop MTU. A firewall, a load balancer sending it to the wrong host, or a device that never generates it means the sender never hears; it retransmits the same size until it times out.</li>
+        <li>Fix 1: allow ICMP errors (conntrack related; RFC 4890 for ICMPv6). Limit: you may not control the hop that filters, or the device may not send ICMP at all (AWS Site-to-Site VPN).</li>
+        <li>Fix 2: MSS clamping on the tunnel edge (MTU − 40 for IPv4, − 60 for IPv6). Limit: TCP only; QUIC, DNS and UDP VPNs aren't helped.</li>
+        <li>Fix 3: PLPMTUD / DPLPMTUD (RFC 4821, RFC 8899; Linux tcp_mtu_probing; QUIC starts at 1200 and probes). Limit: it reacts only after losses, so the first big transfer stalls for a while.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+  <h2>Code example: the largest DF packet your Mac will send, and what tunnels leave over</h2>
+  <p>Java 19 added <code>ExtendedSocketOptions.IP_DONTFRAGMENT</code>. With DF set, the OS refuses to send a UDP datagram bigger than the outgoing interface's MTU, exactly like <code>ping -D -s 1473</code> said "Message too long". Binary search finds that limit. It only sees your first hop: a smaller hop further on can only tell you through ICMP. Run it with Wi-Fi only, then with a VPN connected, and compare.</p>
   <div class="code-tabs">
-    <div class="tab-buttons">
+    <div class="code-tabs-nav">
       <button type="button" class="tab-btn active" data-lang="java">Java 25</button>
       <button type="button" class="tab-btn" data-lang="kotlin">Kotlin</button>
+      <button type="button" class="code-copy-btn" aria-label="Copy code">Copy</button>
     </div>
     <div class="tab-panel active" data-lang="java">
-      <div class="code-block-header">
-        <span class="code-lang-label">Java 25</span>
-        <button type="button" class="btn-copy" title="Copy code">Copy</button>
-      </div>
-      <pre><code>// PMTUD Black Hole &amp; MSS Clamp in Java
-public class PmtudEngine {
-    public static boolean detectBlackHole(int size, int mtu, boolean df, boolean icmpBlocked) {
-        return size &gt; mtu &amp;&amp; df &amp;&amp; icmpBlocked;
+      <pre><code>// MtuProbe.java · run: java MtuProbe.java 192.0.2.1
+// 1) Finds the largest UDP payload your OS will send with DF set toward a destination, by
+//    binary search: that's the MTU of your outgoing interface/route (Wi-Fi, a VPN's utun...)
+//    minus 28 bytes. It can't see a smaller hop further away: that needs ICMP feedback (ping -D).
+// 2) Prints the MTU and TCP MSS left over after common encapsulations.
+import java.io.IOException;
+import java.net.*;
+import jdk.net.ExtendedSocketOptions;
+
+public class MtuProbe {
+    static boolean sendsWithDf(DatagramSocket s, InetSocketAddress dst, int payload) {
+        try {
+            s.send(new DatagramPacket(new byte[payload], payload, dst));
+            return true;
+        } catch (IOException e) {          // "Message too long": bigger than the local MTU
+            return false;
+        }
     }
 
-    public static int clampMss(int mtu) {
-        return mtu - 40; // 20 bytes IP + 20 bytes TCP
+    public static void main(String[] args) throws Exception {
+        var dst = new InetSocketAddress(args.length &gt; 0 ? args[0] : "192.0.2.1", 9);  // discard port
+        try (var s = new DatagramSocket()) {
+            s.setOption(ExtendedSocketOptions.IP_DONTFRAGMENT, true);   // JDK 19+
+            int lo = 548, hi = 9000 - 28;                                // payload bounds
+            while (lo &lt; hi) {
+                int mid = (lo + hi + 1) / 2;
+                if (sendsWithDf(s, dst, mid)) lo = mid; else hi = mid - 1;
+            }
+            System.out.printf("largest DF payload toward %s: %d bytes -&gt; local MTU %d%n",
+                    dst.getHostString(), lo, lo + 28);
+        }
+        // name, bytes of overhead taken from a 1500-byte path (IPv4 outer headers)
+        Object[][] stack = {
+            {"plain Ethernet", 0}, {"PPPoE (RFC 2516)", 8}, {"GRE over IPv4", 24},
+            {"WireGuard, IPv4 outer", 60}, {"WireGuard, IPv6 outer", 80}, {"VXLAN (inner frame)", 50},
+        };
+        System.out.printf("%-24s %5s %9s %9s%n", "encapsulation", "MTU", "MSS IPv4", "MSS IPv6");
+        for (Object[] row : stack) {
+            int mtu = 1500 - (int) row[1];
+            System.out.printf("%-24s %5d %9d %9d%n", row[0], mtu, mtu - 40, mtu - 60);
+        }
+    }
+}
+/* Output on this course's Mac (Wi-Fi, no VPN), 2026-12:
+largest DF payload toward 192.0.2.1: 1472 bytes -&gt; local MTU 1500
+encapsulation              MTU  MSS IPv4  MSS IPv6
+plain Ethernet            1500      1460      1440
+PPPoE (RFC 2516)          1492      1452      1432
+GRE over IPv4             1476      1436      1416
+WireGuard, IPv4 outer     1440      1400      1380
+WireGuard, IPv6 outer     1420      1380      1360
+VXLAN (inner frame)       1450      1410      1390 */</code></pre>
+    </div>
+    <div class="tab-panel" data-lang="kotlin">
+      <pre><code>// MtuProbe.kt · same probe in Kotlin (top-level main; not compile-checked here)
+import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import jdk.net.ExtendedSocketOptions
+
+fun sendsWithDf(s: DatagramSocket, dst: InetSocketAddress, payload: Int): Boolean =
+    try { s.send(DatagramPacket(ByteArray(payload), payload, dst)); true }
+    catch (e: IOException) { false }                       // "Message too long"
+
+fun main(args: Array&lt;String&gt;) {
+    val dst = InetSocketAddress(args.getOrElse(0) { "192.0.2.1" }, 9)
+    DatagramSocket().use { s -&gt;
+        s.setOption(ExtendedSocketOptions.IP_DONTFRAGMENT, true)
+        var lo = 548
+        var hi = 9000 - 28
+        while (lo &lt; hi) {
+            val mid = (lo + hi + 1) / 2
+            if (sendsWithDf(s, dst, mid)) lo = mid else hi = mid - 1
+        }
+        println("largest DF payload toward ${dst.hostString}: $lo bytes -&gt; local MTU ${lo + 28}")
+    }
+    val stack = listOf("plain Ethernet" to 0, "PPPoE (RFC 2516)" to 8, "GRE over IPv4" to 24,
+        "WireGuard, IPv4 outer" to 60, "WireGuard, IPv6 outer" to 80, "VXLAN (inner frame)" to 50)
+    for ((name, overhead) in stack) {
+        val mtu = 1500 - overhead
+        println("%-24s %5d %9d %9d".format(name, mtu, mtu - 40, mtu - 60))
     }
 }</code></pre>
     </div>
-    <div class="tab-panel" data-lang="kotlin">
-      <div class="code-block-header">
-        <span class="code-lang-label">Kotlin</span>
-        <button type="button" class="btn-copy" title="Copy code">Copy</button>
-      </div>
-      <pre><code>// PMTUD Black Hole &amp; MSS Clamp in Kotlin
-fun detectBlackHole(size: Int, mtu: Int, df: Boolean, icmpBlocked: Boolean): Boolean =
-    size &gt; mtu &amp;&amp; df &amp;&amp; icmpBlocked
-
-fun clampMss(mtu: Int): Int = mtu - 40</code></pre>
-    </div>
   </div>
 
-  <h2>Interactive Code Practice: PMTUD Black Hole Detector & MSS Clamp Calculator</h2>
-  <div class="code-practice" data-key="0071-pmtud-mss-clamp">
+  <h2>Interactive Code Practice: simulate path-MTU discovery and its black holes</h2>
+  <div class="code-practice" data-key="0071-pmtud-simulator">
     <div class="practice-bar">
       <span class="practice-title">Interactive Code Practice · Java 25</span>
       <span class="runner-badge" title="Daemon connection status">checking runner…</span>
     </div>
-    <p class="practice-desc">Detect Path MTU Discovery (PMTUD) black holes and calculate TCP MSS clamping: 1) isBlackHole(packetSize, pathMtu, dfBit, icmpBlocked): drops into black hole if packetSize > pathMtu AND dfBit == true AND icmpBlocked == true; 2) calculateClampedMss(tunnelMtu): returns tunnelMtu - 40 (20-byte IP header + 20-byte TCP header).</p>
+    <p class="practice-desc">Implement <code>mss(mtu, ipv6)</code> and <code>send(...)</code>, a simulation of one full-size TCP segment crossing a path of hops. The first packet is sized from the smallest of the sender's MSS, the peer's MSS and an optional clamp. A hop whose MTU is too small drops it and sends "fragmentation needed"; that ICMP either reaches the sender (which shrinks the packet and tries again) or is filtered (a black hole). The 10 tests replay the lab: one bottleneck, filtered ICMP, MSS clamping, two bottlenecks, and a clamp that's set too high.</p>
     <div class="editor-shell">
-      <textarea class="practice-editor" spellcheck="false" autocomplete="off" autocapitalize="off" rows="15">public class Solution {
-    // 1. Returns true if packet silently vanishes without ICMP error
-    public static boolean isBlackHole(int packetSize, int pathMtu, boolean dfBit, boolean icmpBlocked) {
-        // TODO: implement
-        return false;
+      <textarea class="practice-editor" spellcheck="false" autocomplete="off" autocapitalize="off" rows="26">public class Solution {
+    /** Outcome of sending one full-size TCP segment along a path. */
+    public record Result(String outcome, int packetSize, int icmpReceived) {}
+
+    /** TCP MSS for a given MTU: minus 20 (IPv4) or 40 (IPv6) bytes of IP header, minus 20 of TCP. */
+    public static int mss(int mtu, boolean ipv6) {
+        // TODO: this is only right for IPv4
+        return mtu - 40;
     }
 
-    // 2. Returns clamped TCP MSS (pathMtu - 40 bytes)
-    public static int calculateClampedMss(int pathMtu) {
-        // TODO: implement
-        return 0;
+    /**
+     * The sender's interface MTU is senderMtu; the peer announced peerMss in its SYN; a router may
+     * have clamped the MSS to clampMss (0 = no clamping). The sender's first full-size packet is
+     * min(senderMtu - 40, peerMss, clampMss if &gt; 0) + 40 bytes, DF set, IPv4.
+     * Walk hopMtus in order. At the first hop whose MTU is smaller than the packet, that router
+     * drops it and sends ICMP "fragmentation needed" with its MTU. If i &gt;= icmpBlockedFrom the
+     * ICMP is filtered on its way back: return BLACK_HOLE with the stuck packet size. Otherwise the
+     * sender lowers its packet to that MTU, counts the ICMP and starts again from the first hop.
+     * If the packet fits every hop: DELIVERED.
+     */
+    public static Result send(int senderMtu, int peerMss, int clampMss, int[] hopMtus, int icmpBlockedFrom) {
+        // TODO: simulate path-MTU discovery; this version believes every packet arrives
+        return new Result("DELIVERED", Math.min(senderMtu - 40, peerMss) + 40, 0);
     }
 }</textarea>
     </div>
@@ -227,49 +387,63 @@ fun clampMss(mtu: Int): Int = mtu - 40</code></pre>
       <pre class="console-body"></pre>
     </div>
     <script type="text/plain" class="starter-code">public class Solution {
-    // 1. Returns true if packet silently vanishes without ICMP error
-    public static boolean isBlackHole(int packetSize, int pathMtu, boolean dfBit, boolean icmpBlocked) {
-        // TODO: implement
-        return false;
+    /** Outcome of sending one full-size TCP segment along a path. */
+    public record Result(String outcome, int packetSize, int icmpReceived) {}
+
+    /** TCP MSS for a given MTU: minus 20 (IPv4) or 40 (IPv6) bytes of IP header, minus 20 of TCP. */
+    public static int mss(int mtu, boolean ipv6) {
+        // TODO: this is only right for IPv4
+        return mtu - 40;
     }
 
-    // 2. Returns clamped TCP MSS (pathMtu - 40 bytes)
-    public static int calculateClampedMss(int pathMtu) {
-        // TODO: implement
-        return 0;
+    /**
+     * The sender's interface MTU is senderMtu; the peer announced peerMss in its SYN; a router may
+     * have clamped the MSS to clampMss (0 = no clamping). The sender's first full-size packet is
+     * min(senderMtu - 40, peerMss, clampMss if > 0) + 40 bytes, DF set, IPv4.
+     * Walk hopMtus in order. At the first hop whose MTU is smaller than the packet, that router
+     * drops it and sends ICMP "fragmentation needed" with its MTU. If i >= icmpBlockedFrom the
+     * ICMP is filtered on its way back: return BLACK_HOLE with the stuck packet size. Otherwise the
+     * sender lowers its packet to that MTU, counts the ICMP and starts again from the first hop.
+     * If the packet fits every hop: DELIVERED.
+     */
+    public static Result send(int senderMtu, int peerMss, int clampMss, int[] hopMtus, int icmpBlockedFrom) {
+        // TODO: simulate path-MTU discovery; this version believes every packet arrives
+        return new Result("DELIVERED", Math.min(senderMtu - 40, peerMss) + 40, 0);
     }
 }</script>
     <script type="text/plain" class="test-harness">
 // __STUDENT_CODE__
 
 public class Lab {
+    static int passed = 0, total = 0;
+    static final int NONE = Integer.MAX_VALUE;   // no ICMP filtering anywhere
+
+    static void check(String name, Object got, Object want) {
+        total++;
+        if (want.equals(got)) { passed++; System.out.println("PASS " + name); }
+        else System.out.println("FAIL " + name + ": expected " + want + ", got " + got);
+    }
+
+    static Solution.Result r(String o, int size, int icmp) { return new Solution.Result(o, size, icmp); }
+
     public static void main(String[] args) {
-        int passed = 0;
-        int total = 3;
-
-        // Test 1: 1500-byte packet over 1420 VPN tunnel with DF=true and ICMP blocked -> BLACK HOLE
-        boolean bh = Solution.isBlackHole(1500, 1420, true, true);
-        if (bh) {
-            passed++;
-        } else {
-            System.err.println("Test 1 failed: expected black hole for 1500 byte packet");
-        }
-
-        // Test 2: ICMP allowed enables normal PMTUD (no silent black hole)
-        boolean noBh = Solution.isBlackHole(1500, 1420, true, false);
-        if (!noBh) {
-            passed++;
-        } else {
-            System.err.println("Test 2 failed: expected false when ICMP is unblocked");
-        }
-
-        // Test 3: MSS Clamping calculation for 1420 MTU tunnel (1420 - 40 = 1380)
-        int mss = Solution.calculateClampedMss(1420);
-        if (mss == 1380) {
-            passed++;
-        } else {
-            System.err.println("Test 3 failed: expected clamped MSS 1380, got " + mss);
-        }
+        check("IPv4 MSS on Ethernet", Solution.mss(1500, false), 1460);
+        check("IPv6 MSS on a 1420 WireGuard tunnel", Solution.mss(1420, true), 1360);
+        check("IPv6 MSS at the 1280 minimum", Solution.mss(1280, true), 1220);
+        check("PMTUD works: one 1400 hop",
+              Solution.send(1500, 1460, 0, new int[]{1500, 1400, 1500}, NONE), r("DELIVERED", 1400, 1));
+        check("ICMP filtered: black hole",
+              Solution.send(1500, 1460, 0, new int[]{1500, 1400, 1500}, 0), r("BLACK_HOLE", 1500, 0));
+        check("MSS clamped to 1360: no ICMP needed",
+              Solution.send(1500, 1460, 1360, new int[]{1500, 1400, 1500}, 0), r("DELIVERED", 1400, 0));
+        check("two bottlenecks, two ICMPs",
+              Solution.send(1500, 1460, 0, new int[]{1500, 1450, 1400}, NONE), r("DELIVERED", 1400, 2));
+        check("first ICMP arrives, second is filtered",
+              Solution.send(1500, 1460, 0, new int[]{1500, 1450, 1400}, 2), r("BLACK_HOLE", 1450, 1));
+        check("peer's small MSS already fits",
+              Solution.send(1500, 1200, 0, new int[]{1500, 1400}, 0), r("DELIVERED", 1240, 0));
+        check("clamp too high still black-holes",
+              Solution.send(1500, 1460, 1380, new int[]{1500, 1400}, 0), r("BLACK_HOLE", 1420, 0));
 
         System.out.printf("Passed %d of %d tests.%nSUMMARY:%d/%d%n", passed, total, passed, total);
         if (passed != total) System.exit(1);
@@ -277,65 +451,99 @@ public class Lab {
 }
 </script>
     <script type="text/plain" class="solution-code">public class Solution {
-    public static boolean isBlackHole(int packetSize, int pathMtu, boolean dfBit, boolean icmpBlocked) {
-        return (packetSize > pathMtu) && dfBit && icmpBlocked;
+    /** Outcome of sending one full-size TCP segment along a path. */
+    public record Result(String outcome, int packetSize, int icmpReceived) {}
+
+    /** TCP MSS for a given MTU: minus 20 (IPv4) or 40 (IPv6) bytes of IP header, minus 20 of TCP. */
+    public static int mss(int mtu, boolean ipv6) {
+        return mtu - (ipv6 ? 40 : 20) - 20;
     }
 
-    public static int calculateClampedMss(int pathMtu) {
-        return pathMtu - 40;
+    /**
+     * The sender's interface MTU is senderMtu; the peer announced peerMss in its SYN; a router may
+     * have clamped the MSS to clampMss (0 = no clamping). The sender's first full-size packet is
+     * min(senderMtu - 40, peerMss, clampMss if > 0) + 40 bytes, DF set, IPv4.
+     * Walk hopMtus in order. At the first hop whose MTU is smaller than the packet, that router
+     * drops it and sends ICMP "fragmentation needed" with its MTU. If i >= icmpBlockedFrom the
+     * ICMP is filtered on its way back: return BLACK_HOLE with the stuck packet size. Otherwise the
+     * sender lowers its packet to that MTU, counts the ICMP and starts again from the first hop.
+     * If the packet fits every hop: DELIVERED.
+     */
+    public static Result send(int senderMtu, int peerMss, int clampMss, int[] hopMtus, int icmpBlockedFrom) {
+        int segment = Math.min(senderMtu - 40, peerMss);
+        if (clampMss > 0) segment = Math.min(segment, clampMss);
+        int packet = segment + 40, icmp = 0;
+        boolean again = true;
+        while (again) {
+            again = false;
+            for (int i = 0; i < hopMtus.length; i++) {
+                if (packet > hopMtus[i]) {
+                    if (i >= icmpBlockedFrom) return new Result("BLACK_HOLE", packet, icmp);
+                    packet = hopMtus[i];
+                    icmp++;
+                    again = true;
+                    break;
+                }
+            }
+        }
+        return new Result("DELIVERED", packet, icmp);
     }
 }</script>
-    <script type="application/json" class="hints-data">["A black hole occurs when packet size exceeds path MTU, DF bit forbids fragmentation, and firewalls block ICMP Destination Unreachable Type 3 Code 4 messages.", "TCP MSS clamp = `pathMtu - 40` (subtracting 20-byte IPv4 and 20-byte TCP headers).", "WireGuard/Geneve overlays typically clamp MSS to 1380 or 1410."]</script>
+    <script type="application/json" class="hints-data">["mss: the IP header is 20 bytes for IPv4 and 40 for IPv6; the TCP header is 20 either way.", "send: start with segment = min(senderMtu - 40, peerMss), then min with clampMss only if clampMss > 0. The packet is segment + 40.", "Loop over the hops. At the first hop with mtu < packet: if its index is >= icmpBlockedFrom, return BLACK_HOLE with the current packet size; otherwise set packet to that hop's MTU, count one ICMP, and restart the walk from hop 0.", "If a full walk finds no hop that is too small, return DELIVERED with the final packet size and the ICMP count."]</script>
   </div>
 
 <section>
-  <h2>Free Recall Practice</h2>
-  <div class="recall" data-key="0071-pmtud-blackhole">
-    <p class="r-prompt">Explain why a server can successfully complete a TCP handshake and return small HTTP responses, yet hang indefinitely when returning a 5 KB JSON payload across a VPN tunnel.</p>
-    <div class="keypoints">
-      <ul>
-        <li>TCP handshakes and small HTTP payloads fit comfortably within the reduced tunnel MTU (e.g. 1420 bytes).</li>
-        <li>The 5 KB payload causes TCP to segment data into full 1500-byte packets with the Don't Fragment (DF=1) bit set.</li>
-        <li>The tunnel router drops the oversized packet and generates an ICMP Type 3 Code 4 (Fragmentation Needed) packet.</li>
-        <li>A firewall or security group drops the inbound ICMP packet, creating an MTU Black Hole.</li>
-        <li>The server never learns why its packet was lost, endlessly retransmitting the 1500-byte segment until socket timeout.</li>
-      </ul>
-    </div>
-  </div>
-</section>
-
-<section>
-  <h2>Interactive Knowledge Check</h2>
+  <h2>Check yourself</h2>
   <div class="quiz" data-quiz-id="quiz-71">
     <div class="q" data-answer="2">
-      <p class="q-prompt">What exact ICMP message must be permitted through firewalls to allow IPv4 Path MTU Discovery to function?</p>
+      <p class="q-prompt">Which ICMP message must reach IPv4 senders for path MTU discovery to work?</p>
       <ol class="options">
-        <li data-why="Incorrect: Type 8 Code 0 is Echo Request (ping), not an MTU error signal.">ICMP Type 8 Code 0 (Echo Request)</li>
-        <li data-why="Incorrect: Type 0 Code 0 is Echo Reply, not an MTU notification.">ICMP Type 0 Code 0 (Echo Reply)</li>
-        <li data-why="Correct! IPv4 PMTUD relies on intermediate routers returning ICMP Type 3 Code 4 (Fragmentation Needed and DF Set) with the next-hop MTU.">ICMP Type 3 Code 4 (Destination Unreachable: Fragmentation Needed and DF Set)</li>
-        <li data-why="Incorrect: Type 11 Code 0 is TTL Exceeded (used by traceroute), not PMTUD.">ICMP Type 11 Code 0 (Time to Live Exceeded in Transit)</li>
+        <li data-why="Echo request is ping; PMTUD doesn't use it, and allowing it alone is exactly the lab's broken firewall.">Type 8 code 0: echo request (ping)</li>
+        <li data-why="Time exceeded is what traceroute relies on; it says nothing about packet size.">Type 11 code 0: TTL exceeded in transit</li>
+        <li data-why="Destination unreachable, fragmentation needed and DF set; RFC 1191 puts the next-hop MTU in it.">Type 3 code 4: fragmentation needed</li>
+        <li data-why="Redirects tell a host about a better first-hop router; they carry no MTU.">Type 5 code 1: redirect for the host</li>
       </ol>
-      <div class="q-explain">RFC 1191 specifies that routers notify senders of MTU bottlenecks using ICMP Type 3 Code 4 containing the next-hop MTU.</div>
-    </div>
-    <div class="q" data-answer="1">
-      <p class="q-prompt">How does TCP MSS Clamping on a border router eliminate MTU Black Hole issues without modifying end-user clients?</p>
-      <ol class="options">
-        <li data-why="Incorrect: Small TCP handshakes (SYN, SYN-ACK) fit well under 1400 bytes, allowing connections to establish cleanly.">It fragments all incoming UDP packets at the physical Layer 1 transceiver</li>
-        <li data-why="Correct! Small packets (handshake, small requests) pass through without issue. When large response packets exceeding the tunnel MTU are sent with DF=1, the intermediate router drops them and sends ICMP Type 3 Code 4. If firewalls drop that ICMP message, the sender never knows, hanging forever.">It rewrites the MSS option inside TCP SYN packets to force endpoints to send smaller segments</li>
-        <li data-why="Incorrect: TCP connection timeouts are caused by silent packet drops, not window scaling bugs.">It automatically converts all IPv4 packets into IPv6 jumbo frames</li>
-        <li data-why="Incorrect: PMTUD black holes occur due to ICMP filtering, not TLS certificate revocation.">It caches entire HTTP responses in router RAM before compressing them with gzip</li>
-      </ol>
-      <div class="q-explain">MSS Clamping rewrites the MSS option in the TCP SYN handshake so the hosts negotiate smaller segments that fit inside tunnel encapsulation headers.</div>
+      <div class="q-explain">Allow ICMPv4 type 3 (at least code 4) and ICMPv6 type 2; a stateful firewall admits them as related to the flow.</div>
     </div>
     <div class="q" data-answer="0">
-      <p class="q-prompt">Why is blocking ICMPv6 Type 2 (Packet Too Big) even more destructive in IPv6 networks than in IPv4?</p>
+      <p class="q-prompt">What exactly does TCP MSS clamping on a tunnel router change?</p>
       <ol class="options">
-        <li data-why="Correct! IPv6 completely prohibits in-flight router fragmentation, so blocking ICMPv6 Type 2 (Packet Too Big) breaks PMTUD and stalls large flows indefinitely.">IPv6 routers do not perform packet fragmentation; PMTUD is the sole mechanism to adapt packet size</li>
-        <li data-why="Incorrect: ICMPv6 drops never alter physical Ethernet duplex settings.">IPv6 switches automatically disable port duplex when ICMP is dropped</li>
-        <li data-why="Incorrect: IPv6 addresses do not require translation to function when MTU shrinks.">IPv6 addresses cannot be translated without ICMP type 2 translation tables</li>
-        <li data-why="Incorrect: BGP sessions do not automatically tear down solely because link MTU is below 4096 bytes.">IPv6 BGP peering sessions instantly drop when MTU falls below 4096 bytes</li>
+        <li data-why="The router lowers the MSS option in SYN and SYN-ACK segments it forwards, so both ends send segments that fit the tunnel.">the MSS option in forwarded SYNs, so both ends send less</li>
+        <li data-why="Clamping doesn't touch the DF bit; packets still aren't fragmented, they're just small enough not to need it.">the DF bit, so routers on the path may fragment again</li>
+        <li data-why="Interface MTUs are configured separately; the clamp only rewrites a TCP option in handshake segments.">the MTU of every interface along the path to the tunnel</li>
+        <li data-why="UDP has no MSS option; QUIC and WireGuard datagrams pass the clamp unchanged.">the length field of QUIC and WireGuard UDP datagrams</li>
       </ol>
-      <div class="q-explain">In IPv6, intermediate routers are strictly forbidden from fragmenting packets; senders must perform PMTUD, making ICMPv6 Packet Too Big indispensable.</div>
+      <div class="q-explain">Clamping works without any ICMP, which is why it's standard on tunnel edges; it only affects TCP.</div>
+    </div>
+    <div class="q" data-answer="3">
+      <p class="q-prompt">Why does filtering ICMPv6 Packet Too Big hurt IPv6 even more than filtering type 3 code 4 hurts IPv4?</p>
+      <ol class="options">
+        <li data-why="The 40-byte header lowers the MSS by 20 bytes compared with IPv4; it doesn't make every packet too big.">IPv6 headers are 40 bytes, so every IPv6 packet is too big</li>
+        <li data-why="Neighbour reachability uses Neighbor Solicitation and Advertisement (types 135/136), not echo or Packet Too Big.">IPv6 neighbours need Packet Too Big messages to stay alive</li>
+        <li data-why="TCP over IPv6 still carries an MSS option, and clamping works (with MTU minus 60).">IPv6 forbids the TCP MSS option, so clamping never works</li>
+        <li data-why="RFC 8200: only the source fragments in IPv6, never a router, so Packet Too Big is the only way a sender learns the path's limit.">routers never fragment, so Packet Too Big is the only signal</li>
+      </ol>
+      <div class="q-explain">RFC 4890 puts Packet Too Big on the list of ICMPv6 messages a firewall must not drop.</div>
+    </div>
+    <div class="q" data-answer="1">
+      <p class="q-prompt">After a new VPN goes live, big HTTPS downloads hang. You add MSS clamping and TCP downloads recover, but HTTP/3 pages from the same server still stall on large responses. Why?</p>
+      <ol class="options">
+        <li data-why="QUIC encrypts its own headers, but the DF bit lives in the IP header, which routers read as usual.">QUIC hides the IP header's DF bit from the routers on the path</li>
+        <li data-why="QUIC runs over UDP, which has no MSS option, so the clamp can't shrink its packets; QUIC relies on DPLPMTUD or working ICMP.">QUIC runs over UDP, so it carries no MSS option for the clamp</li>
+        <li data-why="QUIC requires paths that carry at least 1200 bytes and probes upward from there; a 1400-byte tunnel satisfies that.">QUIC refuses any path whose MTU is smaller than 1500 bytes</li>
+        <li data-why="Clamping rewrites SYNs as they pass; nothing on the client needs a restart.">QUIC only notices a new clamp after the client restarts</li>
+      </ol>
+      <div class="q-explain">Fix the path (ICMP, correct tunnel MTU) for UDP traffic; clamping covers TCP only.</div>
+    </div>
+    <div class="q" data-answer="0">
+      <p class="q-prompt">AWS documents that its Site-to-Site VPN supports an MTU of 1446 bytes and does not support path MTU discovery. What should the on-premises edge do?</p>
+      <ol class="options">
+        <li data-why="With no ICMP coming back, clamping TCP to the documented MSS (1406 or lower, depending on cipher) is what keeps TCP working.">clamp TCP MSS to 1406 or lower on the customer gateway</li>
+        <li data-why="Traffic over the VPN is limited to the tunnel MTU however large the LAN MTU is; bigger packets only make it worse.">raise the LAN MTU to 9001 so packets match the VPC</li>
+        <li data-why="Blocking ICMP removes the remaining signals; hosts would keep sending oversized segments.">block ICMP so hosts stop retrying large TCP segments</li>
+        <li data-why="AWS's docs say jumbo frames aren't supported over Site-to-Site VPN.">turn on jumbo frames on the VPN's outside interface</li>
+      </ol>
+      <div class="q-explain">When a device in the path won't send ICMP, make the segments small enough up front.</div>
     </div>
   </div>
 </section>
@@ -343,18 +551,18 @@ public class Lab {
 <section>
   <div class="source">
     <span class="box-label">Primary source</span>
-    <p><a href="https://www.rfc-editor.org/rfc/rfc1191.html">RFC 1191: Path MTU Discovery</a>. The foundational specification.</p>
-    <p><a href="https://www.rfc-editor.org/rfc/rfc4821.html">RFC 4821: Packetization Layer Path MTU Discovery</a> (PLPMTUD).</p>
+    <p><a href="https://www.rfc-editor.org/rfc/rfc8899.html">RFC 8899: Packetization Layer Path MTU Discovery for Datagram Transports</a> (2020); §1.1 is the best short list of why ICMP-based PMTUD fails in practice. Then the classics it builds on: <a href="https://www.rfc-editor.org/rfc/rfc1191.html">RFC 1191</a> (IPv4 PMTUD), <a href="https://www.rfc-editor.org/rfc/rfc8201.html">RFC 8201</a> (IPv6 PMTUD) and <a href="https://www.rfc-editor.org/rfc/rfc4821.html">RFC 4821</a> (PLPMTUD for TCP).</p>
+    <p>Incident write-ups: <a href="https://blog.cloudflare.com/path-mtu-discovery-in-practice/">Cloudflare, "Path MTU discovery in practice"</a> (2015) and AWS's <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/network_mtu.html">EC2 network MTU</a> page. For firewalls: <a href="https://www.rfc-editor.org/rfc/rfc4890.html">RFC 4890</a>.</p>
   </div>
   <div class="ask">
     <span class="box-label">Ask your teacher</span>
-    <p>Questions about TCP MSS Clamping, encapsulation tunnel overheads, or ICMP firewall policies? Ask your teacher in chat.</p>
+    <p>Anything unclear, or any lab output that differs: ask your teacher in chat. Bring your <code>tcpdump</code> and <code>ss -ti</code> output; they usually tell the whole story.</p>
   </div>
 </section>
 
 <nav class="lesson-nav">
-  <a class="prev" href="0070-outage-autopsy-facebook-2021.html"><small>&larr; Previous</small>0070 · Session 70: Outage Autopsy: The October 2021 Meta/Facebook Global Collapse — Computer Networking</a>
-  <a class="next" href="0086-outage-autopsy-automation-and-dnssec.html"><small>Next &rarr;</small>0086 · Outage 3: Automation Blast Radius &amp; DNS/Config Cascade</a>
+  <a class="prev" href="0070-outage-autopsy-facebook-2021.html"><small>&larr; Previous</small>Step 90 · Outage Autopsy: Meta (Facebook), 4 October 2021</a>
+  <a class="next" href="0086-outage-autopsy-automation-and-dnssec.html"><small>Next &rarr;</small>Step 92 · Outage Autopsy 3: Automation Blast Radius &amp; Config Cascades</a>
 </nav>
 
 </article>

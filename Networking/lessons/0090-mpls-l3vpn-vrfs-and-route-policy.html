@@ -1,0 +1,644 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Step 55 · MPLS L3VPN, VRFs &amp; Route Policy</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+<article class="page">
+
+<header>
+  <p class="crumbs"><a href="../index.html">Networking</a> · Part 2 — Senior Network Engineer · Step 55</p>
+  <h1>MPLS L3VPN, VRFs &amp; route policy</h1>
+  <p class="subtitle">Why one router needs several routing tables, how Linux and FRR build them, how prefix-lists and route-maps decide what goes where, why redistribution bites, and how service providers carry thousands of overlapping customer networks over one MPLS core with MP-BGP. It's also the vocabulary (RD, RT, VRF) that EVPN reuses in Step 57.</p>
+  <div class="meta"><span>~150–180 min</span><span>Tools: OrbStack VM (VRF and MPLS kernel support), Containerlab <code>bgp</code> lab, FRR <code>vtysh</code> (bgpd, ospfd, ldpd), <code>tcpdump</code>, Java 25</span><span class="badge interview">★★ interview</span><span class="badge prod">⚡ production</span><span class="badge interview">ENCOR v1.2 §2.2.a</span></div>
+</header>
+
+<section>
+  <div class="win">
+    <span class="box-label">Your win today</span>
+    <p>You'll turn the four-AS lab into a small service provider. Two customers, RED and BLUE, use the <em>same</em> 192.168.10.0/24, and the provider routers keep them apart with VRFs. You'll build it twice. First as VRF-lite, one VLAN and one BGP session per customer on every link, so you feel why it doesn't scale. Then as an RFC 4364 MPLS L3VPN, with route distinguishers and route targets carried in MP-BGP and a label stack you can see in tcpdump. You'll also write a route-target import resolver in Java, and be able to explain RD vs RT in an interview without hesitating.</p>
+  </div>
+
+  <div class="warmup">
+    <span class="box-label">Warm-up · from Step 52 (BGP Fundamentals) and Step 53 (BGP Attributes)</span>
+    <p>Two minutes, from memory, before you read on:</p>
+    <div class="recall" data-key="0090-warmup">
+      <p class="r-prompt">(1) Why does iBGP need next-hop-self or an IGP route to the external next hop? (2) In what order does a route-map evaluate its clauses, and what happens to a route that matches none of them?</p>
+      <div class="keypoints">
+        <p>(1) iBGP doesn't change NEXT_HOP, so internal routers receive the external peer's address and can't use the route unless they can reach it. (2) Clauses run in sequence-number order; the first clause that matches decides (permit, with its <code>set</code> actions, or deny). A route that matches no clause is denied: there's an implicit deny at the end.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>1 · Why one router needs several routing tables</h2>
+  <p class="lede">A routing table answers "where does a packet to X go?". Several real situations need different answers for the same X on one box.<span class="sn"></span><span class="sidenote"><a href="https://docs.kernel.org/networking/vrf.html" target="_blank" rel="noopener">Linux kernel docs: Virtual Routing and Forwarding (VRF)</a>; <a href="https://www.rfc-editor.org/rfc/rfc4364.html" target="_blank" rel="noopener">RFC 4364</a> for the provider version.</span></p>
+  <ul>
+    <li><strong>Overlapping customers.</strong> A provider (or a cloud, or a managed-services team) serves two companies that both use 192.168.10.0/24 from RFC 1918. One table can't hold two different routes for the same prefix.</li>
+    <li><strong>Management separation.</strong> SSH, SNMP, gNMI and syslog to a router should keep working when the data plane is broken or under attack, and data-plane routes (a default route from the Internet) must never steer management traffic. Most network operating systems put the management port in a <code>mgmt</code> VRF. Containerlab's <code>eth0</code> is the same idea.</li>
+    <li><strong>Segmentation.</strong> Guest Wi-Fi, PCI payment systems and OT networks each get a VRF, and traffic crosses between them only through a firewall.</li>
+  </ul>
+  <p>A <strong class="term">VRF (Virtual Routing and Forwarding)</strong> instance is a separate routing table and FIB with its own set of interfaces. A packet arriving on an interface in VRF RED is looked up in RED's table only. <strong>VRF-lite</strong> means using VRFs hop by hop without MPLS. Every router on the path has the VRF, and every link carries a separate subinterface (VLAN) per VRF, often with a separate routing session each.</p>
+
+  <h3>VRFs on Linux and in FRR</h3>
+  <p>Linux implements VRFs as an L3 master device (l3mdev). You create a <code>vrf</code> device bound to a routing table, and enslave interfaces to it, much like adding a port to a bridge:</p>
+  <pre><code>ip link add RED type vrf table 10        # VRF device bound to routing table 10
+ip link set RED up
+ip link set eth1 master RED              # eth1's connected routes now live in table 10
+ip route add table 10 unreachable default metric 4278198272   # stop lookups falling through
+ip route show vrf RED                    # RED's table
+ping -I RED 192.168.20.100               # a socket bound to the VRF
+ip vrf exec RED ssh admin@192.168.20.100 # run any program inside the VRF (needs cgroup support)</code></pre>
+  <p>The kernel docs recommend that last unreachable default with a huge metric. Without it, a lookup that misses in table 10 can continue to the next table in the policy-routing rules and leak into the global table. FRR's zebra picks up the VRF device automatically. You then write <code>router bgp 65100 vrf RED</code>, read <code>show ip route vrf RED</code> and so on.</p>
+  <table>
+    <thead><tr><th>Intent</th><th>Linux + FRR</th><th>Cisco IOS XE</th></tr></thead>
+    <tbody>
+      <tr><td>Create a VRF</td><td><code>ip link add RED type vrf table 10</code>; FRR: <code>vrf RED</code></td><td><code>vrf definition RED</code> / <code>address-family ipv4</code></td></tr>
+      <tr><td>Put an interface in it</td><td><code>ip link set eth1 master RED</code></td><td><code>interface g0/1</code> / <code>vrf forwarding RED</code> (this <strong>deletes the interface's IP address</strong>; re-enter it)</td></tr>
+      <tr><td>Routing table</td><td><code>show ip route vrf RED</code></td><td><code>show ip route vrf RED</code></td></tr>
+      <tr><td>Ping from it</td><td><code>ping -I RED 192.168.20.100</code></td><td><code>ping vrf RED 192.168.20.100</code></td></tr>
+      <tr><td>BGP per VRF</td><td><code>router bgp 65100 vrf RED</code></td><td><code>router bgp 65100</code> / <code>address-family ipv4 vrf RED</code></td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2>2 · Route policy: prefix-lists, route-maps, tags and communities</h2>
+  <p>Once routes move between VRFs, protocols and companies, every boundary needs a filter. The building blocks are the same in FRR and Cisco IOS:</p>
+  <ul>
+    <li><strong>Prefix-list:</strong> matches a prefix <em>and its length</em>, which an ACL can't do cleanly. <code>ip prefix-list LAN seq 10 permit 192.168.10.0/24</code> matches exactly that /24. <code>… 10.0.0.0/8 le 32</code> matches 10/8 and anything inside it. <code>… 0.0.0.0/0 ge 25</code> matches any prefix longer than /24. Entries are checked in sequence order, the first match wins, and anything left over is denied.</li>
+    <li><strong>Route-map:</strong> an ordered list of <code>permit</code>/<code>deny</code> clauses, each with <code>match</code> conditions (prefix-list, community, AS-path regex, <code>rpki invalid</code>, tag) and <code>set</code> actions (local-preference, community, prepend, tag, metric). Again the first match wins and the end is an implicit deny. <code>on-match next</code> (FRR) or <code>continue</code> (IOS) lets a matched route carry on to a later clause.</li>
+    <li><strong>Communities and tags as glue:</strong> mark a route where you learn it (<code>set community 65100:1001</code> "learned from customer"), and decide at every exit by matching the mark instead of repeating prefix lists. IGPs carry a similar 32-bit <strong>route tag</strong>.</li>
+    <li><strong>An ACL is not a prefix-list.</strong> CCNA §4.6's standard/extended ACLs filter packets on an interface. Using one as a route filter matches only the network address, so <code>10.0.0.0</code> would match 10.0.0.0/8, /16 and /24 alike. Use prefix-lists for routes.</li>
+  </ul>
+
+  <h3>Redistribution pitfalls</h3>
+  <p>Redistribution copies routes from one protocol or VRF into another: <code>redistribute connected</code>, <code>redistribute ospf</code>, <code>redistribute bgp</code>. Each copy is a place to get hurt:</p>
+  <ol>
+    <li><strong>Never redistribute a full BGP table into an IGP.</strong> A million external LSAs will melt OSPF. Send a default route or a short, filtered list.</li>
+    <li><strong>Two-way redistribution at two points loops.</strong> Routes go OSPF → BGP at router A and BGP → OSPF at router B, and come back looking like new routes. Administrative distance makes it worse: an OSPF external (110) can beat the iBGP copy (200), or the eBGP copy (20) can beat the original. Fix it by tagging on the way in (<code>set tag 100</code>), denying that tag on the way back (<code>match tag 100</code> → deny), and filtering with prefix-lists.</li>
+    <li><strong><code>redistribute connected</code> takes everything connected</strong>, including management and transfer links. Always attach a route-map.</li>
+    <li><strong>Metrics and attributes don't translate.</strong> Redistributed routes get a seed metric (OSPF default 20, or 1 for BGP on Cisco IOS; type E2), and in BGP ORIGIN <code>?</code> (incomplete), which loses step 6 of the decision process to <code>i</code>.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>3 · MPLS in one screen</h2>
+  <p><strong class="term"><a href="../reference/glossary.html#mpls">MPLS</a></strong> (RFC 3031) forwards on a short label instead of the IP header. An ingress router pushes a 32-bit <strong>label stack entry</strong> (RFC 3032) between the Ethernet header and the IP packet ("layer 2.5"; EtherType 0x8847):</p>
+  <pre><code> 0                   1                   2                   3
+|  Label (20 bits)                      | TC (3) |S| TTL (8 bits)  |
+   label value       traffic class (QoS, RFC 5462)  S = bottom of stack</code></pre>
+  <ul>
+    <li><strong>Routers in the core (LSRs)</strong> do one lookup in a label table (the LFIB) and <strong>swap</strong> the label; the ingress <strong>pushes</strong> and the egress <strong>pops</strong>. With <strong>penultimate hop popping</strong> (PHP), the router <em>before</em> the egress pops the outer label, so the egress does one lookup instead of two. The egress requests PHP by advertising the reserved label 3 (implicit null); label 0 (explicit null) keeps the label so the TC bits survive to the last hop.</li>
+    <li><strong>Labels are handed out</strong> by LDP (RFC 5036: one label per IGP prefix, following the IGP's shortest path), RSVP-TE (traffic-engineered tunnels), or Segment Routing (labels carried in IS-IS/OSPF; see Step 51).</li>
+    <li><strong>Why bother when IP lookup is fast?</strong> Because the core no longer needs to know customer or Internet routes. Provider (P) routers carry only labels for the provider's own loopbacks: a <strong>BGP-free core</strong>. And the label stack can name a VRF at the far end, which is exactly what L3VPN needs.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>4 · MPLS L3VPN (RFC 4364): RD, RT and VPNv4</h2>
+  <figure class="fullwidth" style="max-width:37rem">
+    <svg class="dia" viewBox="0 0 600 200" role="img" aria-label="CE r1 connects to PE r2; PE r2 connects over the MPLS core to PE r3; PE r3 connects to CE r4. The PEs exchange VPNv4 routes over iBGP. The packet carries a VPN label inside a transport label.">
+      <rect x="10" y="70" width="80" height="50" rx="6" class="box"/><text x="50" y="92" text-anchor="middle" style="font-weight:700">CE r1</text><text x="50" y="108" text-anchor="middle" class="muted" style="font-size:9px">RED site A</text>
+      <rect x="140" y="60" width="110" height="70" rx="6" class="box" style="stroke:var(--accent);"/><text x="195" y="85" text-anchor="middle" style="font-weight:700">PE r2</text><text x="195" y="102" text-anchor="middle" class="muted" style="font-size:9px">VRF RED · VRF BLUE</text><text x="195" y="116" text-anchor="middle" class="muted" style="font-size:9px">push VPN + transport</text>
+      <rect x="350" y="60" width="110" height="70" rx="6" class="box" style="stroke:var(--accent);"/><text x="405" y="85" text-anchor="middle" style="font-weight:700">PE r3</text><text x="405" y="102" text-anchor="middle" class="muted" style="font-size:9px">VRF RED · VRF BLUE</text><text x="405" y="116" text-anchor="middle" class="muted" style="font-size:9px">pop VPN label → VRF</text>
+      <rect x="510" y="70" width="80" height="50" rx="6" class="box"/><text x="550" y="92" text-anchor="middle" style="font-weight:700">CE r4</text><text x="550" y="108" text-anchor="middle" class="muted" style="font-size:9px">RED site B</text>
+      <line class="line" x1="90" y1="95" x2="140" y2="95"/><line class="line" x1="460" y1="95" x2="510" y2="95"/>
+      <line class="line" x1="250" y1="95" x2="350" y2="95" style="stroke-width:3; stroke:var(--accent);"/>
+      <text x="300" y="88" text-anchor="middle" style="font-size:9px; font-weight:700">MPLS core</text>
+      <text x="300" y="112" text-anchor="middle" class="muted" style="font-size:9px">(P routers here)</text>
+      <path d="M195 60 C 230 10, 370 10, 405 60" style="fill:none; stroke:var(--ok); stroke-dasharray:4 3; stroke-width:1.5"/>
+      <text x="300" y="28" text-anchor="middle" style="font-size:10px; fill:var(--ok); font-weight:600">iBGP VPNv4: RD:prefix, RT, VPN label</text>
+      <text x="115" y="150" text-anchor="middle" class="muted" style="font-size:9px">eBGP / static / OSPF</text>
+      <text x="485" y="150" text-anchor="middle" class="muted" style="font-size:9px">eBGP / static / OSPF</text>
+      <text x="300" y="178" text-anchor="middle" style="font-size:10px">on the wire: [transport label][VPN label][customer IP packet]</text>
+    </svg>
+    <figcaption>RFC 4364 roles. CEs are ordinary customer routers. PEs hold a VRF per customer and speak MP-BGP to each other. P routers only switch labels and know nothing about customers.</figcaption>
+  </figure>
+  <ul>
+    <li><strong>CE (customer edge)</strong> routers peer with their PE using eBGP, static routes or OSPF, unaware of the VPN. <strong>PE (provider edge)</strong> routers hold one VRF per customer per site. <strong>P (provider)</strong> routers in the core only swap labels.</li>
+    <li><strong>MP-BGP (RFC 4760)</strong> lets BGP carry other address families. The VPNv4 family (AFI 1, SAFI 128) carries a 12-byte "VPN-IPv4 address", <strong>RD + IPv4 prefix</strong>, plus a label. PEs usually peer over iBGP to route reflectors, with loopbacks as next hops.</li>
+    <li><strong>Route Distinguisher (RD):</strong> 8 bytes, written like <code>65100:10</code>, prepended to the prefix so that RED's 192.168.10.0/24 and BLUE's 192.168.10.0/24 become different VPNv4 routes. <em>It only makes routes unique.</em> It says nothing about who may import them.</li>
+    <li><strong>Route Target (RT):</strong> an extended community (RFC 4360) attached on export (<code>rt vpn export</code>) and matched on import (<code>rt vpn import</code>). <em>RTs decide membership and topology:</em> a full mesh when every site imports and exports the same RT; hub-and-spoke when spokes import only the hub's RT; extranet or shared services when RED also imports the RT of a DNS/NTP VRF.</li>
+    <li><strong>Two labels.</strong> The <em>inner</em> VPN label, advertised with the VPNv4 route, tells the egress PE which VRF (or prefix) the packet belongs to. The <em>outer</em> transport label (from LDP or SR) gets the packet to the egress PE's loopback. P routers look only at the outer label.</li>
+  </ul>
+  <p><strong>Classic L3VPN mistakes</strong> interviewers love:</p>
+  <ul>
+    <li><strong>Mixing up RD and RT.</strong> The RD makes routes unique; the RT decides where they're imported.</li>
+    <li><strong>Every customer site uses the same private ASN.</strong> Site B then drops site A's routes, because its own AS is in the path. The fix is <code>as-override</code> on the PE or <code>allowas-in</code> on the CE.</li>
+    <li><strong>A next hop without a label.</strong> The PE loopback must be a /32 that has a transport label. Summarise loopbacks and the label-switched path breaks.</li>
+    <li><strong>MTU.</strong> Each label adds 4 bytes, so a customer's 1500-byte packet needs 1508 in the core.</li>
+  </ul>
+
+  <h3>Where this sits in 2027</h3>
+  <ul>
+    <li><strong>Service providers</strong> still sell MPLS L3VPN as "MPLS WAN". Enterprises increasingly replace it with SD-WAN over Internet links (Step 60), but carriers, mobile backhaul and many large enterprises and DC interconnects run it.</li>
+    <li><strong>SR-MPLS</strong> (RFC 8660) replaces LDP and RSVP-TE in new builds: the IGP distributes the labels, so there's one protocol fewer. The VPN layer above it is unchanged.</li>
+    <li><strong>SRv6</strong> (RFC 8986) drops MPLS altogether: the "labels" are IPv6 addresses (SIDs), and RFC 9252 carries L3VPN services over it. It's growing in large SP and cloud backbones.</li>
+    <li><strong>EVPN</strong> (RFC 7432, with RFC 9136 type-5 IP prefix routes) reuses the same RD/RT/VRF machinery and increasingly carries L3VPN services too. In the data centre it rides on VXLAN: an <strong>L3VNI per VRF</strong> plays the role of the VPN label. That's Step 57 (MP-BGP EVPN), so everything you learn here transfers directly.</li>
+  </ul>
+
+  <h3>Practice: VRFs and L3VPN</h3>
+  <div class="widget fill-in">
+    <ol style="margin:.4rem 0; padding-left:1.3rem;">
+      <li style="margin-bottom:.8rem;">
+        The 8-byte value that makes overlapping customer prefixes unique in MP-BGP:<br>
+        Answer = <input class="blank" data-answer="RD|route distinguisher|Route Distinguisher" size="20" aria-label="RD">
+      </li>
+      <li style="margin-bottom:.8rem;">
+        The extended community a VRF matches on import:<br>
+        Answer = <input class="blank" data-answer="RT|route target|Route Target|route-target" size="14" aria-label="RT">
+      </li>
+      <li style="margin-bottom:.8rem;">
+        Size in bits of the label field in an MPLS label stack entry:<br>
+        Bits = <input class="blank" data-answer="20" size="4" aria-label="Label bits">
+      </li>
+      <li>
+        Router role that switches labels and holds no customer routes:<br>
+        Role = <input class="blank" data-answer="P|P router|provider|provider router" size="12" aria-label="Role">
+      </li>
+    </ol>
+  </div>
+</section>
+
+<section>
+  <h2>Hands-on: two customers, one provider [VM]</h2>
+  <div class="callout"><small>Verified against docs 2026-12 (docs.frrouting.org: BGP L3VPN VRFs, ldpd, zebra; kernel VRF and MPLS sysctl docs; netlab's FRR MPLS/VPN templates); not yet run on your Mac — tell your teacher if any step's output differs.</small></div>
+  <p>Same <code>bgp</code> topology, new roles. r2 and r3 become two PEs of one provider, AS65100, joined by their core link eth2. r1 (AS65001) and r4 (AS65004) become customer RED's CEs for site A (h1, 192.168.10.0/24) and site B (h2, 192.168.20.0/24). Customer BLUE is simulated on the PEs themselves: a dummy interface <code>blue-lan</code> in VRF BLUE carries <strong>192.168.10.0/24 on r2</strong> and 192.168.20.0/24 on r3, exactly RED's prefixes. The links r1–r3 and r2–r4 are unused in this step.</p>
+  <pre><code>  h1 .100 -- r1 (CE RED-A, AS65001) eth2 --- eth1 r2 (PE1, AS65100) eth2 ==core== eth2 r3 (PE2) eth3 --- eth2 r4 (CE RED-B, AS65004) -- h2 .100
+  192.168.10.0/24             10.0.12.0/31      VRF RED + BLUE    10.0.23.0/31      VRF RED + BLUE   10.0.34.0/31        192.168.20.0/24
+                                                blue-lan 192.168.10.1/24             blue-lan 192.168.20.1/24</code></pre>
+  <ol class="steps" data-key="0090-preflight">
+    <li><strong>[VM]</strong> Load the kernel's MPLS modules and run the preflight check:
+      <pre><code><span class="prompt">vm$ </span>sudo modprobe mpls_router mpls_iptunnel
+<span class="prompt">vm$ </span>ls /sys/module | grep mpls
+<span class="prompt">vm$ </span>sudo bash "$COURSE/labs/preflight.sh" | grep -E 'VRF|MPLS|802.1Q'</code></pre>
+      You want <code>mpls_router</code> and <code>mpls_iptunnel</code> listed, and <code>ok</code> for VRF, 802.1Q and MPLS. <code>mpls_iptunnel</code> lets an IP route push labels. <strong>If MPLS is MISSING</strong> (OrbStack builds its own kernel), do Part A only and tell your teacher. VRF-lite needs just VRF and 802.1Q support.</li>
+  </ol>
+
+  <h3>Part A: VRF-lite (<code>labs/bgp/step-55-vrflite/</code>)</h3>
+  <p>Each PE has VRFs RED (table 10) and BLUE (table 20). The core link carries one VLAN subinterface per VRF, <code>eth2.10</code> and <code>eth2.20</code>, and both use 10.0.23.0/31, on purpose. Inside each VRF, r2 and r3 run their own iBGP session with <code>next-hop-self</code>.</p>
+  <ol class="steps" data-key="0090-vrflite">
+    <li>Deploy and look at the separate tables on PE r2:
+      <pre><code><span class="prompt">vm$ </span>cd "$COURSE/labs/bgp"
+<span class="prompt">vm$ </span>STEP=step-55-vrflite clab deploy -t bgp.clab.yml --reconfigure
+<span class="prompt">vm$ </span>docker exec clab-bgp-r2 ip -br link show type vrf
+<span class="prompt">vm$ </span>docker exec clab-bgp-r2 ip route show vrf RED
+<span class="prompt">vm$ </span>docker exec clab-bgp-r2 ip route show vrf BLUE
+<span class="prompt">vm$ </span>docker exec clab-bgp-r2 vtysh -c 'show bgp vrf all summary'</code></pre>
+      192.168.10.0/24 appears in <em>both</em> tables: in RED via the CE (10.0.12.0, learned by BGP), in BLUE as a connected route on <code>blue-lan</code>. 10.0.23.0/31 is connected in both, via different subinterfaces.</li>
+    <li>Test both customers end to end:
+      <pre><code><span class="prompt">vm$ </span>docker exec clab-bgp-h1 ping -c 3 192.168.20.100
+<span class="prompt">vm$ </span>docker exec clab-bgp-r2 ping -c 3 -I BLUE 192.168.20.1</code></pre>
+      RED's hosts reach each other through r1 → r2 → r3 → r4. The second ping leaves r2 inside BLUE (source 10.0.23.0, the address of BLUE's subinterface <code>eth2.20</code>) and reaches BLUE's LAN on r3. The overlapping addresses never meet.</li>
+    <li>See why next-hop-self is there. Remove it in RED on r2, then look at r3:
+      <pre><code><span class="prompt">vm$ </span>docker exec clab-bgp-r2 vtysh -c 'configure terminal' -c 'router bgp 65100 vrf RED' \
+      -c 'address-family ipv4 unicast' -c 'no neighbor 10.0.23.1 next-hop-self'
+<span class="prompt">vm$ </span>docker exec clab-bgp-r3 vtysh -c 'show bgp vrf RED ipv4 unicast 192.168.10.0/24'</code></pre>
+      r3 now has the route with next hop 10.0.12.0, the CE's address, which r3 can't reach: <code>inaccessible</code>, not installed. Put the line back.</li>
+    <li>Count the cost. For 2 VRFs over 1 core link you configured 2 subinterfaces and 2 BGP sessions. A provider with 500 customers over a 20-router core would need 500 VLANs and 500 sessions on <em>every</em> link, plus a VRF on every core router. That's the scaling wall L3VPN removes. Destroy the lab: <code>clab destroy -t bgp.clab.yml --cleanup</code>.</li>
+  </ol>
+
+  <h3>Part B: MPLS L3VPN (<code>labs/bgp/step-55/</code>)</h3>
+  <p>The same customers and VRFs, built the RFC 4364 way. The core link is a single untagged interface running OSPF (loopback reachability) and LDP (transport labels). One iBGP session between the PE loopbacks carries VPNv4 for every customer. Each VRF exports with its own RD and RT (RED 65100:10, BLUE 65100:20) and a per-VRF VPN label (<code>label vpn export auto</code>). <code>r2.sh</code> turns on kernel MPLS: <code>net.mpls.platform_labels</code>, and <code>net.mpls.conf.eth2.input=1</code> on the core link. The route-map <code>BLUE-SRC</code> (<code>ip protocol bgp route-map BLUE-SRC</code> under <code>vrf BLUE</code>) gives BLUE's VPN routes the source address 192.168.10.1, so pings from r2 itself come from BLUE's LAN.</p>
+  <ol class="steps" data-key="0090-l3vpn">
+    <li>Deploy and check the core first: IGP, then LDP:
+      <pre><code><span class="prompt">vm$ </span>STEP=step-55 clab deploy -t bgp.clab.yml --reconfigure
+<span class="prompt">vm$ </span>docker exec clab-bgp-r2 sysctl net.mpls.conf.eth2.input
+<span class="prompt">vm$ </span>docker exec -it clab-bgp-r2 vtysh
+<span class="prompt">r2# </span>show ip ospf neighbor
+<span class="prompt">r2# </span>show mpls ldp neighbor
+<span class="prompt">r2# </span>show mpls ldp binding</code></pre>
+      Expect <code>net.mpls.conf.eth2.input = 1</code> (the <code>clab deploy</code> output also printed <code>r2: kernel MPLS ok</code>, from <code>r2.sh</code>), OSPF Full with 10.255.0.3, and an LDP session to 10.255.0.3 in state OPERATIONAL. The binding for r3's loopback 10.255.0.3/32 has the remote label <code>imp-null</code>: r3 is directly connected, so r2 is the penultimate hop and pops the transport label.</li>
+    <li>Look at the VPN table. This is the heart of the lesson:
+      <pre><code><span class="prompt">r2# </span>show bgp summary
+<span class="prompt">r2# </span>show bgp ipv4 vpn
+<span class="prompt">r2# </span>show bgp ipv4 vpn 192.168.10.0/24</code></pre>
+      The single iBGP session runs the IPv4 VPN family only. <code>show bgp ipv4 vpn</code> is grouped by <code>Route Distinguisher</code>, and 192.168.10.0/24 appears under <strong>both</strong> 65100:10 (RED, learned from CE r1) and 65100:20 (BLUE, connected): one prefix, two VPNv4 routes. The detail view shows each route's RT extended community and its label.</li>
+    <li>Follow a route into a VRF and down to the label:
+      <pre><code><span class="prompt">r2# </span>show bgp vrf RED ipv4 unicast
+<span class="prompt">r2# </span>show ip route vrf RED 192.168.20.0/24
+<span class="prompt">r2# </span>show mpls table
+<span class="prompt">r2# </span>exit
+<span class="prompt">vm$ </span>docker exec clab-bgp-r2 ip route show vrf RED
+<span class="prompt">vm$ </span>docker exec clab-bgp-r2 ip -f mpls route</code></pre>
+      In VRF RED, 192.168.20.0/24 resolves through the default VRF to 10.255.0.3, with a label pushed (the kernel shows <code>encap mpls &lt;label&gt;</code>). <code>show mpls table</code> and <code>ip -f mpls route</code> list r2's own incoming labels. The VPN labels pop and continue the lookup in VRF RED or BLUE, which is how the egress PE knows which customer a packet belongs to.</li>
+    <li>See the label on the wire. Capture on the core link while h1 pings h2, and while r2 pings inside BLUE:
+      <pre><code><span class="prompt">vm$ </span>sudo ip netns exec clab-bgp-r2 tcpdump -nni eth2 -c 6 mpls &amp;
+<span class="prompt">vm$ </span>docker exec clab-bgp-h1 ping -c 2 192.168.20.100
+<span class="prompt">vm$ </span>docker exec clab-bgp-r2 ping -c 2 -I BLUE 192.168.20.1</code></pre>
+      Each packet reads like <code>MPLS (label N, tc 0, [S], ttl 62) IP 192.168.10.100 &gt; 192.168.20.100: ICMP echo request</code> (the label copies the IP TTL, so r2's own pings show a higher value). r2's BLUE pings read <code>IP 192.168.10.1 &gt; 192.168.20.1</code>, thanks to <code>BLUE-SRC</code>: <code>ip route show vrf BLUE</code> shows <code>src 192.168.10.1</code> on the route to 192.168.20.0/24. Without it the kernel would pick eth2's 10.0.23.0 as the source, and r3's BLUE table has no route back to that. There's one label, marked bottom-of-stack <code>[S]</code>: PHP removed the transport label. RED's and BLUE's packets carry <em>different</em> VPN labels, and the customer IPs inside overlap without any problem.</li>
+    <li>Make the two-label stack visible. Ask r3 to advertise explicit null for its loopback instead of implicit null:
+      <pre><code><span class="prompt">vm$ </span>docker exec clab-bgp-r3 vtysh -c 'configure terminal' -c 'mpls ldp' -c 'address-family ipv4' \
+      -c 'label local advertise explicit-null'
+<span class="prompt">vm$ </span>docker exec clab-bgp-r3 vtysh -c 'clear mpls ldp neighbor'
+<span class="prompt">vm$ </span>sleep 5; sudo ip netns exec clab-bgp-r2 tcpdump -nni eth2 -c 2 mpls &amp; docker exec clab-bgp-h1 ping -c 1 192.168.20.100</code></pre>
+      Now the packet carries <code>MPLS (label 0, …) MPLS (label N, …, [S], …)</code>: transport label 0 (explicit null) on top, VPN label underneath. With a P router in the middle, that outer label would be an ordinary LDP label swapped hop by hop.</li>
+    <li>Prove that RTs, not RDs, decide membership. Make r3's RED import a route target nobody exports:
+      <pre><code><span class="prompt">vm$ </span>docker exec clab-bgp-r3 vtysh -c 'configure terminal' -c 'router bgp 65100 vrf RED' \
+      -c 'address-family ipv4 unicast' -c 'no rt vpn both 65100:10' -c 'rt vpn export 65100:10' -c 'rt vpn import 65100:99'
+<span class="prompt">vm$ </span>docker exec clab-bgp-r3 vtysh -c 'show bgp ipv4 vpn 192.168.10.0/24' -c 'show ip route vrf RED'
+<span class="prompt">vm$ </span>docker exec clab-bgp-h1 ping -c 2 -W 1 192.168.20.100</code></pre>
+      r3 still <em>has</em> RED site A's VPNv4 route (RD 65100:10), but no longer imports it into VRF RED, so the ping fails. Restore it with <code>no rt vpn import 65100:99</code> and <code>rt vpn import 65100:10</code>.</li>
+    <li>From the customer's side nothing special is visible: <code>docker exec clab-bgp-r4 vtysh -c 'show bgp ipv4 unicast'</code> shows 192.168.10.0/24 with AS_PATH <code>65100 65001</code>. If both sites used the <em>same</em> ASN, r4 would drop that route as a loop. That's the as-override case above. Destroy the lab when you're done.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>Code example: a route-map evaluator</h2>
+  <p>The policy logic of section 2 in code: prefix-list entries with <code>ge</code>/<code>le</code>, route-map clauses in sequence order, first match wins, implicit deny at the end. This is roughly what <code>neighbor X route-map CE-IN in</code> does for every route a PE receives from a CE.</p>
+  <div class="code-tabs">
+    <div class="code-tabs-nav">
+      <button type="button" class="tab-btn active" data-lang="java">Java 25</button>
+      <button type="button" class="tab-btn" data-lang="kotlin">Kotlin</button>
+      <button type="button" class="code-copy-btn" aria-label="Copy code">Copy</button>
+    </div>
+    <div class="tab-panel active" data-lang="java">
+      <pre><code>import java.util.List;
+
+// A route-map with prefix-lists, evaluated the way FRR and IOS do it:
+// sequences in order, first match wins, no match at all = implicit deny. Run: java RouteMapDemo.java
+public class RouteMapDemo {
+    // ip prefix-list NAME seq N permit|deny PREFIX [ge X] [le Y]
+    record PlEntry(boolean permit, String prefix, int ge, int le) {}
+    // route-map NAME permit|deny SEQ / match ip address prefix-list PL / set local-preference LP
+    record Clause(int seq, boolean permit, List&lt;PlEntry&gt; match, Integer setLocalPref) {}
+
+    static long addr(String d) {
+        long v = 0;
+        for (String p : d.split("\\.")) v = v * 256 + Integer.parseInt(p);
+        return v;
+    }
+
+    static boolean entryMatches(PlEntry e, String route) {
+        String[] r = route.split("/"), p = e.prefix().split("/");
+        int rLen = Integer.parseInt(r[1]), pLen = Integer.parseInt(p[1]);
+        long mask = pLen == 0 ? 0 : (0xFFFFFFFFL &lt;&lt; (32 - pLen)) &amp; 0xFFFFFFFFL;
+        if ((addr(r[0]) &amp; mask) != (addr(p[0]) &amp; mask) || rLen &lt; pLen) return false;
+        int lo = e.ge() &gt; 0 ? e.ge() : pLen;                       // no ge/le = exact length only
+        int hi = e.le() &gt; 0 ? e.le() : (e.ge() &gt; 0 ? 32 : pLen);
+        return rLen &gt;= lo &amp;&amp; rLen &lt;= hi;
+    }
+
+    // A prefix-list is also first-match, with an implicit deny at the end.
+    static boolean prefixListPermits(List&lt;PlEntry&gt; pl, String route) {
+        for (PlEntry e : pl) if (entryMatches(e, route)) return e.permit();
+        return false;
+    }
+
+    static String evaluate(List&lt;Clause&gt; routeMap, String route) {
+        for (Clause c : routeMap) {
+            if (c.match() == null || prefixListPermits(c.match(), route)) {
+                if (!c.permit()) return "deny (seq " + c.seq() + ")";
+                return "permit (seq " + c.seq() + ")"
+                    + (c.setLocalPref() != null ? ", local-preference " + c.setLocalPref() : "");
+            }
+        }
+        return "deny (implicit, no clause matched)";
+    }
+
+    public static void main(String[] args) {
+        var customer = List.of(new PlEntry(true, "192.168.10.0/24", 0, 0));
+        var bogons = List.of(new PlEntry(true, "10.0.0.0/8", 0, 32), new PlEntry(true, "0.0.0.0/0", 25, 32));
+        var routeMap = List.of(
+            new Clause(10, false, bogons, null),       // route-map CE-IN deny 10: drop 10/8 (our core) and anything longer than /24
+            new Clause(20, true, customer, 200));      // route-map CE-IN permit 20: the site LAN, LP 200
+        for (String r : List.of("192.168.10.0/24", "10.1.2.0/24", "192.168.10.128/25", "192.168.99.0/24")) {
+            System.out.printf("%-18s -&gt; %s%n", r, evaluate(routeMap, r));
+        }
+    }
+}
+// Output:
+// 192.168.10.0/24    -&gt; permit (seq 20), local-preference 200
+// 10.1.2.0/24        -&gt; deny (seq 10)
+// 192.168.10.128/25  -&gt; deny (seq 10)
+// 192.168.99.0/24    -&gt; deny (implicit, no clause matched)</code></pre>
+    </div>
+    <div class="tab-panel" data-lang="kotlin">
+      <pre><code>// A route-map with prefix-lists, evaluated the way FRR and IOS do it:
+// sequences in order, first match wins, no match at all = implicit deny.
+data class PlEntry(val permit: Boolean, val prefix: String, val ge: Int = 0, val le: Int = 0)
+data class Clause(val seq: Int, val permit: Boolean, val match: List&lt;PlEntry&gt;?, val setLocalPref: Int? = null)
+
+fun addr(d: String): Long = d.split(".").fold(0L) { v, p -&gt; v * 256 + p.toInt() }
+
+fun entryMatches(e: PlEntry, route: String): Boolean {
+    val (rIp, rLenS) = route.split("/")
+    val (pIp, pLenS) = e.prefix.split("/")
+    val rLen = rLenS.toInt()
+    val pLen = pLenS.toInt()
+    val mask = if (pLen == 0) 0L else (0xFFFFFFFFL shl (32 - pLen)) and 0xFFFFFFFFL
+    if ((addr(rIp) and mask) != (addr(pIp) and mask) || rLen &lt; pLen) return false
+    val lo = if (e.ge &gt; 0) e.ge else pLen                       // no ge/le = exact length only
+    val hi = if (e.le &gt; 0) e.le else if (e.ge &gt; 0) 32 else pLen
+    return rLen in lo..hi
+}
+
+// A prefix-list is also first-match, with an implicit deny at the end.
+fun prefixListPermits(pl: List&lt;PlEntry&gt;, route: String): Boolean =
+    pl.firstOrNull { entryMatches(it, route) }?.permit ?: false
+
+fun evaluate(routeMap: List&lt;Clause&gt;, route: String): String {
+    val c = routeMap.firstOrNull { it.match == null || prefixListPermits(it.match, route) }
+        ?: return "deny (implicit, no clause matched)"
+    if (!c.permit) return "deny (seq ${c.seq})"
+    return "permit (seq ${c.seq})" + (c.setLocalPref?.let { ", local-preference $it" } ?: "")
+}
+
+fun main() {
+    val customer = listOf(PlEntry(true, "192.168.10.0/24"))
+    val bogons = listOf(PlEntry(true, "10.0.0.0/8", le = 32), PlEntry(true, "0.0.0.0/0", ge = 25, le = 32))
+    val routeMap = listOf(
+        Clause(10, false, bogons),               // deny 10: drop 10/8 (our core) and anything longer than /24
+        Clause(20, true, customer, 200))         // permit 20: the site LAN, LP 200
+    for (r in listOf("192.168.10.0/24", "10.1.2.0/24", "192.168.10.128/25", "192.168.99.0/24")) {
+        println("%-18s -&gt; %s".format(r, evaluate(routeMap, r)))
+    }
+}</code></pre>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Lab: route-target import resolver</h2>
+  <div class="code-practice" data-key="0090-rt-resolver">
+    <div class="practice-bar">
+      <span class="practice-title">Interactive Code Practice · Java 25</span>
+      <span class="runner-badge" title="Daemon connection status">checking runner…</span>
+    </div>
+    <p class="practice-desc">Model what PE r2 does with the VPNv4 routes it receives. (1) Build the VPNv4 key from RD and prefix. (2) Import each route into every VRF whose import RTs share at least one RT with the route; RDs play no part. (3) Forward inside one VRF by longest-prefix match. The tests include RED and BLUE with an overlapping 192.168.20.0/24, a shared-services DNS VRF that RED imports (an extranet), and a VRF that imports nothing.</p>
+    <div class="editor-shell">
+      <textarea class="practice-editor" spellcheck="false" autocomplete="off" autocapitalize="off" rows="22">import java.util.*;
+
+public class Solution {
+    /** A VPNv4 route as a PE receives it over MP-BGP. */
+    public record VpnRoute(String rd, String prefix, Set&lt;String&gt; routeTargets, String nextHop, int label) {}
+    /** A VRF on this PE and the route targets it imports. */
+    public record Vrf(String name, Set&lt;String&gt; importRts) {}
+
+    /** 1. The VPNv4 key: RD + ":" + prefix, e.g. "65100:10:192.168.10.0/24". */
+    public static String vpnKey(VpnRoute r) {
+        // TODO
+        return r.prefix();
+    }
+
+    /**
+     * 2. Import: a route enters every VRF whose import RTs share at least one RT with the route.
+     *    The RD plays no part in this decision. Return VRF name -&gt; its routes, for every VRF
+     *    (a VRF that imports nothing maps to an empty list).
+     */
+    public static Map&lt;String, List&lt;VpnRoute&gt;&gt; importRoutes(List&lt;Vrf&gt; vrfs, List&lt;VpnRoute&gt; vpnTable) {
+        // TODO
+        return new TreeMap&lt;&gt;();
+    }
+
+    /** 3. Forwarding inside one VRF: longest prefix match on a dotted IPv4 address; null if no route. */
+    public static VpnRoute lookup(List&lt;VpnRoute&gt; vrfTable, String ip) {
+        // TODO
+        return null;
+    }
+}</textarea>
+    </div>
+    <div class="practice-actions">
+      <button type="button" class="btn btn-run">▶ Run &amp; Check</button>
+      <button type="button" class="btn btn-secondary btn-reset">Reset</button>
+      <button type="button" class="btn btn-secondary btn-hint">💡 Hint</button>
+      <button type="button" class="btn btn-secondary btn-solution">Show Solution</button>
+    </div>
+    <div class="practice-hints" hidden></div>
+    <div class="practice-solution" hidden></div>
+    <div class="practice-console" hidden>
+      <div class="console-head">Test Output:</div>
+      <pre class="console-body"></pre>
+    </div>
+    <script type="text/plain" class="starter-code">import java.util.*;
+
+public class Solution {
+    /** A VPNv4 route as a PE receives it over MP-BGP. */
+    public record VpnRoute(String rd, String prefix, Set<String> routeTargets, String nextHop, int label) {}
+    /** A VRF on this PE and the route targets it imports. */
+    public record Vrf(String name, Set<String> importRts) {}
+
+    /** 1. The VPNv4 key: RD + ":" + prefix, e.g. "65100:10:192.168.10.0/24". */
+    public static String vpnKey(VpnRoute r) {
+        // TODO
+        return r.prefix();
+    }
+
+    /**
+     * 2. Import: a route enters every VRF whose import RTs share at least one RT with the route.
+     *    The RD plays no part in this decision. Return VRF name -> its routes, for every VRF
+     *    (a VRF that imports nothing maps to an empty list).
+     */
+    public static Map<String, List<VpnRoute>> importRoutes(List<Vrf> vrfs, List<VpnRoute> vpnTable) {
+        // TODO
+        return new TreeMap<>();
+    }
+
+    /** 3. Forwarding inside one VRF: longest prefix match on a dotted IPv4 address; null if no route. */
+    public static VpnRoute lookup(List<VpnRoute> vrfTable, String ip) {
+        // TODO
+        return null;
+    }
+}</script>
+    <script type="text/plain" class="test-harness">import java.util.*;
+
+public class Lab {
+    static int passed = 0, total = 0;
+    static void check(String name, boolean ok) {
+        total++;
+        if (ok) { passed++; System.out.println("PASS: " + name); }
+        else System.out.println("FAIL: " + name);
+    }
+
+    public static void main(String[] args) {
+        // Routes PE r2 learned over VPNv4 from PE r3 (10.255.0.3) and a shared-services PE (10.255.0.9).
+        var redB  = new Solution.VpnRoute("65100:10", "192.168.20.0/24", Set.of("65100:10"), "10.255.0.3", 80);
+        var blueB = new Solution.VpnRoute("65100:20", "192.168.20.0/24", Set.of("65100:20"), "10.255.0.3", 81);
+        var redHost = new Solution.VpnRoute("65100:10", "192.168.20.7/32", Set.of("65100:10"), "10.255.0.3", 80);
+        var dns   = new Solution.VpnRoute("65100:99", "172.16.53.0/24", Set.of("65100:99"), "10.255.0.9", 90);
+        List<Solution.VpnRoute> vpn = List.of(redB, blueB, redHost, dns);
+
+        var vrfs = List.of(
+            new Solution.Vrf("RED", Set.of("65100:10", "65100:99")),   // RED also imports shared services
+            new Solution.Vrf("BLUE", Set.of("65100:20")),
+            new Solution.Vrf("LAB", Set.of("65100:77")));
+
+        check("same prefix, different RDs -> different VPNv4 keys", !Solution.vpnKey(redB).equals(Solution.vpnKey(blueB)));
+        check("VPNv4 key format is RD:prefix", Solution.vpnKey(redB).equals("65100:10:192.168.20.0/24"));
+
+        Map<String, List<Solution.VpnRoute>> t = Solution.importRoutes(vrfs, vpn);
+        List<Solution.VpnRoute> red = t.getOrDefault("RED", List.of());
+        List<Solution.VpnRoute> blue = t.getOrDefault("BLUE", List.of());
+        check("RED imports its own routes", red.contains(redB) && red.contains(redHost));
+        check("RED never sees BLUE's overlapping 192.168.20.0/24", !red.contains(blueB));
+        check("extranet: RED imports shared DNS via RT 65100:99", red.contains(dns));
+        check("BLUE imports only its route", blue.equals(List.of(blueB)));
+        check("a VRF with no matching RT has an empty table", t.containsKey("LAB") && t.get("LAB").isEmpty());
+
+        var hit = Solution.lookup(red, "192.168.20.7");
+        check("longest match picks the /32 host route", hit != null && hit.prefix().equals("192.168.20.7/32"));
+        var hit2 = Solution.lookup(blue, "192.168.20.7");
+        check("same address in BLUE uses BLUE's label 81", hit2 != null && hit2.label() == 81);
+        check("no route in BLUE to shared DNS", Solution.lookup(blue, "172.16.53.53") == null);
+
+        System.out.println("SUMMARY:" + passed + "/" + total);
+        if (passed != total) System.exit(1);
+    }
+}
+</script>
+    <script type="text/plain" class="solution-code">import java.util.*;
+
+public class Solution {
+    /** A VPNv4 route as a PE receives it over MP-BGP. */
+    public record VpnRoute(String rd, String prefix, Set<String> routeTargets, String nextHop, int label) {}
+    /** A VRF on this PE and the route targets it imports. */
+    public record Vrf(String name, Set<String> importRts) {}
+
+    /** 1. The VPNv4 key: RD + ":" + prefix, e.g. "65100:10:192.168.10.0/24". */
+    public static String vpnKey(VpnRoute r) {
+        return r.rd() + ":" + r.prefix();
+    }
+
+    /** 2. Import: a route enters every VRF whose import RTs share at least one RT with the route. */
+    public static Map<String, List<VpnRoute>> importRoutes(List<Vrf> vrfs, List<VpnRoute> vpnTable) {
+        Map<String, List<VpnRoute>> out = new TreeMap<>();
+        for (Vrf v : vrfs) {
+            List<VpnRoute> table = new ArrayList<>();
+            for (VpnRoute r : vpnTable) {
+                if (!Collections.disjoint(v.importRts(), r.routeTargets())) table.add(r);
+            }
+            out.put(v.name(), table);
+        }
+        return out;
+    }
+
+    static long addr(String dotted) {
+        long v = 0;
+        for (String p : dotted.split("\\.")) v = v * 256 + Integer.parseInt(p);
+        return v;
+    }
+
+    /** 3. Forwarding inside one VRF: longest prefix match; null if no route. */
+    public static VpnRoute lookup(List<VpnRoute> vrfTable, String ip) {
+        VpnRoute best = null;
+        int bestLen = -1;
+        for (VpnRoute r : vrfTable) {
+            String[] p = r.prefix().split("/");
+            int len = Integer.parseInt(p[1]);
+            long mask = len == 0 ? 0 : (0xFFFFFFFFL << (32 - len)) & 0xFFFFFFFFL;
+            if ((addr(p[0]) & mask) == (addr(ip) & mask) && len > bestLen) {
+                best = r;
+                bestLen = len;
+            }
+        }
+        return best;
+    }
+}</script>
+    <script type="application/json" class="hints-data">["VPNv4 key: <code>r.rd() + \":\" + r.prefix()</code>. Two routes with the same prefix but different RDs give different keys, which is the whole point of the RD.", "Import: for each VRF, add every route for which <code>!Collections.disjoint(vrf.importRts(), route.routeTargets())</code>. Put every VRF in the result map, even with an empty list.", "Lookup: convert dotted IPv4 to a <code>long</code>, build the /n mask with <code>(0xFFFFFFFFL &lt;&lt; (32 - n)) &amp; 0xFFFFFFFFL</code>, keep the matching route with the largest n."]</script>
+  </div>
+</section>
+
+<section>
+  <h2>Free recall practice</h2>
+  <div class="recall" data-key="0090-recall">
+    <p class="r-prompt">From memory: (1) Give two reasons for VRFs besides "service provider". (2) RD vs RT: what does each do, and what breaks if you get each one wrong? (3) Draw the label stack of a RED packet crossing P routers, and say who pushes, swaps and pops each label. (4) Why does mutual redistribution at two routers loop, and how do tags stop it? (5) What in Step 57's EVPN plays the role of the VPN label?</p>
+    <div class="keypoints">
+      <ul>
+        <li>Overlapping address space (two customers or tenants with the same RFC 1918 ranges); management separation (a mgmt VRF that data-plane routes can't affect); segmentation (guest, PCI, OT) with firewalls between VRFs.</li>
+        <li>The RD makes VPNv4 routes unique; reusing one RD across customers with overlapping prefixes makes them collide in BGP. The RT controls import and export; a wrong RT means a site silently gets no routes, or the wrong customer's routes.</li>
+        <li>[transport label][VPN label][IP]. The ingress PE pushes both; P routers swap the transport label; the penultimate P pops it (PHP); the egress PE pops the VPN label and looks up the packet in the VRF that label belongs to.</li>
+        <li>Routes redistributed at router A come back in at router B as "new" routes, and administrative distance can prefer the copy. Tag routes when redistributing and deny that tag in the opposite direction, plus prefix-list filters.</li>
+        <li>The L3VNI (one per VRF) carried in EVPN type-2 and type-5 routes, with the same RD/RT logic. VXLAN replaces the MPLS label stack.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Check yourself</h2>
+  <div class="quiz">
+    <div class="q" data-answer="2">
+      <p class="q-prompt">Customers RED and BLUE both use 192.168.10.0/24 and connect to the same PE. In MP-BGP, what keeps their two routes from overwriting each other?</p>
+      <ol class="options">
+        <li data-why="Route targets choose which VRFs import a route; they don't change the route's identity, so two routes with the same prefix and RD would still collide.">Different route targets on the two routes.</li>
+        <li data-why="Labels are attached to routes but aren't part of the BGP route key; BGP would still see two updates for one prefix.">Different MPLS labels for the two routes.</li>
+        <li data-why="Prepending the RD forms a VPNv4 address, RD:prefix, so 65100:10:192.168.10.0/24 and 65100:20:192.168.10.0/24 are different routes.">Different route distinguishers on the two routes.</li>
+        <li data-why="A higher LOCAL_PREF would make BGP pick one route and hide the other, which is exactly the collision we must avoid.">A higher LOCAL_PREF on the more important customer.</li>
+      </ol>
+      <div class="q-explain">The RD makes routes unique. The RT decides where they go.</div>
+    </div>
+    <div class="q" data-answer="0">
+      <p class="q-prompt">A RED site needs to reach a shared DNS service in VRF SHARED without seeing other customers. What do you configure?</p>
+      <ol class="options">
+        <li data-why="Extranet by RT: RED additionally imports SHARED's export RT (and SHARED imports RED's), so only those routes cross between the two VRFs.">RED also imports SHARED's export route target, and vice versa.</li>
+        <li data-why="The RD is only for uniqueness; giving two VRFs the same RD doesn't import anything and can make overlapping routes collide.">Give RED and SHARED the same route distinguisher.</li>
+        <li data-why="A default route into the global table bypasses the VRF separation for all destinations, not just DNS, and isn't how L3VPN extranets are built.">Add a default route from RED into the global table.</li>
+        <li data-why="Redistributing every VRF into one table removes the separation between customers, the opposite of the goal.">Redistribute all VRFs into one shared OSPF process.</li>
+      </ol>
+      <div class="q-explain">Route targets express topology: full mesh, hub-and-spoke and extranet are all RT designs.</div>
+    </div>
+    <div class="q" data-answer="3">
+      <p class="q-prompt">In an MPLS L3VPN, why do the P routers in the core not need any customer or Internet routes?</p>
+      <ol class="options">
+        <li data-why="P routers do run an IGP and label distribution; what they don't run is BGP with customer routes, because they never look past the outer label.">P routers run no routing protocol at all, only static routes.</li>
+        <li data-why="Packets crossing the core are labelled, not encrypted; MPLS gives separation by forwarding, not confidentiality.">The PEs encrypt customer packets, so P routers can't read them.</li>
+        <li data-why="Customer routes travel PE to PE over iBGP (often via route reflectors), never through P routers' BGP tables, because P routers don't need them.">P routers receive customer routes but refuse to install them.</li>
+        <li data-why="P routers forward on the outer transport label towards the egress PE's loopback, so they only need labels for the provider's own loopbacks.">They switch on the outer label, which leads to the egress PE.</li>
+      </ol>
+      <div class="q-explain">A BGP-free core: only PEs know about customers; P routers know only how to reach PEs.</div>
+    </div>
+    <div class="q" data-answer="1">
+      <p class="q-prompt">You redistribute OSPF into BGP on router A and BGP back into OSPF on router B. Soon some prefixes flap between the two paths. What is the standard fix?</p>
+      <ol class="options">
+        <li data-why="Raising timers slows the flapping but leaves the feedback loop in place.">Increase the OSPF hello and dead timers on both routers.</li>
+        <li data-why="Tag routes as they're redistributed in one direction and deny that tag in the other, so no route can return to where it came from; add prefix-lists.">Tag redistributed routes and deny that tag going back.</li>
+        <li data-why="ROV checks BGP origins against ROAs; it doesn't recognise routes re-entering from your own IGP.">Turn on RPKI validation for the redistributed routes.</li>
+        <li data-why="Redistributing connected routes adds more routes; it doesn't break the feedback loop between OSPF and BGP.">Add redistribute connected on both routers as well.</li>
+      </ol>
+      <div class="q-explain">Mutual redistribution needs loop protection: tags, filters and, where needed, administrative distance tuning.</div>
+    </div>
+    <div class="q" data-answer="2">
+      <p class="q-prompt">In the lab, the capture on the PE–PE link shows only one MPLS label per packet, although the VPN needs two. Why?</p>
+      <ol class="options">
+        <li data-why="LDP is running and up; the missing label is removed on purpose, not because label distribution failed.">LDP failed, so r2 sent the packets with the VPN label only.</li>
+        <li data-why="Each VRF gets its own VPN label, and RED's and BLUE's packets showed different labels; nothing was merged.">RED and BLUE share one label, so the stack is collapsed.</li>
+        <li data-why="r3 advertised implicit null for its loopback, so the penultimate hop (r2 itself) pops the transport label: only the VPN label remains.">Penultimate hop popping removed the transport label.</li>
+        <li data-why="tcpdump decodes the whole label stack; it doesn't hide labels, and with explicit null you saw both.">tcpdump only ever displays the bottom label of a stack.</li>
+      </ol>
+      <div class="q-explain">With directly connected PEs, PHP leaves only the VPN label. With explicit null, or P routers in between, you see both.</div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="source">
+    <span class="box-label">Primary source</span>
+    <p><a href="https://www.rfc-editor.org/rfc/rfc4364.html" target="_blank" rel="noopener">RFC 4364: BGP/MPLS IP Virtual Private Networks</a>. Read §1–§4 (VRFs, RDs, RTs) and §5 (forwarding). For the lab: the <a href="https://docs.frrouting.org/en/latest/bgp.html" target="_blank" rel="noopener">FRRouting BGP chapter</a> ("L3VPN VRFs": <code>rd</code>/<code>rt</code>/<code>label vpn export</code>), the <a href="https://docs.frrouting.org/en/latest/ldpd.html" target="_blank" rel="noopener">LDP chapter</a>, and the <a href="https://docs.kernel.org/networking/vrf.html" target="_blank" rel="noopener">Linux VRF documentation</a>.</p>
+    <p>Background: <a href="https://www.rfc-editor.org/rfc/rfc3032.html" target="_blank" rel="noopener">RFC 3032</a> (label stack encoding), <a href="https://www.rfc-editor.org/rfc/rfc8660.html" target="_blank" rel="noopener">RFC 8660</a> (SR-MPLS), <a href="https://www.rfc-editor.org/rfc/rfc9252.html" target="_blank" rel="noopener">RFC 9252</a> (VPN services over SRv6).</p>
+  </div>
+  <div class="ask">
+    <span class="box-label">Ask your teacher</span>
+    <p>Paste <code>show bgp ipv4 vpn</code> from r2 and your tcpdump lines, or the preflight output if MPLS was missing. A good follow-up: design the RTs for a hub-and-spoke VPN in which spokes may talk only to the hub. Which RTs does each site export and import?</p>
+  </div>
+</section>
+
+<nav class="lesson-nav">
+  <a class="prev" href="0044-routing-security-and-rpki.html"><small>&larr; Previous</small>Step 54 · Routing Security: Hijacks &amp; RPKI</a>
+  <a class="next" href="0047-overlay-encapsulation-vxlan.html"><small>Next &rarr;</small>Step 56 · Overlay Networks: GRE &amp; VXLAN</a>
+</nav>
+
+</article>
+
+<script src="../assets/quiz.js"></script>
+<script src="../assets/steps.js"></script>
+<script src="../assets/fill-in.js"></script>
+<script src="../assets/recall.js"></script>
+<script src="../assets/code-tabs.js"></script>
+<script src="../assets/code-practice.js"></script>
+</body>
+</html>

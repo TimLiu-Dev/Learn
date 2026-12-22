@@ -1,0 +1,66 @@
+# Build eBGP srl2 <-> frr1 and srl1 <-> srl2, one router at a time, with a health gate.
+#   ansible-playbook site.yml --check --diff     # dry run: device-computed diff, nothing committed
+#   ansible-playbook site.yml --diff             # apply
+#   ansible-playbook site.yml -e ebgp_import_policy=reject-all   # a bad change: canary fails, srl1 untouched
+- name: eBGP between the SR Linux nodes and frr1
+  hosts: srl
+  gather_facts: false
+  serial: 1                    # batch 1 = srl2 (the canary), batch 2 = srl1
+  max_fail_percentage: 0       # any failed host in a batch stops the play (0% must not be exceeded)
+
+  tasks:
+    - name: Routing policy and BGP in one change set (the BGP group references the policies)
+      nokia.srlinux.config:
+        update:
+          - path: /routing-policy
+            value:
+              prefix-set:
+                - name: loopbacks
+                  prefix:
+                    - {ip-prefix: "{{ loopback_prefixes }}", mask-length-range: "32..32"}
+              policy:
+                - name: loopbacks                 # accept only /32 loopbacks
+                  default-action: {policy-result: reject}
+                  statement:
+                    - name: lo
+                      match: {prefix: {prefix-set: loopbacks}}
+                      action: {policy-result: accept}
+                - name: reject-all                # exists for the break exercise
+                  default-action: {policy-result: reject}
+          - path: /network-instance[name=default]/protocols/bgp
+            value:
+              admin-state: enable
+              autonomous-system: "{{ bgp_asn }}"
+              router-id: "{{ router_id }}"
+              afi-safi:
+                - {afi-safi-name: ipv4-unicast, admin-state: enable}
+              group:
+                - group-name: ebgp
+                  import-policy: ["{{ ebgp_import_policy }}"]
+                  export-policy: ["{{ ebgp_export_policy }}"]
+              neighbor: "{{ neighbors }}"
+
+    - name: Give BGP time to react before judging (a too-early check passes on stale state)
+      when: not ansible_check_mode
+      ansible.builtin.pause:
+        seconds: 15
+
+    - name: Health gate - wait until this node uses at least min_active_routes BGP routes
+      when: not ansible_check_mode
+      nokia.srlinux.get:
+        paths:
+          - path: /network-instance[name=default]/protocols/bgp
+            datastore: state
+      register: bgp
+      # default=: a peer that isn't up yet may report no afi-safi list or no active-routes
+      until: >-
+        (bgp.result[0].neighbor | default([]) | map(attribute='afi-safi', default=[]) | flatten
+         | selectattr('afi-safi-name', 'search', 'ipv4-unicast')
+         | map(attribute='active-routes', default=0) | map('int') | sum) >= min_active_routes
+      retries: 12
+      delay: 5
+
+    - name: Report the sessions
+      when: not ansible_check_mode
+      ansible.builtin.debug:
+        msg: "{{ bgp.result[0].neighbor | default([]) | map(attribute='peer-address') | zip(bgp.result[0].neighbor | default([]) | map(attribute='session-state', default='unknown')) | list }}"

@@ -46,8 +46,20 @@
   }
 
   document.querySelectorAll(".code-tabs").forEach(function (block) {
-    var nav = block.querySelector(".code-tabs-nav");
+    // Two markups exist: .code-tabs-nav (+ .code-copy-btn) and the older .tab-buttons
+    // (+ a .btn-copy inside each panel's .code-block-header). Support both.
+    var nav = block.querySelector(".code-tabs-nav, .tab-buttons");
     if (!nav) return;
+
+    block.querySelectorAll(".btn-copy").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var code = b.closest(".tab-panel").querySelector("code");
+        navigator.clipboard.writeText(code ? code.innerText : "").then(function () {
+          var orig = b.textContent; b.textContent = "Copied!";
+          setTimeout(function () { b.textContent = orig; }, 1500);
+        }).catch(function () { b.textContent = "Press Cmd+C"; });
+      });
+    });
 
     nav.querySelectorAll(".tab-btn").forEach(function (btn) {
       btn.addEventListener("click", function () {

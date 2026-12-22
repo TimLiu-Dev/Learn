@@ -43,8 +43,17 @@
 
       if (/[0-9]/.test(ch)) {
         let j = i;
-        while (j < src.length && /[0-9.]/.test(src[j])) j++;
-        tokens.push({ type: "NUMBER", value: Number(src.slice(i, j)) });
+        let dots = 0;
+        while (j < src.length && /[0-9.]/.test(src[j])) {
+          if (src[j] === ".") dots++;
+          j++;
+        }
+        const rawNum = src.slice(i, j);
+        const parsed = Number(rawNum);
+        if (dots > 1 || Number.isNaN(parsed)) {
+          throw new Error(`Invalid numeric literal '${rawNum}' at index ${i}`);
+        }
+        tokens.push({ type: "NUMBER", value: parsed });
         i = j;
         continue;
       }

@@ -4,7 +4,7 @@ PrepPulse is an offline-capable, zero-dependency assessment simulator and core t
 
 ## Features
 
-- **5 Assessment Modes:** Epic 2-Minute Speed Sprint (procedural), Epic Exact-Entry Word Problems, CCAT Rapid Context-Switching (with 18s pace tracking), SHL Financial Data Tables, and Quant 80-in-8 (`+1 / -1` negative marking).
+- **6 Assessment Modes:** Epic Part 1 Speed Sprint (procedural), Epic Part 2 Exact-Entry Word & Logic Problems (8 archetypes), Epic Part 3 MINI-MIIS Spec Trace (procedural), CCAT Rapid Context-Switching (series + verbal + backtracking constraint solver, 18s pace), 2027 SHL Verify Interactive & Financial Tables (forward-only), and Quant Speed Sprint (`+1 / -1` negative marking).
 - **Deterministic Seeded Replay:** Every procedural drill uses an FNV-1a + Mulberry32 seeded PRNG (`src/rng.js`) so any session can be replayed identically from its seed.
 - **Exact-Entry Grader:** Parses integers, decimals, mixed fractions (`1 1/2`), currency (`$1,200`), and percents (`37.5%`) with IEEE-754 epsilon tolerance (`src/grader.js`).
 - **MINI-MIIS Interpreter & Trace Engine:** Custom tokenizer and strict left-to-right evaluator with leading-numeric string coercion and step-by-step execution trace (`src/miis/`).
@@ -52,9 +52,9 @@ flowchart LR
 
 ## Resume Bullets
 
-* Built **PrepPulse**, a zero-dependency adaptive technical & quantitative interview simulator in modular JavaScript across **11 UMD core modules** (`rng`, `grader`, procedural generators, constraint solver, MIIS interpreter, exam state machine, Elo adapter, and telemetry analytics).
+* Built **PrepPulse**, a zero-dependency adaptive technical & quantitative interview simulator in modular JavaScript across **11 UMD core modules** (`rng`, `grader`, procedural generators, backtracking constraint solver, MIIS interpreter, exam state machine, Elo adapter, and telemetry analytics).
 * Implemented a **custom tokenizer and left-to-right expression interpreter** with leading-numeric string coercion and step-by-step state tracing to model proprietary assessment languages.
-* Designed a **pure state-machine exam engine** and **Elo-calibrated difficulty selector** targeting ~70% success across 5 timed assessment modes, backed by **44 automated unit tests** (`node --test`) and `localStorage` weakness analytics.
+* Designed a **pure state-machine exam engine** and **Elo-calibrated difficulty selector** targeting ~70% success across 6 timed assessment modes, backed by **52 automated unit tests** (`node --test`) and `localStorage` weakness analytics.
 
 ## Deploy to GitHub Pages
 

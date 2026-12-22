@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 0054: Durable Execution with Temporal (Spring Boot SDK) vs. AWS Step Functions</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+
+<div class="container">
+
+  <header class="site-header">
+    <div class="header-top">
+      <a href="../index.html" class="brand">
+        <div class="brand-logo">🍃</div>
+        <div>
+          <div class="brand-title">Spring Boot Mastery</div>
+          <div style="font-size: 12px; color: var(--text-secondary);">Stage 2 • Phase 12: Enterprise Architecture: Spring Modulith 2, Sagas, Temporal, Webhooks &amp; System Design</div>
+        </div>
+      </a>
+      <div class="header-meta">
+        <span class="badge badge-java">Java 25 LTS</span>
+        <span class="badge badge-kotlin">Kotlin 2.5</span>
+        <a href="../index.html" class="btn btn-secondary">← Master Plan</a>
+      </div>
+    </div>
+  </header>
+
+  <div style="margin-bottom: 24px;">
+    <span class="badge badge-spring">Lesson 0054 • Stage 2 • Phase 12</span>
+    <h1 style="margin-top: 8px;">Durable Execution with Temporal (Spring Boot SDK) vs. AWS Step Functions</h1>
+    <p style="color: var(--text-secondary); font-size: 15px;">
+      Target: In <a href="0053-distributed-sagas-orchestration-vs-choreography.html" style="color: var(--accent-spring);">Lesson 0053</a>, you built an in-memory Saga orchestrator. What happens in production if your Spring Boot pod is killed by a Kubernetes rolling deploy 50 milliseconds <em>after</em> charging a customer's card, or if a fraud-review step must pause for <strong>48 hours</strong> awaiting human approval? Hand-rolling PostgreSQL state tables + ShedLock cron pollers + retry queues produces brittle spaghetti. In 2027, senior backend engineers use <strong>Durable Execution (Temporal)</strong> to write normal sequential Java 25 / Kotlin 2.5 workflow methods whose execution state survives pod crashes, deploys, network outages, and multi-day timers automatically.
+    </p>
+  </div>
+
+  <div class="callout tip">
+    <div class="callout-title">📖 Primary Source Recommendation</div>
+    <p style="margin-bottom: 0;">
+      Study the official authorities: <a href="https://docs.temporal.io/develop/java" target="_blank" style="color: var(--accent-spring); font-weight: 600;">Temporal Java SDK Developer Guide (Spring Boot Integration)</a> and <a href="https://docs.temporal.io/workflows#deterministic-constraints" target="_blank" style="color: var(--accent-spring); font-weight: 600;">Temporal Deterministic Workflow Constraints</a>.
+    </p>
+  </div>
+
+  <div class="callout tip">
+    <div class="callout-title">🤖 Android Mental Model Bridge</div>
+    <p style="margin-bottom: 0;">
+      On Android, Jetpack <strong>WorkManager</strong> persists background work in SQLite so a task survives process death and phone reboots. <strong>Temporal</strong> brings that superpower to distributed backend microservices: your workflow method looks like ordinary sequential Java/Kotlin code, while the Temporal Server persists an append-only <strong>Event History</strong> of every completed step so any surviving Spring Boot pod can replay and resume right from the exact line where a crashed pod died!
+    </p>
+  </div>
+
+  <h2>1. How Deterministic Event-History Replay Works Under the Hood</h2>
+  <p>
+    Temporal splits business processes strictly into two primitives registered via <code>io.temporal:temporal-spring-boot-starter</code>:
+  </p>
+  <ul style="margin: 0 0 16px 24px; line-height: 1.8;">
+    <li><strong>Workflows (<code>@WorkflowInterface</code> / <code>@WorkflowMethod</code>):</strong> Pure, <strong>100% deterministic</strong> orchestration logic. When Pod A crashes mid-flight after Step 1 (<code>reserveInventory</code>) and Step 2 (<code>capturePayment</code>), Pod B picks up the workflow, replays the method from line 1, sees in the persisted Event History that Steps 1 &amp; 2 already succeeded (returning their recorded results instantly <em>without</em> re-calling the DB or charging Stripe twice!), and resumes live execution at Step 3!</li>
+    <li><strong>Activities (<code>@ActivityInterface</code>):</strong> Normal Spring <code>@Component</code> beans that perform all non-deterministic side effects (JDBC queries, outbound <code>RestClient</code> payment calls, Kafka/S3 writes, LLM tool calls). Temporal automatically retries failing Activities with exponential backoff and server-enforced timeouts.</li>
+    <li><strong>Signals &amp; Durable Timers (<code>@SignalMethod</code>, <code>Workflow.sleep</code>, <code>Workflow.await</code>):</strong> A workflow can wait 30 days for a human compliance approval or webhook signal while consuming <strong>zero JVM threads and zero RAM</strong> while suspended.</li>
+  </ul>
+
+  <div style="background:#090d13; border:1px solid var(--border-color); border-radius:var(--radius-sm); padding:16px; font-family:var(--font-mono); font-size:13px; color:#7ee787; margin:16px 0;">
+Pod A Runs CheckoutWorkflow(order-42):
+  1. Activity: reserveStock()   ──► Recorded in Temporal History (#1..#3: OK, reservationId="res-9")
+  2. Activity: chargePayment()  ──► Recorded in Temporal History (#4..#6: OK, receipt="ch_88")
+  3. 💥 Pod A Killed (OOM / Deploy) BEFORE shipOrder() runs!
+
+Pod B Picks Up Sticky Task &amp; Replays CheckoutWorkflow(order-42):
+  1. reserveStock()  ──► History hit! Returns "res-9" immediately (ZERO duplicate DB call)
+  2. chargePayment() ──► History hit! Returns "ch_88" immediately (ZERO duplicate Stripe charge)
+  3. shipOrder()     ──► No history yet ──► Dispatches live Activity &amp; completes order cleanly!
+  </div>
+
+  <h3>1. The Golden Rule of Workflow Determinism (What Breaks Replay)</h3>
+  <p>
+    Because Temporal reconstructs state by re-executing your <code>@WorkflowMethod</code> against recorded history events, the workflow code MUST emit the exact same sequence of commands on replay. Violating determinism triggers a <code>NonDeterministicException</code>:
+  </p>
+  <table>
+    <thead>
+      <tr>
+        <th>Operation</th>
+        <th>FORBIDDEN Inside <code>@WorkflowMethod</code></th>
+        <th>SAFE Temporal Deterministic API</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Current Time / Sleep</strong></td>
+        <td><code>Instant.now()</code>, <code>System.currentTimeMillis()</code>, <code>Thread.sleep(...)</code></td>
+        <td><code>Instant.ofEpochMilli(Workflow.currentTimeMillis())</code>, <code>Workflow.sleep(Duration.ofHours(24))</code></td>
+      </tr>
+      <tr>
+        <td><strong>UUIDs / Randomness</strong></td>
+        <td><code>UUID.randomUUID()</code>, <code>Math.random()</code></td>
+        <td><code>Workflow.randomUUID()</code>, <code>Workflow.newRandom()</code></td>
+      </tr>
+      <tr>
+        <td><strong>Network / DB / Disk I/O</strong></td>
+        <td>Direct <code>RestClient</code>, JPA Repository, or env-var reads inside workflow</td>
+        <td>Delegate ALL I/O to an <code>@ActivityInterface</code> Spring bean (using the business <code>orderId</code> as idempotency key!)</td>
+      </tr>
+      <tr>
+        <td><strong>Deploying Code Changes</strong></td>
+        <td>Mutating step order of in-flight workflows directly</td>
+        <td>Guard changes with <code>Workflow.getVersion(...)</code> / Worker Build-ID versioning</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h3>2. Architectural Decision Matrix: Temporal vs. AWS Step Functions vs. Kafka Sagas</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Criterion</th>
+        <th>Temporal (Spring Boot SDK)</th>
+        <th>AWS Step Functions (ASL JSON)</th>
+        <th>Kafka Choreography / Outbox (<a href="0040-resilient-event-pipelines-transactional-outbox.html" style="color: var(--accent-spring);">Lesson 0040</a>)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Authoring &amp; Testing</strong></td>
+        <td>Real Java 25 / Kotlin 2.5 code + fast in-memory JUnit 6 time-skipping (<code>TestWorkflowEnvironment</code>)</td>
+        <td>AWS JSON/YAML state-machine DSL; harder local unit testing</td>
+        <td>Decoupled <code>@KafkaListener</code> services + Testcontainers</td>
+      </tr>
+      <tr>
+        <td><strong>Best Workload Fit</strong></td>
+        <td>Multi-step payment/order sagas, multi-day human approvals, durable AI agent tool loops</td>
+        <td>Glueing native AWS serverless tasks (Lambda, Batch, ECS tasks, Glue) with zero cluster ops</td>
+        <td>High-throughput event fan-out (50k+ events/sec) across independent domain teams</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>2. Production Implementation (Java 25 LTS vs. Kotlin 2.5 — Temporal Spring Boot Starter)</h2>
+  <div class="code-box">
+    <div class="code-header">
+      <span class="code-title">Durable Order Saga Workflow with Temporal Saga Compensation &amp; Human-Approval Signal</span>
+      <div class="tab-group">
+        <button class="code-tab-btn active java-tab" data-lang="java">Java 25</button>
+        <button class="code-tab-btn kotlin-tab" data-lang="kotlin">Kotlin 2.5</button>
+      </div>
+    </div>
+    <div class="code-pane active" data-lang="java">
+<pre><code>package com.nexus.fulfillment.workflow;
+
+import io.temporal.activity.ActivityInterface;
+import io.temporal.activity.ActivityOptions;
+import io.temporal.common.RetryOptions;
+import io.temporal.spring.boot.WorkflowImpl;
+import io.temporal.workflow.*;
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.UUID;
+
+@ActivityInterface
+public interface OrderActivities {
+    void reserveInventory(UUID orderId, String sku, int qty);
+    void releaseInventory(UUID orderId, String sku, int qty);
+    String chargeCard(UUID orderId, BigDecimal amount);
+    void refundCard(UUID orderId, String chargeId);
+    void dispatchShipment(UUID orderId);
+}
+
+@WorkflowInterface
+public interface OrderFulfillmentWorkflow {
+    @WorkflowMethod
+    String fulfillOrder(UUID orderId, String sku, int qty, BigDecimal amount);
+
+    @SignalMethod
+    void approveHighValueOrder(boolean approved);
+}
+
+@WorkflowImpl(taskQueues = "nexus-order-fulfillment")
+public class OrderFulfillmentWorkflowImpl implements OrderFulfillmentWorkflow {
+
+    private boolean fraudApproved = false;
+    private boolean fraudDecisionReceived = false;
+
+    private final OrderActivities activities = Workflow.newActivityStub(
+        OrderActivities.class,
+        ActivityOptions.newBuilder()
+            .setStartToCloseTimeout(Duration.ofSeconds(15))
+            .setRetryOptions(RetryOptions.newBuilder().setMaximumAttempts(4).build())
+            .build()
+    );
+
+    @Override
+    public String fulfillOrder(UUID orderId, String sku, int qty, BigDecimal amount) {
+        Saga saga = new Saga(new Saga.Options.Builder().setParallelCompensation(false).build());
+        try {
+            // Step 1: Reserve stock &amp; register reverse compensation BEFORE running next steps
+            activities.reserveInventory(orderId, sku, qty);
+            saga.addCompensation(activities::releaseInventory, orderId, sku, qty);
+
+            // Optional durable human-in-the-loop gate for orders >= $5,000 (0 threads held while waiting!)
+            if (amount.compareTo(new BigDecimal("5000.00")) &gt;= 0) {
+                boolean receivedInTime = Workflow.await(Duration.ofHours(24), () -&gt; fraudDecisionReceived);
+                if (!receivedInTime || !fraudApproved) {
+                    saga.compensate();
+                    return "CANCELLED_FRAUD_REVIEW";
+                }
+            }
+
+            // Step 2: Charge card (idempotent on orderId!) &amp; register refund compensation
+            String chargeId = activities.chargeCard(orderId, amount);
+            saga.addCompensation(activities::refundCard, orderId, chargeId);
+
+            // Step 3: Dispatch physical shipment
+            activities.dispatchShipment(orderId);
+            return "FULFILLED:" + chargeId;
+        } catch (TemporalFailure ex) {
+            saga.compensate(); // Runs registered compensations in reverse LIFO order!
+            throw ex;
+        }
+    }
+
+    @Override
+    public void approveHighValueOrder(boolean approved) {
+        this.fraudApproved = approved;
+        this.fraudDecisionReceived = true;
+    }
+}</code></pre>
+    </div>
+    <div class="code-pane" data-lang="kotlin">
+<pre><code>package com.nexus.fulfillment.workflow
+
+import io.temporal.activity.ActivityInterface
+import io.temporal.activity.ActivityOptions
+import io.temporal.common.RetryOptions
+import io.temporal.failure.TemporalFailure
+import io.temporal.spring.boot.WorkflowImpl
+import io.temporal.workflow.*
+import java.math.BigDecimal
+import java.time.Duration
+import java.util.UUID
+
+@ActivityInterface
+interface OrderActivities {
+    fun reserveInventory(orderId: UUID, sku: String, qty: Int)
+    fun releaseInventory(orderId: UUID, sku: String, qty: Int)
+    fun chargeCard(orderId: UUID, amount: BigDecimal): String
+    fun refundCard(orderId: UUID, chargeId: String)
+    fun dispatchShipment(orderId: UUID)
+}
+
+@WorkflowInterface
+interface OrderFulfillmentWorkflow {
+    @WorkflowMethod
+    fun fulfillOrder(orderId: UUID, sku: String, qty: Int, amount: BigDecimal): String
+
+    @SignalMethod
+    fun approveHighValueOrder(approved: Boolean)
+}
+
+@WorkflowImpl(taskQueues = ["nexus-order-fulfillment"])
+class OrderFulfillmentWorkflowImpl : OrderFulfillmentWorkflow {
+
+    private var fraudApproved = false
+    private var fraudDecisionReceived = false
+
+    private val activities: OrderActivities = Workflow.newActivityStub(
+        OrderActivities::class.java,
+        ActivityOptions.newBuilder()
+            .setStartToCloseTimeout(Duration.ofSeconds(15))
+            .setRetryOptions(RetryOptions.newBuilder().setMaximumAttempts(4).build())
+            .build()
+    )
+
+    override fun fulfillOrder(orderId: UUID, sku: String, qty: Int, amount: BigDecimal): String {
+        val saga = Saga(Saga.Options.Builder().setParallelCompensation(false).build())
+        try {
+            activities.reserveInventory(orderId, sku, qty)
+            saga.addCompensation({ activities.releaseInventory(orderId, sku, qty) })
+
+            if (amount &gt;= BigDecimal("5000.00")) {
+                val receivedInTime = Workflow.await(Duration.ofHours(24)) { fraudDecisionReceived }
+                if (!receivedInTime || !fraudApproved) {
+                    saga.compensate()
+                    return "CANCELLED_FRAUD_REVIEW"
+                }
+            }
+
+            val chargeId = activities.chargeCard(orderId, amount)
+            saga.addCompensation({ activities.refundCard(orderId, chargeId) })
+
+            activities.dispatchShipment(orderId)
+            return "FULFILLED:$chargeId"
+        } catch (ex: TemporalFailure) {
+            saga.compensate()
+            throw ex
+        }
+    }
+
+    override fun approveHighValueOrder(approved: Boolean) {
+        this.fraudApproved = approved
+        this.fraudDecisionReceived = true
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <h2>Active Recall Checks (3 Questions with Deep Explanations)</h2>
+  <p style="color: var(--text-secondary); margin-bottom: 16px;">
+    Click an option to verify your mastery of deterministic workflow replay, idempotent activities, and durable timers.
+  </p>
+
+  <div class="quiz-card" id="q0054_1" data-explanation="Temporal reconstructs workflow variables after a worker pod crash by replaying the @WorkflowMethod from the beginning against the persisted Event History. Calling UUID.randomUUID(), Instant.now(), or RestClient directly inside the workflow generates different values/commands on replay and throws NonDeterministicException.">
+    <span class="quiz-badge">Quiz 1 of 3</span>
+    <div class="quiz-prompt">Why does calling <code>UUID.randomUUID()</code>, <code>Thread.sleep(...)</code>, or a direct HTTP <code>RestClient</code> inside a Temporal <code>@WorkflowMethod</code> break production replay?</div>
+    <div class="quiz-options">
+      <button class="quiz-opt-btn target-correct" data-is-correct="true" data-reason="Correct! Replaying a crashed workflow must follow the exact same deterministic command history; use Workflow.randomUUID(), Workflow.sleep(), and Activities for I/O.">
+        Replay re-executes workflow code against recorded history, so non-deterministic calls diverge and fail replay.
+      </button>
+      <button class="quiz-opt-btn" data-is-correct="false" data-reason="Incorrect. Java 25 Virtual Threads support UUID and RestClient normally; the constraint is Temporal event-history replay determinism.">
+        Java 25 Virtual Threads throw a security exception whenever UUID generation runs inside Spring beans.
+      </button>
+      <button class="quiz-opt-btn" data-is-correct="false" data-reason="Incorrect. Activities run inside standard Spring Boot pods and freely use RestClient, JDBC, and UUIDs.">
+        Temporal forbids Spring Boot applications from making any external HTTPS or PostgreSQL calls anywhere.
+      </button>
+      <button class="quiz-opt-btn" data-is-correct="false" data-reason="Incorrect. Jackson 3 serializes java.util.UUID out of the box without issues.">
+        Jackson 3 JsonMapper cannot serialize standard UUID fields inside workflow method arguments or returns.
+      </button>
+    </div>
+    <div class="quiz-feedback"></div>
+  </div>
+
+  <div class="quiz-card" id="q0054_2" data-explanation="Temporal guarantees at-least-once Activity execution: if a Payment Activity charges Stripe and the worker crashes 2ms before reporting completion to Temporal Server, Temporal retries the Activity. Passing a deterministic idempotency key (like orderId or workflowId) prevents double charges!">
+    <span class="quiz-badge">Quiz 2 of 3</span>
+    <div class="quiz-prompt">If a worker pod crashes 2 milliseconds <em>after</em> <code>chargeCard</code> succeeds at Stripe—before reporting completion to Temporal—what protects the customer from being charged twice on retry?</div>
+    <div class="quiz-options">
+      <button class="quiz-opt-btn" data-is-correct="false" data-reason="Incorrect. Network packets to external third-party APIs cannot be rolled back by local database transactions.">
+        Annotating the workflow interface with Spring @Transactional rolls back external Stripe HTTP charges automatically.
+      </button>
+      <button class="quiz-opt-btn target-correct" data-is-correct="true" data-reason="Correct! Activities execute at-least-once, so passing the workflow's deterministic orderId as an idempotency key makes retries safe.">
+        Making the Activity idempotent by passing the deterministic orderId as the payment gateway idempotency key.
+      </button>
+      <button class="quiz-opt-btn" data-is-correct="false" data-reason="Incorrect. Disabling retries leaves transient network blips permanently stuck instead of making retries idempotent.">
+        Setting maximum retry attempts to one on every Activity so network timeouts permanently drop orders.
+      </button>
+      <button class="quiz-opt-btn" data-is-correct="false" data-reason="Incorrect. Thread.sleep is prohibited in workflows and does not prevent crash-window duplicate retries.">
+        Adding a five-second Thread.sleep delay inside the workflow method right before calling chargeCard.
+      </button>
+    </div>
+    <div class="quiz-feedback"></div>
+  </div>
+
+  <div class="quiz-card" id="q0054_3" data-explanation="Workflow.await(Duration.ofHours(48), () -> approved) persists a durable timer in Temporal Server and unloads the workflow from worker memory, consuming zero JVM threads until a @SignalMethod arrives or the 48-hour timer fires.">
+    <span class="quiz-badge">Quiz 3 of 3</span>
+    <div class="quiz-prompt">How does Temporal pause an order workflow for <strong>48 hours</strong> awaiting a human fraud-review decision without tying up JVM threads or losing state across pod deployments?</div>
+    <div class="quiz-options">
+      <button class="quiz-opt-btn" data-is-correct="false" data-reason="Incorrect. Blocking a HikariCP transaction for 48 hours would immediately starve your database connection pool.">
+        It holds an open PostgreSQL SELECT FOR UPDATE lock across a 48-hour @Transactional session.
+      </button>
+      <button class="quiz-opt-btn" data-is-correct="false" data-reason="Incorrect. Temporal persists timers server-side and evicts idle workflows from worker RAM until signaled.">
+        It pins an OS carrier thread inside Thread.sleep while disabling Kubernetes rolling deployments completely.
+      </button>
+      <button class="quiz-opt-btn target-correct" data-is-correct="true" data-reason="Correct! Workflow.await persists the timer/condition in Temporal Server and resumes on any worker pod when the @SignalMethod fires.">
+        It suspends via Workflow.await on a @SignalMethod condition, persisting state server-side with zero held threads.
+      </button>
+      <button class="quiz-opt-btn" data-is-correct="false" data-reason="Incorrect. Kafka consumers enforce max.poll.interval.ms (typically 5 minutes) and cannot pause 48 hours on one record.">
+        It pauses a Kafka consumer partition thread for 48 hours by setting max.poll.interval.ms to infinity.
+      </button>
+    </div>
+    <div class="quiz-feedback"></div>
+  </div>
+
+  <h2>Interactive Practice Lab: In-Browser Verification</h2>
+  <p style="color: var(--text-secondary); margin-bottom: 16px;">
+    Write and test your solution in either <strong>Java 25 LTS</strong> or <strong>Kotlin 2.5</strong>. Wire a deterministic Temporal workflow stub with bounded <code>ActivityOptions</code>, reverse <code>Saga</code> compensation, and safe deterministic APIs (no <code>Thread.sleep</code> or <code>UUID.randomUUID()</code>!).
+  </p>
+
+  <div class="practice-container"
+       data-practice-id="lesson-0054-lab"
+       data-starter-java="package com.nexus.fulfillment;
+
+import io.temporal.activity.ActivityOptions;
+import io.temporal.workflow.*;
+import java.time.Duration;
+import java.util.UUID;
+
+@WorkflowInterface
+public interface PayoutWorkflow {
+    @WorkflowMethod
+    String executePayout(UUID merchantId, long cents);
+}
+
+public class PayoutWorkflowImpl implements PayoutWorkflow {
+    // TODO 1: Create PayoutActivities stub via Workflow.newActivityStub with ActivityOptions startToCloseTimeout
+    // TODO 2: Inside executePayout, create Temporal Saga, call debitLedger(merchantId, cents), register reverse creditLedger compensation
+    // TODO 3: Call sendWireTransfer(merchantId, cents), catch TemporalFailure and call saga.compensate()
+    @Override
+    public String executePayout(UUID merchantId, long cents) {
+        return &quot;&quot;;
+    }
+}"
+       data-starter-kotlin="package com.nexus.fulfillment
+
+import io.temporal.activity.ActivityOptions
+import io.temporal.failure.TemporalFailure
+import io.temporal.workflow.*
+import java.time.Duration
+import java.util.UUID
+
+@WorkflowInterface
+interface PayoutWorkflow {
+    @WorkflowMethod
+    fun executePayout(merchantId: UUID, cents: Long): String
+}
+
+class PayoutWorkflowImpl : PayoutWorkflow {
+    // TODO 1: Create PayoutActivities stub via Workflow.newActivityStub with ActivityOptions startToCloseTimeout
+    // TODO 2: Inside executePayout, create Temporal Saga, call debitLedger(merchantId, cents), register reverse creditLedger compensation
+    // TODO 3: Call sendWireTransfer(merchantId, cents), catch TemporalFailure and call saga.compensate()
+    override fun executePayout(merchantId: UUID, cents: Long): String {
+        return &quot;&quot;
+    }
+}">
+    <div class="practice-header">
+      <div class="practice-title-box">
+        <span class="practice-tag">Lab 0054</span>
+        <span class="practice-title">Durable Temporal Saga Workflow &amp; Determinism Guard Lab</span>
+      </div>
+      <div style="display: flex; align-items: center; gap: 12px;">
+        <div class="practice-lang-toggle">
+          <button class="practice-lang-btn active java" data-lang="java">Java 25</button>
+          <button class="practice-lang-btn kotlin" data-lang="kotlin">Kotlin 2.5</button>
+        </div>
+        <span class="badge badge-status" data-progress-badge="lesson-0054-lab">To Do</span>
+      </div>
+    </div>
+
+    <div class="practice-instruction">
+      <p>Complete <code>PayoutWorkflowImpl</code>: 1) Configure <code>Workflow.newActivityStub(PayoutActivities..., ActivityOptions.newBuilder().setStartToCloseTimeout(...).build())</code>, 2) Call <code>debitLedger(...)</code> and register <code>saga.addCompensation(...)</code> for <code>creditLedger</code>, 3) Call <code>sendWireTransfer(...)</code> inside a <code>try / catch</code> that runs <code>saga.compensate()</code> on failure, and 4) Never use non-deterministic <code>Thread.sleep</code> or <code>UUID.randomUUID()</code> inside the workflow!</p>
+    </div>
+
+    <div class="editor-area">
+      <textarea class="editor-textarea" spellcheck="false">package com.nexus.fulfillment;
+
+import io.temporal.activity.ActivityOptions;
+import io.temporal.workflow.*;
+import java.time.Duration;
+import java.util.UUID;
+
+@WorkflowInterface
+public interface PayoutWorkflow {
+    @WorkflowMethod
+    String executePayout(UUID merchantId, long cents);
+}
+
+public class PayoutWorkflowImpl implements PayoutWorkflow {
+    // TODO 1: Create PayoutActivities stub via Workflow.newActivityStub with ActivityOptions startToCloseTimeout
+    // TODO 2: Inside executePayout, create Temporal Saga, call debitLedger(merchantId, cents), register reverse creditLedger compensation
+    // TODO 3: Call sendWireTransfer(merchantId, cents), catch TemporalFailure and call saga.compensate()
+    @Override
+    public String executePayout(UUID merchantId, long cents) {
+        return "";
+    }
+}</textarea>
+    </div>
+
+    <div class="hints-drawer">
+      <div class="hint-step">
+        <div class="hint-step-title">Hint 1: Bounded Activity Stub</div>
+        <div>Initialize <code>Workflow.newActivityStub(PayoutActivities.class, ActivityOptions.newBuilder().setStartToCloseTimeout(Duration.ofSeconds(10)).build())</code>.</div>
+      </div>
+      <div class="hint-step">
+        <div class="hint-step-title">Hint 2: Register Compensation Right After Step 1</div>
+        <div>Call <code>activities.debitLedger(merchantId, cents)</code>, then register <code>saga.addCompensation(...)</code> pointing to <code>creditLedger</code>.</div>
+      </div>
+      <div class="hint-step">
+        <div class="hint-step-title">Hint 3: Compensate on Failure</div>
+        <div>Invoke <code>activities.sendWireTransfer(merchantId, cents)</code> inside <code>try { ... } catch (TemporalFailure e) { saga.compensate(); throw e; }</code>.</div>
+      </div>
+    </div>
+
+    <div class="solution-drawer">
+      <div class="solution-header">
+        <span>💡 Complete Production Reference Solution</span>
+      </div>
+      <div style="font-size: 13px; font-weight: 600; color: var(--accent-java); margin-bottom: 4px;">Java 25 Implementation:</div>
+      <pre class="solution-code"><code>package com.nexus.fulfillment;
+
+import io.temporal.activity.ActivityOptions;
+import io.temporal.failure.TemporalFailure;
+import io.temporal.workflow.*;
+import java.time.Duration;
+import java.util.UUID;
+
+@WorkflowInterface
+public interface PayoutWorkflow {
+    @WorkflowMethod
+    String executePayout(UUID merchantId, long cents);
+}
+
+public class PayoutWorkflowImpl implements PayoutWorkflow {
+    private final PayoutActivities activities = Workflow.newActivityStub(
+        PayoutActivities.class,
+        ActivityOptions.newBuilder()
+            .setStartToCloseTimeout(Duration.ofSeconds(10))
+            .build()
+    );
+
+    @Override
+    public String executePayout(UUID merchantId, long cents) {
+        Saga saga = new Saga(new Saga.Options.Builder().build());
+        try {
+            activities.debitLedger(merchantId, cents);
+            saga.addCompensation(activities::creditLedger, merchantId, cents);
+            return activities.sendWireTransfer(merchantId, cents);
+        } catch (TemporalFailure ex) {
+            saga.compensate();
+            throw ex;
+        }
+    }
+}</code></pre>
+
+      <div style="font-size: 13px; font-weight: 600; color: var(--accent-kotlin); margin-bottom: 4px;">Kotlin 2.5 Implementation:</div>
+      <pre class="solution-code"><code>package com.nexus.fulfillment
+
+import io.temporal.activity.ActivityOptions
+import io.temporal.failure.TemporalFailure
+import io.temporal.workflow.*
+import java.time.Duration
+import java.util.UUID
+
+@WorkflowInterface
+interface PayoutWorkflow {
+    @WorkflowMethod
+    fun executePayout(merchantId: UUID, cents: Long): String
+}
+
+class PayoutWorkflowImpl : PayoutWorkflow {
+    private val activities: PayoutActivities = Workflow.newActivityStub(
+        PayoutActivities::class.java,
+        ActivityOptions.newBuilder()
+            .setStartToCloseTimeout(Duration.ofSeconds(10))
+            .build()
+    )
+
+    override fun executePayout(merchantId: UUID, cents: Long): String {
+        val saga = Saga(Saga.Options.Builder().build())
+        try {
+            activities.debitLedger(merchantId, cents)
+            saga.addCompensation({ activities.creditLedger(merchantId, cents) })
+            return activities.sendWireTransfer(merchantId, cents)
+        } catch (ex: TemporalFailure) {
+            saga.compensate()
+            throw ex
+        }
+    }
+}</code></pre>
+
+      <div class="callout tip" style="margin: 12px 0 0 0;">
+        <div class="callout-title">Architectural Breakdown:</div>
+        <p style="margin-bottom: 0; font-size: 14px;">Every side effect runs inside a timeout-bounded Activity stub, reverse compensation is registered immediately after <code>debitLedger</code> commits, and zero non-deterministic calls pollute the workflow replay loop.</p>
+      </div>
+    </div>
+
+    <div class="practice-toolbar">
+      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+        <button class="btn btn-secondary btn-hint">Show Hints (3)</button>
+        <button class="btn btn-solution">View Final Answer</button>
+        <button class="btn btn-secondary btn-reset">Reset Code</button>
+      </div>
+      <button class="btn btn-primary btn-run">Run &amp; Verify Code (Ctrl+Enter)</button>
+    </div>
+
+    <div class="test-console"></div>
+  </div>
+
+  <div class="callout nexus-project">
+    <div class="callout-title">🔨 Grow Your Resume Capstone: <code>nexus-commerce</code> (v1.7 • Phase 12)</div>
+    <p style="margin-bottom: 6px;">
+      <strong>Target Module:</strong> <code>core-api/modulith, fulfillment-worker/temporal & docs/adr</code>
+    </p>
+    <p style="margin-bottom: 0;">
+      <strong>Section Increment:</strong> Enforce Spring Modulith 2 boundaries, orchestrate durable multi-step fulfillment & reverse refunds with Temporal (<code>@WorkflowImpl</code>), verify Stripe webhooks via constant-time HMAC-SHA256 + WireMock, and commit <code>docs/adr/0001-order-architecture.md</code>. Apply the pattern from <em>Durable Execution with Temporal (Spring Boot SDK) vs. AWS Step Functions</em> directly into your single evolving <code>nexus-commerce</code> repository—see the full section-by-section checklist in <a href="../reference/nexus-commerce-progressive-plan.html#phase-12" style="color: var(--accent-cyan); font-weight: 600;">Progressive Capstone Blueprint (Phase 12) →</a>
+    </p>
+  </div>
+
+  <div class="callout warning">
+    <div class="callout-title">💬 Have Questions? Ask Your Teacher Agent</div>
+    <p style="margin-bottom: 0;">
+      Test your mental model! Switch to our chat and ask me: <em>"How do you safely deploy a new Activity step to a Temporal workflow in Spring Boot when 5,000 existing orders are currently paused mid-flight?"</em>
+    </p>
+  </div>
+
+  <div class="lesson-nav">
+    <a href="0053-distributed-sagas-orchestration-vs-choreography.html" class="btn btn-secondary">← Previous: Lesson 0053</a>
+    <a href="../reference/glossary.html" class="btn btn-secondary">Glossary Reference 📖</a>
+    <a href="0055-webhooks-hmac-verification-and-wiremock-testing.html" class="btn btn-primary">Next: Lesson 0055 →</a>
+  </div>
+
+  <footer class="site-footer">
+    <div>Spring Boot Mastery • Lesson 0054 (Stage 2: Senior Core)</div>
+    <div>Target: 2027 Senior Spring Boot Backend Engineer</div>
+  </footer>
+
+</div>
+
+<script src="../assets/app.js"></script>
+<script>
+window.practiceValidators = window.practiceValidators || {};
+window.practiceValidators['lesson-0054-lab'] = function(code, lang) {
+  const tests = [];
+  tests.push({
+    name: "Timeout-Bounded Activity Stub (Workflow.newActivityStub + setStartToCloseTimeout)",
+    passed: /Workflow\.newActivityStub\s*\(/.test(code) && /setStartToCloseTimeout\s*\(/.test(code),
+    error: "Must create Activity stub with Workflow.newActivityStub(...) and ActivityOptions.newBuilder().setStartToCloseTimeout(...)."
+  });
+  tests.push({
+    name: "Debit Step & Registered Reverse Compensation",
+    passed: /debitLedger\s*\(/.test(code) && /addCompensation\s*\(/.test(code) && /creditLedger/.test(code),
+    error: "Must invoke debitLedger(...) and register creditLedger via saga.addCompensation(...)."
+  });
+  tests.push({
+    name: "Wire Transfer & Saga Compensation on Failure",
+    passed: /sendWireTransfer\s*\(/.test(code) && /saga\.compensate\s*\(\s*\)/.test(code),
+    error: "Must call sendWireTransfer(...) and invoke saga.compensate() inside the failure catch block."
+  });
+  tests.push({
+    name: "Deterministic Replay Safety (No Thread.sleep or UUID.randomUUID)",
+    passed: !/Thread\.sleep\s*\(/.test(code) && !/UUID\.randomUUID\s*\(/.test(code),
+    error: "Never call Thread.sleep() or UUID.randomUUID() inside a @WorkflowMethod; use Workflow.sleep() and Workflow.randomUUID()."
+  });
+  return tests;
+};
+</script>
+</body>
+</html>

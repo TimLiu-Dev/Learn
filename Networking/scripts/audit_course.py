@@ -48,7 +48,7 @@ for path in LESSONS + REFS + [os.path.join(ROOT, "index.html")]:
     name = os.path.relpath(path, ROOT)
     html = open(path, encoding="utf-8").read()
     # local links / assets
-    for m in re.finditer(r'(?:href|src)="([^"#:]+)(#[^"]*)?"', html):
+    for m in re.finditer(r'(?:href|src)="([^"#:]+)(#[^"]*)?"', re.sub(r"<script>[\s\S]*?</script>", "", html)):
         target = os.path.normpath(os.path.join(os.path.dirname(path), m.group(1)))
         if not os.path.exists(target):
             issues[name].append(f"broken local link: {m.group(1)}")
@@ -60,7 +60,7 @@ for path in LESSONS + REFS + [os.path.join(ROOT, "index.html")]:
         issues[name].append("no explicit primary-source recommendation found")
     if not re.search(r"ask (your|the) (teacher|agent|claude)|follow-?up question|ask claude|bring .* to chat", text, re.I):
         issues[name].append("no 'ask follow-up questions' reminder found")
-    if "$" in re.sub(r"<(script|code|pre)[\s\S]*?</\1>", "", html) and re.search(r"\$[^$\s][^$]{0,60}\$", re.sub(r"<(script|code|pre)[\s\S]*?</\1>", "", html)):
+    if "$" in re.sub(r"<(script|code|pre)[\s\S]*?</\1>", "", html) and re.search(r"\$[^$\s\d][^$]{0,60}\$|\\\$", re.sub(r"<(script|code|pre)[\s\S]*?</\1>", "", html)):
         issues[name].append("possible raw $...$ math leakage")
     if re.search(r"`[^`<>]{1,40}`", re.sub(r"<(script|pre)[\s\S]*?</\1>", "", html)):
         issues[name].append("possible raw markdown backticks in HTML")

@@ -20,8 +20,8 @@
     - `ping -z` sets TOS.
     - `airport` is gone; use `wdutil`.
     - There is no `telnet`.
-- **Part 2 labs:** OrbStack runs an arm64 Linux VM. Containerlab, `ip netns` and `nft` run inside it; FRR uses the `frr` kind.
-- **No `kotlinc` installed.** Kotlin snippets are not compile-verified; Java snippets are.
+- **Part 2 labs:** OrbStack Ubuntu machine `clab` created in Step 42; Docker + Containerlab installed inside it in Step 43. Shared topologies live in `labs/` (see `labs/README.md`; `labs/preflight.sh` checks kernel features). FRR uses the `frr` kind.
+- **No `kotlinc`, by learner choice (2026-12-21).** Kotlin snippets stay simple and are not compile-verified; Java snippets are.
 
 ## Teaching conventions
 1. **Why before how.** Every concept opens with the operational failure that forced it into existence.
@@ -36,7 +36,7 @@
    - `data-answer` is a 0-based index.
    - Each `data-why` explains *its own* option. The widget adds the verdict prefix, so authored "Correct!"/"Incorrect:" lead-ins are stripped.
    - Options have similar length and never refer to positions. Answer positions are kept balanced across the course.
-6. **Learners see "Step N"** (learner order, `audit/lesson-order.md`). Filenames keep their 00NN numbers so links and localStorage keys stay stable. Cross-references use `Step N (Title)`.
+6. **Learners see "Step N"** (learner order: `scripts/lesson-order.txt` is the source of truth; `audit/lesson-order.md` is the readable table; `open-lesson.sh N` opens Step N). Filenames keep their 00NN numbers so links and localStorage keys stay stable. Cross-references use `Step N (Title)`.
 7. **Verification before shipping a lesson change:**
    - `python3 scripts/validate_labs.py` (solutions pass)
    - `python3 scripts/check_starters.py | grep -v '^ok'` (starters fail; empty output = good)
@@ -45,10 +45,15 @@
 ## Course version history
 - **v1–v2:** 72-session syllabus, 7 reference sheets, Java lab validation.
 - **v3 (2026-11-15):** 89 sessions in two parts, benchmarked against roadmap.sh.
-- **v4 (2026-12-19, in progress):** full audit (`audit/`) and overhaul.
+- **v4 (2026-12-19 → 2026-12-21):** full audit (`audit/`) and overhaul; status in `audit/SUMMARY.md`.
   - Runner fixed and secured.
   - Hints JSON fixed in 14 lessons.
   - Quiz verdicts de-duplicated.
   - Lesson-by-lesson correctness and 2027 currency.
   - Containerlab labs throughout Part 2; capstones rebuilt; new sessions.
+  - Result: 94 steps. New sessions: Steps 55 (MPLS L3VPN/VRF), 62 (AI fabrics), 64 (observability), 68 (network design) and 82 (Gateway API + NetworkPolicy).
+  - Containerlab topologies are in `labs/`. They are verified against docs only and will first run when the learner sets up OrbStack at Step 42; record any differences as learner feedback.
+  - Glossary has 432+ terms. `CURRICULUM.md` is the 94-step map.
+  - After changing order or titles, run `scripts/build_nav.py` and `scripts/sync_index.py`.
+  - Checks: `scripts/audit_course.py`, `scripts/validate_labs.py`, `scripts/check_starters.py`.
   - Mission restated with milestones.

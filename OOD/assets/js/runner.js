@@ -1,27 +1,78 @@
 /**
  * OOD Practice Runner Engine (2027 /teach Edition)
- * Powers client-side code execution, Guided vs. Blank Whiteboard modes,
- * 45-minute 5-phase interview timer, flexible error/async assertions,
- * progressive hints, and localStorage mastery tracking.
+ * Guided vs. Blank Whiteboard modes, 45-minute 5-phase interview timer, hints, mastery tracking.
+ *
+ * Two lab languages:
+ *   Kotlin     - assets/katas/NNNN.js. Compiled and run by JetBrains' Playground server, which
+ *                rejects file:// pages, so the course must be served (Open Course.command).
+ *   JavaScript - the lesson's inline testSuite. Runs offline in the page. Not every lesson has one.
  */
+
+const KOTLIN_API = 'https://api.kotlinlang.org';
+const KOTLIN_FALLBACK_VERSION = '2.5.0';
+
+// Sent with every Kotlin run, next to the learner's Solution.kt and the kata's Tests.kt.
+const KOTLIN_HARNESS = `
+fun test(name: String, block: () -> Unit) {
+    val line = try { block(); "PASS|" + name }
+        catch (e: NotImplementedError) { "FAIL|" + name + "|Still a TODO()" }
+        catch (e: Throwable) { "FAIL|" + name + "|" + (e.message ?: e.toString()).replace("\\n", " ") }
+    println("@@" + line)
+}
+fun expectEquals(expected: Any?, actual: Any?, why: String = "") {
+    if (expected != actual) throw AssertionError((if (why.isEmpty()) "" else why + ": ") + "expected " + expected + ", got " + actual)
+}
+fun expectTrue(value: Boolean, why: String) { if (!value) throw AssertionError(why) }
+inline fun <reified E : Throwable> expectThrows(why: String, block: () -> Unit) {
+    try { block() } catch (e: Throwable) {
+        if (e is NotImplementedError) throw e
+        if (e is E) return
+        throw AssertionError(why + ": expected " + E::class.simpleName + ", got " + e)
+    }
+    throw AssertionError(why + ": expected " + E::class.simpleName + ", nothing was thrown")
+}
+/** Starts n real threads together and waits for them; rethrows the first failure. */
+fun race(n: Int, block: (Int) -> Unit) {
+    val gate = java.util.concurrent.CountDownLatch(1)
+    val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+    val threads = List(n) { i -> kotlin.concurrent.thread(isDaemon = true) {
+        gate.await()
+        try { block(i) } catch (e: Throwable) { failure.compareAndSet(null, e) }
+    } }
+    gate.countDown()
+    threads.forEach { it.join(4000) }
+    if (threads.any { it.isAlive }) throw AssertionError("Deadlock: threads still blocked after 4s")
+    failure.get()?.let { throw it }
+}
+`;
+
+const escapeHTML = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const JS_RESERVED = new Set('break case catch class const continue debugger default delete do else export extends finally for function if import in instanceof new return super switch this throw try typeof var void while with yield let static enum await null true false'.split(' '));
 
 class PracticeRunner {
   constructor(config) {
     this.storageKey = config.id || 'ood-lesson-code';
-    this.initialCode = (config.initialCode || '').trim();
-    this.solutionCode = (config.solutionCode || '').trim();
     this.testSuite = config.testSuite || [];
     this.hints = config.hints || [];
-    this.whiteboardCode = (config.whiteboardCode || this.buildDefaultWhiteboardStub()).trim() + '\n';
+
+    const kata = (window.KOTLIN_KATAS || {})[(this.storageKey.match(/\d{4}/) || [])[0]];
+    this.sources = {};
+    if (kata) this.sources.kotlin = { initial: kata.starter.trim(), solution: kata.solution.trim(), tests: kata.tests };
+    if (this.testSuite.length) this.sources.js = { initial: config.initialCode.trim(), solution: config.solutionCode.trim() };
+
+    this.canRunKotlin = typeof location !== 'undefined' && location.protocol !== 'file:';
+    this.langKey = 'ood-lab-language';
+    const preferred = localStorage.getItem(this.langKey) || (this.canRunKotlin ? 'kotlin' : 'js');
+    this.lang = this.sources[preferred] ? preferred : Object.keys(this.sources)[0];
 
     this.modeKey = `${this.storageKey}:mode`;
-    this.whiteboardStorageKey = `${this.storageKey}:whiteboard`;
     this.progressKey = `ood-progress-practice:${this.storageKey}`;
     this.mode = localStorage.getItem(this.modeKey) === 'whiteboard' ? 'whiteboard' : 'guided';
 
     this.timerTotalSec = 45 * 60;
     this.timerRemainingSec = this.timerTotalSec;
     this.timerInterval = null;
+    this.running = false;
 
     this.editorEl = document.getElementById(config.editorId || 'codeEditor');
     this.consoleEl = document.getElementById(config.consoleId || 'consoleOutput');
@@ -34,40 +85,55 @@ class PracticeRunner {
     this.init();
   }
 
-  extractDeclaredSymbols(code) {
-    const exports = [];
-    for (const m of code.matchAll(/class\s+([A-Za-z0-9_$]+)/g)) exports.push(m[1]);
-    for (const m of code.matchAll(/function\s+([A-Za-z0-9_$]+)/g)) exports.push(m[1]);
-    for (const m of code.matchAll(/(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=/g)) exports.push(m[1]);
-    return [...new Set(exports)];
+  get initialCode() { return this.sources[this.lang].initial; }
+
+  get solutionCode() { return this.sources[this.lang].solution; }
+
+  get testNames() {
+    return this.lang === 'kotlin'
+      ? [...this.sources.kotlin.tests.matchAll(/\b(?:test|imageTest)\("([^"]+)"[,)]/g)].map((m) => m[1])
+      : this.testSuite.map((t) => t.name);
   }
 
-  buildDefaultWhiteboardStub() {
-    const symbols = this.extractDeclaredSymbols(this.initialCode);
+  extractDeclaredSymbols(code) {
+    // Comments go first: "// a class for ..." would otherwise export the reserved word "for".
+    const bare = code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
+    const names = [
+      ...bare.matchAll(/\bclass\s+([A-Za-z_$][\w$]*)/g),
+      ...bare.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)/g),
+      ...bare.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g)
+    ].map((m) => m[1]);
+    return [...new Set(names)].filter((n) => !JS_RESERVED.has(n));
+  }
+
+  buildWhiteboardStub() {
+    const signatures = this.lang === 'kotlin'
+      ? this.initialCode.split('\n')
+        .filter((l) => /^\s*(\/\/|@|sealed|data|enum|value|abstract|open|class|interface|object|fun|suspend|operator|infix|override|va[lr])\b/.test(l) || /^\s*(\/\/|@)/.test(l))
+        .map((l) => l.replace(/\s*((get\(\)\s*)?=\s*TODO\(.*|\{\s*(TODO\(.*)?)$/, ''))
+      : this.initialCode.split('\n').filter((l) => /^(class|function|const)\s/.test(l)).map((l) => l.replace(/\s*(\{|=.*)$/, ''));
     return [
-      '/**',
-      ' * 45-Minute Blank Whiteboard Mode (Desirable Difficulty / Retrieval Practice)',
-      ' * Implement the domain classes and methods from the Senior Challenge specification above',
-      ' * without relying on pre-written TODO scaffolding.',
+      '/*',
+      ' * Blank whiteboard: start with your own class sketch, then write the code.',
+      ' * The rules, and the names the tests call:',
       ' *',
-      ` * Expected top-level symbols: ${symbols.join(', ')}`,
+      ...signatures.map((l) => ` *   ${l}`),
       ' */',
       '',
-      '// Start designing your domain contracts and invariants below:',
       ''
     ].join('\n');
   }
 
   getActiveStorageKey() {
-    return this.mode === 'whiteboard' ? this.whiteboardStorageKey : this.storageKey;
+    return this.storageKey + (this.lang === 'kotlin' ? ':kt' : '') + (this.mode === 'whiteboard' ? ':whiteboard' : '');
   }
 
   getDefaultCodeForMode() {
-    return this.mode === 'whiteboard' ? this.whiteboardCode : this.initialCode;
+    return this.mode === 'whiteboard' ? this.buildWhiteboardStub() : this.initialCode;
   }
 
   init() {
-    if (!this.editorEl) return;
+    if (!this.editorEl || !this.lang) return;
 
     this.injectInterviewControls();
     this.loadEditorForCurrentMode();
@@ -115,17 +181,32 @@ class PracticeRunner {
 
     if (this.solutionBtn) {
       this.solutionBtn.addEventListener('click', () => {
-        if (confirm('Load the canonical Senior Solution into the current editor buffer?')) {
-          this.editorEl.value = this.solutionCode;
-          localStorage.setItem(this.getActiveStorageKey(), this.solutionCode);
-          this.logToConsole('Canonical Senior Solution loaded. Running verification suite...', 'success');
-          this.runTests({ isSolutionReveal: true });
+        const backupKey = `${this.getActiveStorageKey()}:mine`;
+        const mine = localStorage.getItem(backupKey);
+        if (mine !== null) {
+          this.editorEl.value = mine;
+          localStorage.setItem(this.getActiveStorageKey(), mine);
+          localStorage.removeItem(backupKey);
+          this.updateSolutionButton();
+          return;
         }
+        if (!confirm('Show the reference solution? Your code is kept, and one click brings it back.')) return;
+        localStorage.setItem(backupKey, this.editorEl.value);
+        this.editorEl.value = this.solutionCode;
+        localStorage.setItem(this.getActiveStorageKey(), this.solutionCode);
+        this.updateSolutionButton();
+        this.runTests();
       });
     }
 
     this.renderInitialTestView();
     this.setupHints();
+  }
+
+  updateSolutionButton() {
+    if (!this.solutionBtn) return;
+    const hasBackup = localStorage.getItem(`${this.getActiveStorageKey()}:mine`) !== null;
+    this.solutionBtn.textContent = hasBackup ? 'Back to My Code' : 'Reveal Solution';
   }
 
   injectInterviewControls() {
@@ -134,7 +215,14 @@ class PracticeRunner {
 
     const bar = document.createElement('div');
     bar.className = 'interview-sim-bar';
+    const langPills = Object.keys(this.sources).map((key) => `
+        <button type="button" class="mode-pill ${this.lang === key ? 'active' : ''}" data-lang="${key}">
+          ${key === 'kotlin' ? 'Kotlin' : 'JavaScript (offline)'}
+        </button>`).join('');
     bar.innerHTML = `
+      <div class="sim-mode-group">
+        <span class="sim-label">Language:</span>${langPills}
+      </div>
       <div class="sim-mode-group">
         <span class="sim-label">Practice Mode:</span>
         <button type="button" class="mode-pill ${this.mode === 'guided' ? 'active' : ''}" data-mode="guided" title="Structured starter template with inline TODO prompts">
@@ -159,13 +247,13 @@ class PracticeRunner {
       studio.prepend(bar);
     }
 
-    bar.querySelectorAll('.mode-pill').forEach((btn) => {
+    bar.querySelectorAll('[data-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextMode = btn.getAttribute('data-mode');
         if (nextMode === this.mode) return;
         this.mode = nextMode;
         localStorage.setItem(this.modeKey, this.mode);
-        bar.querySelectorAll('.mode-pill').forEach((b) => b.classList.toggle('active', b.getAttribute('data-mode') === this.mode));
+        bar.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('active', b.getAttribute('data-mode') === this.mode));
         this.loadEditorForCurrentMode();
         this.renderInitialTestView();
         this.clearConsole();
@@ -178,6 +266,17 @@ class PracticeRunner {
       });
     });
 
+    bar.querySelectorAll('[data-lang]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.lang = btn.getAttribute('data-lang');
+        localStorage.setItem(this.langKey, this.lang);
+        bar.querySelectorAll('[data-lang]').forEach((b) => b.classList.toggle('active', b === btn));
+        this.loadEditorForCurrentMode();
+        this.clearConsole();
+        this.renderInitialTestView();
+      });
+    });
+
     const toggleBtn = bar.querySelector('#timerToggleBtn');
     const resetBtn = bar.querySelector('#timerResetBtn');
     toggleBtn.addEventListener('click', () => this.toggleTimer(toggleBtn));
@@ -187,6 +286,12 @@ class PracticeRunner {
   loadEditorForCurrentMode() {
     const saved = localStorage.getItem(this.getActiveStorageKey());
     this.editorEl.value = saved !== null ? saved : this.getDefaultCodeForMode();
+    this.updateSolutionButton();
+    const label = document.querySelector('.editor-toolbar span');
+    if (label) label.textContent = this.lang === 'kotlin' ? 'Kotlin (runs on the JetBrains Playground server)' : 'JavaScript (runs offline in this page)';
+    if (this.lang === 'kotlin' && !this.canRunKotlin) {
+      this.logToConsole('Kotlin needs the served course: close this tab and double-click "Open Course.command" in the OOD folder.', 'warn');
+    }
   }
 
   toggleTimer(toggleBtn) {
@@ -196,13 +301,15 @@ class PracticeRunner {
       toggleBtn.textContent = 'Resume';
       return;
     }
+    if (this.timerRemainingSec === 0) return;
     toggleBtn.textContent = 'Pause';
     this.updateTimerUI();
+    // Count against a deadline: background tabs throttle setInterval, so tick-counting runs slow.
+    const deadline = Date.now() + this.timerRemainingSec * 1000;
     this.timerInterval = setInterval(() => {
-      if (this.timerRemainingSec > 0) {
-        this.timerRemainingSec--;
-        this.updateTimerUI();
-      } else {
+      this.timerRemainingSec = Math.max(0, Math.round((deadline - Date.now()) / 1000));
+      this.updateTimerUI();
+      if (this.timerRemainingSec === 0) {
         clearInterval(this.timerInterval);
         this.timerInterval = null;
         toggleBtn.textContent = 'Done';
@@ -238,19 +345,19 @@ class PracticeRunner {
 
     const elapsedMin = (this.timerTotalSec - this.timerRemainingSec) / 60;
     if (elapsedMin < 7) {
-      phase.textContent = '00–07m: Scope & Invariants';
+      phase.textContent = '00–07m: Requirements';
       readout.className = 'timer-readout';
-    } else if (elapsedMin < 18) {
-      phase.textContent = '07–18m: Domain Contracts';
+    } else if (elapsedMin < 10) {
+      phase.textContent = '07–10m: Entities & Relationships';
       readout.className = 'timer-readout';
-    } else if (elapsedMin < 32) {
-      phase.textContent = '18–32m: Core Logic';
+    } else if (elapsedMin < 22) {
+      phase.textContent = '10–22m: Class Design';
       readout.className = 'timer-readout';
-    } else if (elapsedMin < 40) {
-      phase.textContent = '32–40m: Concurrency & Races';
+    } else if (elapsedMin < 35) {
+      phase.textContent = '22–35m: Implementation';
       readout.className = 'timer-readout timer-warn';
     } else {
-      phase.textContent = '40–45m: Scale & Trade-offs';
+      phase.textContent = '35–45m: Trace, Extend, Races';
       readout.className = 'timer-readout timer-danger';
     }
   }
@@ -272,13 +379,13 @@ class PracticeRunner {
   renderInitialTestView() {
     if (!this.testResultsEl) return;
     this.testResultsEl.innerHTML = '';
-    this.testSuite.forEach((t, i) => {
+    this.testNames.forEach((name, i) => {
       const item = document.createElement('div');
       item.className = 'test-case-item';
       item.id = `test-item-${i}`;
       item.innerHTML = `
         <div class="test-case-header">
-          <span>Test ${i + 1}: ${t.name}</span>
+          <span>Test ${i + 1}: ${escapeHTML(name)}</span>
           <span class="badge" style="background: rgba(255,255,255,0.08); color: var(--text-muted);">Ready</span>
         </div>
       `;
@@ -287,7 +394,7 @@ class PracticeRunner {
     if (this.summaryBadgeEl) {
       this.summaryBadgeEl.className = 'test-summary-badge';
       this.summaryBadgeEl.style.background = 'rgba(255,255,255,0.08)';
-      this.summaryBadgeEl.textContent = `0 / ${this.testSuite.length} Passed`;
+      this.summaryBadgeEl.textContent = `0 / ${this.testNames.length} Passed`;
     }
   }
 
@@ -314,14 +421,79 @@ class PracticeRunner {
     }
   }
 
-  async runTests(options = {}) {
+  async runTests() {
+    if (this.running) return;
+    this.running = true;
+    if (this.runBtn) this.runBtn.disabled = true;
     this.clearConsole();
-    this.logToConsole(`Executing ${this.testSuite.length} assertions (${this.mode === 'whiteboard' ? 'Blank Whiteboard' : 'Guided'} mode)...`, 'log');
+    try {
+      await (this.lang === 'kotlin' ? this.runKotlinTests(this.editorEl.value) : this.runJsTests(this.editorEl.value));
+    } finally {
+      this.running = false;
+      if (this.runBtn) this.runBtn.disabled = false;
+    }
+  }
 
-    const userCode = this.editorEl.value;
+  async runKotlinTests(userCode) {
+    if (!this.canRunKotlin) {
+      this.logToConsole('Kotlin cannot run from a file:// page. Double-click "Open Course.command" in the OOD folder.', 'error');
+      return;
+    }
+    this.logToConsole('Compiling Kotlin (usually 2-6 seconds)...');
+    const startTime = performance.now();
+    const file = (name, text) => ({ name, text, publicId: '' });
+    let response;
+    try {
+      const versions = await fetch(`${KOTLIN_API}/versions`).then((res) => res.json()).catch(() => []);
+      const version = (versions.find((v) => v.latestStable) || { version: KOTLIN_FALLBACK_VERSION }).version;
+      const res = await fetch(`${KOTLIN_API}/api/${version}/compiler/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          args: '',
+          confType: 'java',
+          files: [file('Solution.kt', userCode), file('Tests.kt', this.sources.kotlin.tests), file('Harness.kt', KOTLIN_HARNESS)]
+        })
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      response = await res.json();
+    } catch (err) {
+      this.logToConsole(`Could not reach the Kotlin server (${err.message}). Check your connection, or use the JavaScript lab where the lesson has one.`, 'error');
+      return;
+    }
+
+    const names = this.testNames;
+    const errors = Object.entries(response.errors || {})
+      .flatMap(([name, list]) => list.filter((e) => e.severity === 'ERROR').map((e) => ({ name, ...e })));
+    if (errors.length) {
+      errors.forEach((e) => this.logToConsole(`${e.name}:${e.interval.start.line + 1}  ${e.message}`, 'error'));
+      if (errors.every((e) => e.name !== 'Solution.kt')) {
+        this.logToConsole('Your code compiles, but the tests cannot find a name or signature they need. Compare with the spec.', 'warn');
+      }
+      this.renderTestResults(names.map((name) => ({ name, passed: false, errorMessage: 'Not run: compile error (see console)' })), 0, 0);
+      return;
+    }
+
+    const found = new Map();
+    const output = (response.text || '').replace(/<\/?(outStream|errStream)>/g, '')
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+    output.split('\n').forEach((line) => {
+      const m = line.match(/^@@(PASS|FAIL)\|([^|]*)\|?(.*)$/);
+      if (m) found.set(m[2], { name: m[2], passed: m[1] === 'PASS', errorMessage: m[3] || null });
+      else if (line.trim()) this.logToConsole(line);
+    });
+    if (response.exception) this.logToConsole(`${response.exception.fullName}: ${response.exception.message}`, 'error');
+    const results = names.map((name) => found.get(name) || { name, passed: false, errorMessage: 'Did not finish (timeout or crash)' });
+    this.renderTestResults(results, results.filter((x) => x.passed).length, (performance.now() - startTime).toFixed(0));
+  }
+
+  async runJsTests(userCode) {
+    this.logToConsole(`Running ${this.testSuite.length} tests...`);
     const originalConsole = { log: console.log, warn: console.warn, error: console.error };
 
-    const formatArgs = (args) => args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
+    const formatArgs = (args) => args.map((a) => {
+      try { return typeof a === 'object' ? JSON.stringify(a) : String(a); } catch (_) { return String(a); }
+    }).join(' ');
     console.log = (...args) => { this.logToConsole(formatArgs(args), 'log'); originalConsole.log(...args); };
     console.warn = (...args) => { this.logToConsole(formatArgs(args), 'warn'); originalConsole.warn(...args); };
     console.error = (...args) => { this.logToConsole(formatArgs(args), 'error'); originalConsole.error(...args); };
@@ -420,10 +592,10 @@ class PracticeRunner {
     }
 
     const duration = (performance.now() - startTime).toFixed(1);
-    this.renderTestResults(results, passCount, duration, options);
+    this.renderTestResults(results, passCount, duration);
   }
 
-  renderTestResults(results, passCount, duration, options = {}) {
+  renderTestResults(results, passCount, duration) {
     if (!this.testResultsEl) return;
     this.testResultsEl.innerHTML = '';
 
@@ -433,17 +605,17 @@ class PracticeRunner {
       item.style.borderColor = res.passed ? 'rgba(16, 185, 129, 0.4)' : 'rgba(244, 63, 94, 0.4)';
       item.innerHTML = `
         <div class="test-case-header">
-          <span>${res.name}</span>
+          <span>${escapeHTML(res.name)}</span>
           <span class="badge" style="${res.passed ? 'background: rgba(16, 185, 129, 0.2); color: var(--accent-emerald)' : 'background: rgba(244, 63, 94, 0.2); color: var(--accent-rose)'}">
             ${res.passed ? '✓ PASSED' : '✕ FAILED'}
           </span>
         </div>
-        ${res.errorMessage ? `<div class="test-case-error">${res.errorMessage}</div>` : ''}
+        ${res.errorMessage ? `<div class="test-case-error">${escapeHTML(res.errorMessage)}</div>` : ''}
       `;
       this.testResultsEl.appendChild(item);
     });
 
-    const total = this.testSuite.length;
+    const total = this.testNames.length;
     const allPass = passCount === total && total > 0;
 
     if (this.summaryBadgeEl) {
@@ -451,17 +623,21 @@ class PracticeRunner {
       this.summaryBadgeEl.className = `test-summary-badge ${allPass ? 'all-pass' : 'has-fail'}`;
     }
 
-    if (allPass) {
+    if (allPass && this.editorEl.value.trim() === this.solutionCode) {
+      this.logToConsole('That is the reference solution, so it earns no credit. Read it, go back to your code, and write it yourself.', 'warn');
+    } else if (allPass) {
       const prev = JSON.parse(localStorage.getItem(this.progressKey) || '{}');
       localStorage.setItem(this.progressKey, JSON.stringify({
         passed: passCount,
         total,
-        whiteboardPassed: prev.whiteboardPassed || (this.mode === 'whiteboard' && !options.isSolutionReveal),
-        revealedSolution: Boolean(options.isSolutionReveal && !prev.passed),
+        kotlinPassed: Boolean(prev.kotlinPassed || this.lang === 'kotlin'),
+        whiteboardPassed: Boolean(prev.whiteboardPassed || this.mode === 'whiteboard'),
         completedAt: new Date().toISOString()
       }));
       window.dispatchEvent(new CustomEvent('ood:progress-updated'));
-      this.logToConsole(`🎉 All ${total} tests passed in ${duration}ms! Now try switching to Blank Whiteboard Mode or answering the quizzes below.`, 'success');
+      this.logToConsole(this.mode === 'whiteboard'
+        ? `All ${total} tests pass from a blank page. Now explain the design out loud in two minutes.`
+        : `All ${total} tests pass. Come back in 2-3 days and redo it in Blank Whiteboard mode.`, 'success');
     } else {
       this.logToConsole(`⚠️ ${total - passCount} test(s) failed. Inspect the failing invariant in the right pane.`, 'warn');
     }

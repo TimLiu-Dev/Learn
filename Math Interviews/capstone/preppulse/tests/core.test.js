@@ -5,7 +5,7 @@ const { createRng, hashSeed } = require("../src/rng");
 const { parseAnswer, gradeAnswer, roundTo, fractionPercent, formatAnswer } = require("../src/grader");
 const { KINDS: SPRINT_KINDS, generateSprintItem, generateSprint } = require("../src/generators/sprint");
 const { nextByDifferences, shiftLetter, generateSeriesItem } = require("../src/generators/series");
-const { solveCombinedTime, solveWaterToAdd, generateWordProblem } = require("../src/generators/wordProblems");
+const { KINDS: WORD_KINDS, PIPE_PAIRS, MIXTURE_CONFIGS, solveCombinedTime, solveWaterToAdd, generateWordProblem } = require("../src/generators/wordProblems");
 
 test("rng: hashSeed returns unsigned 32-bit integer", () => {
   const h = hashSeed("epic-2027");
@@ -147,11 +147,33 @@ test("wordProblems: solveWaterToAdd computes exact dilution and guards invalid t
   assert.throws(() => solveWaterToAdd(40, 20, 25), /between 0 and fromPct/);
 });
 
-test("wordProblems: all 6 Epic templates produce finite answers", () => {
+test("wordProblems: all 8 Epic templates produce finite answers", () => {
   const rng = createRng("wp-all");
-  for (const kind of ["workRate", "pipes", "ages", "meeting", "mixture", "doubling"]) {
+  for (const kind of WORD_KINDS) {
     const q = generateWordProblem(rng, { kind });
     assert.ok(Number.isFinite(q.answer));
     assert.ok(q.explanation.length > 10);
+  }
+});
+
+test("wordProblems: every pipes tuple matches solveCombinedTime invariant", () => {
+  for (const [a, b, expectedHours] of PIPE_PAIRS) {
+    assert.equal(solveCombinedTime([a, b]), expectedHours, `Mismatch on pipes [${a}, ${b}]`);
+  }
+});
+
+test("wordProblems: every mixture config matches solveWaterToAdd invariant", () => {
+  for (const cfg of MIXTURE_CONFIGS) {
+    assert.equal(solveWaterToAdd(cfg.v, cfg.from, cfg.to), cfg.ans);
+  }
+});
+
+test("wordProblems: clockOffset and pigeonhole answers are positive integers", () => {
+  const rng = createRng("epic-2027");
+  for (let i = 0; i < 10; i++) {
+    const c = generateWordProblem(rng, { kind: "clockOffset" });
+    const p = generateWordProblem(rng, { kind: "pigeonhole" });
+    assert.ok(Number.isInteger(c.answer) && c.answer > 0 && c.answer < 120);
+    assert.ok(Number.isInteger(p.answer) && p.answer >= 5);
   }
 });

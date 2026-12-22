@@ -1,0 +1,711 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Step 82 · Kubernetes Gateway API &amp; NetworkPolicy</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+<article class="page">
+
+<header>
+  <p class="crumbs"><a href="../index.html">Networking</a> · Part 2 — Senior Network Engineer · Step 82</p>
+  <h1>Kubernetes Gateway API &amp; NetworkPolicy</h1>
+  <p class="subtitle">Why Ingress was frozen and ingress-nginx retired, Gateway API's role-based model (GatewayClass, Gateway, HTTPRoute, GRPCRoute), GAMMA for meshes, and default-deny NetworkPolicy that actually works</p>
+  <div class="meta"><span>~150 min</span><span>Tools: kind, Cilium, Envoy Gateway, Helm, netshoot, Hubble</span><span class="badge interview">★★ interview</span><span class="badge prod">⚡ production</span></div>
+</header>
+
+<section>
+  <div class="win">
+    <span class="box-label">Your win today</span>
+    <p>You'll route north-south traffic into a cluster with Gateway API (path, header and weighted canary rules), then lock the namespace down with a default-deny NetworkPolicy and open exactly the paths you need, including the DNS rule everyone forgets. Hubble will show you every packet the policy drops.</p>
+  </div>
+
+  <div class="warmup">
+    <span class="box-label">Warm-up · from earlier steps</span>
+    <p>Two minutes, from memory, before you read on (Step 37, Reverse Proxies &amp; L7 Routing; Step 81, Services &amp; kube-proxy):</p>
+    <div class="recall" data-key="0094-warmup-services">
+      <p class="r-prompt">A Service gives Pods a stable virtual IP. What can't a Service do for HTTP traffic that an ALB or reverse proxy can? And what does a fresh cluster allow between Pods by default?</p>
+      <div class="keypoints">
+        A Service balances TCP/UDP connections to Pods; it can't look inside HTTP, so it can't route by host, path or header, split by weight, or terminate TLS for many hostnames. That's an L7 proxy's job. By default every Pod can reach every other Pod (the network model's "no NAT, reach everything" rule) until a NetworkPolicy isolates it.
+      </div>
+    </div>
+  </div>
+
+  <h2>Part 1 · North-south: from Ingress to Gateway API</h2>
+  <h3>Why Ingress hit its limits</h3>
+  <p class="lede">The <a href="../reference/glossary.html#ingress">Ingress</a> resource (GA in Kubernetes 1.19) describes one thing well: "send host X, path Y to Service Z, with this TLS certificate". Real traffic needs much more.<span class="sn"></span><span class="sidenote">Kubernetes docs: <a href="https://kubernetes.io/docs/concepts/services-networking/ingress/">Ingress</a> ("The Ingress API has been frozen").</span></p>
+  <ul>
+    <li><strong>Annotations as the API.</strong> Rewrites, timeouts, canaries, header matching, auth: every controller invented its own annotations, so manifests weren't portable and typos failed silently.</li>
+    <li><strong>One resource, many owners.</strong> The platform team (load balancer, certificates, ports) and app teams (paths) edit the same object, so you can't delegate safely.</li>
+    <li><strong>HTTP only.</strong> No first-class TCP, UDP, TLS passthrough or gRPC routing.</li>
+  </ul>
+  <p>The Kubernetes project now says to use Gateway API instead. Ingress stays GA and won't be removed, but it is frozen: no further changes.</p>
+
+  <h3>The ingress-nginx retirement (March 2026)</h3>
+  <p>The community <strong>ingress-nginx</strong> controller was the most popular Ingress implementation. Its flexibility became its problem: "snippet" annotations let anyone who could write an Ingress inject raw NGINX configuration, a recurring source of serious vulnerabilities (CVE-2025-1974, "IngressNightmare", was rated critical), and it never had enough maintainers. SIG Network and the Security Response Committee retired it in March 2026: no more releases, bug fixes or security patches, and the repository is read-only. Existing installs keep running, unpatched.<span class="sn"></span><span class="sidenote">Kubernetes blog: <a href="https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/">Ingress NGINX Retirement: What You Need to Know</a> (2025-11-11).</span></p>
+  <p>If you inherit one, find it with <code>kubectl get pods -A --selector app.kubernetes.io/name=ingress-nginx</code>, then migrate. The <code>ingress2gateway</code> tool converts Ingress objects (including some ingress-nginx annotations) into Gateway API resources as a starting point. (F5's separate NGINX Ingress Controller is a different project and is still maintained.)</p>
+
+  <h3>Gateway API: one resource per role</h3>
+  <p><a href="../reference/glossary.html#gateway-api">Gateway API</a> splits the job along who owns what:<span class="sn"></span><span class="sidenote"><a href="https://gateway-api.sigs.k8s.io/docs/">Gateway API docs</a>; current release v1.7.1 (December 2026).</span></p>
+  <table class="session-table" style="margin: 1.2rem 0;">
+    <thead><tr><th>Resource</th><th>Owner (role)</th><th>Says</th></tr></thead>
+    <tbody>
+      <tr><td><strong class="term">GatewayClass</strong></td><td>Infrastructure provider</td><td>"Gateways of this class are implemented by controller X" (Envoy Gateway, Istio, Cilium, a cloud load balancer…)</td></tr>
+      <tr><td><strong class="term">Gateway</strong></td><td>Cluster operator</td><td>Listeners: port, protocol, hostname, TLS certificate, and <em>which namespaces may attach routes</em></td></tr>
+      <tr><td><strong class="term">HTTPRoute</strong>, <strong class="term">GRPCRoute</strong></td><td>Application developer</td><td>Match on host, path, headers, query, method (or gRPC service/method) and send to Services, with weights, rewrites, redirects, header edits, mirroring, timeouts and retries</td></tr>
+      <tr><td>TLSRoute, TCPRoute, UDPRoute</td><td>Application developer</td><td>L4 routing by SNI or port</td></tr>
+      <tr><td>ReferenceGrant</td><td>Owner of the target namespace</td><td>"Routes from namespace A may point at my Services": cross-namespace references are opt-in</td></tr>
+    </tbody>
+  </table>
+  <p>A route attaches to a Gateway with <code>parentRefs</code>; the Gateway's <code>allowedRoutes</code> decides whether it's accepted, and both report the outcome in <code>status.conditions</code> (<code>Accepted</code>, <code>ResolvedRefs</code>, <code>Programmed</code>). That status is your first debugging stop.</p>
+  <p><strong>Channels.</strong> The CRDs are installed separately from Kubernetes, from a <em>Standard</em> channel (GA APIs: GatewayClass, Gateway, HTTPRoute, GRPCRoute, ReferenceGrant, BackendTLSPolicy, ListenerSet, and TLS/TCP/UDPRoute since v1.5–v1.6) or an <em>Experimental</em> channel with newer fields. Implementations publish which conformance profiles they pass.</p>
+
+  <h3>Which rule wins? Match precedence</h3>
+  <p>Unlike Ingress, the spec defines conflicts. Across all routes attached to a listener, the match with the <strong>exact path</strong> wins, then the <strong>longest prefix</strong>, then a <strong>method</strong> match, then the <strong>most header matches</strong>, then the most query-parameter matches. Remaining ties go to the oldest route, then alphabetical <code>namespace/name</code>, then rule order. <code>PathPrefix</code> matches whole path segments: <code>/api</code> matches <code>/api/orders</code> but not <code>/apiary</code>. No match means HTTP 404.</p>
+
+  <h3>GAMMA: the same routes for east-west mesh traffic</h3>
+  <p>The GAMMA initiative (GA in Gateway API's Standard channel since v1.1) reuses HTTPRoute and GRPCRoute <em>inside</em> a service mesh. Instead of a Gateway, the route's <code>parentRefs</code> points at a <strong>Service</strong>: the mesh then applies the route's rules to traffic sent to that Service. A route in the Service's own namespace is a <em>producer</em> route (applies to all callers); one in a caller's namespace is a <em>consumer</em> route (applies only to callers in that namespace). Istio, Linkerd and Cilium implement it, so one API covers both ingress and mesh routing (Step 84).</p>
+
+  <!-- Interactive Fill-In Drill -->
+  <h3>Practice: Gateway API vocabulary</h3>
+  <div class="widget fill-in">
+    <ol style="margin:.4rem 0; padding-left:1.3rem;">
+      <li style="margin-bottom:.8rem;">
+        Which resource, usually owned by the infrastructure provider, names the controller that implements Gateways?<br>
+        Resource = <input class="blank" data-answer="GatewayClass|gatewayclass|Gatewayclass" size="12" aria-label="Resource">
+      </li>
+      <li style="margin-bottom:.8rem;">
+        Which HTTPRoute field attaches the route to a Gateway (or, with GAMMA, to a Service)?<br>
+        Field = <input class="blank" data-answer="parentRefs|parentRef|parentrefs" size="10" aria-label="Field">
+      </li>
+      <li>
+        Rule A matches <code>PathPrefix /</code> with header <code>x-canary: true</code>; rule B matches <code>PathPrefix /api</code>. A request for <code>/api/orders</code> with that header goes to which rule (A or B)?<br>
+        Rule = <input class="blank" data-answer="B|b" size="2" aria-label="Rule">
+      </li>
+    </ol>
+  </div>
+</section>
+
+<section>
+  <h2>Part 2 · East-west: NetworkPolicy</h2>
+  <p class="lede">By default every Pod can open a connection to every other Pod in the cluster, across namespaces. One compromised Pod can then scan and reach your databases. <strong>NetworkPolicy</strong> is Kubernetes' built-in, label-based firewall for Pod traffic at L3/L4.<span class="sn"></span><span class="sidenote">Kubernetes docs: <a href="https://kubernetes.io/docs/concepts/services-networking/network-policies/">Network Policies</a>.</span></p>
+
+  <h3>The rules of the model</h3>
+  <ul>
+    <li><strong>Enforcement is the CNI's job.</strong> The API server accepts NetworkPolicy objects on any cluster, but they do nothing unless the network plugin implements them (Cilium, Calico, the AWS VPC CNI's policy agent, even kind's kindnet). Plain Flannel does not. Creating policy on a non-enforcing CNI fails <em>silently</em>.</li>
+    <li><strong>Isolation is opt-in, per direction.</strong> A Pod is isolated for ingress (or egress) once at least one policy selects it with that <code>policyType</code>. Unselected Pods stay wide open.</li>
+    <li><strong>Allow-only and additive.</strong> There are no deny rules and no ordering: what's allowed is the <em>union</em> of every policy selecting the Pod.</li>
+    <li><strong>Both ends must agree.</strong> If the client is egress-isolated and the server ingress-isolated, both need an allow.</li>
+    <li><strong>Connections, not packets.</strong> Replies to an allowed connection are allowed automatically (conntrack again).</li>
+    <li><strong>Pod ports, not Service ports.</strong> Policies see traffic after Service DNAT, so you allow the container port (3000), not the Service port (80).</li>
+  </ul>
+
+  <h3>Default deny, then allow</h3>
+  <p>An empty <code>podSelector: {}</code> selects every Pod in the namespace; listing a <code>policyType</code> with no rules denies that direction:</p>
+  <pre><code>apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny-all, namespace: shop}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]</code></pre>
+
+  <h3>Selectors, and the one-dash gotcha</h3>
+  <p>Peers in <code>from</code>/<code>to</code> are <code>podSelector</code> (Pods in the <em>policy's</em> namespace), <code>namespaceSelector</code> (all Pods in matching namespaces) or <code>ipBlock</code> (CIDRs, for traffic leaving the cluster). Every namespace carries an automatic label <code>kubernetes.io/metadata.name: &lt;name&gt;</code>, so you can select one by name. Whether the selectors share a list item changes the meaning:</p>
+  <table class="session-table" style="margin: 1.2rem 0;">
+    <thead><tr><th>One list item (AND)</th><th>Two list items (OR)</th></tr></thead>
+    <tbody><tr>
+      <td><pre><code>- from:
+  - namespaceSelector:
+      matchLabels: {team: sre}
+    podSelector:
+      matchLabels: {app: prometheus}</code></pre>
+      prometheus Pods <em>in</em> team=sre namespaces</td>
+      <td><pre><code>- from:
+  - namespaceSelector:
+      matchLabels: {team: sre}
+  - podSelector:
+      matchLabels: {app: prometheus}</code></pre>
+      <em>every</em> Pod in team=sre namespaces, <em>or</em> prometheus Pods in this namespace</td>
+    </tr></tbody>
+  </table>
+  <p>One extra <code>-</code> widens the rule to a whole namespace. <code>kubectl describe networkpolicy</code> shows how Kubernetes parsed it.</p>
+
+  <h3>The egress DNS gotcha</h3>
+  <p>A default-deny <strong>egress</strong> policy also blocks DNS. Every name lookup to CoreDNS times out, and the app reports "unknown host", not "connection refused". The fix is a namespace-wide allow to the CoreDNS Pods on UDP and TCP 53 (TCP for large answers):</p>
+  <pre><code>egress:
+- to:
+  - namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: kube-system}
+    podSelector:
+      matchLabels: {k8s-app: kube-dns}
+  ports:
+  - {protocol: UDP, port: 53}
+  - {protocol: TCP, port: 53}</code></pre>
+
+  <h3>What NetworkPolicy can't do, and who fills the gaps</h3>
+  <p>No explicit deny, no cluster-wide defaults, no logging of drops, no FQDN or L7 (HTTP path) rules, and no TLS. CNIs extend it:</p>
+  <ul>
+    <li><strong>Cilium:</strong> <code>CiliumNetworkPolicy</code> adds L7 rules (HTTP method/path, DNS names via <code>toFQDNs</code>) and <code>CiliumClusterwideNetworkPolicy</code>; Hubble shows each verdict.</li>
+    <li><strong>Calico:</strong> <code>GlobalNetworkPolicy</code> with ordered rules and explicit deny actions.</li>
+  </ul>
+  <p><strong>The upstream answer, still in progress.</strong> SIG Network's network-policy-api project first shipped AdminNetworkPolicy and BaselineAdminNetworkPolicy as alpha CRDs; they have been merged into one <strong>ClusterNetworkPolicy</strong> API, which reached <code>v1beta1</code> in the project's v0.3.0 release (November 2026). It has two tiers around ordinary NetworkPolicy: <em>Admin</em> rules are evaluated first and developers can't override them; <em>Baseline</em> rules are evaluated last as overridable defaults. Each policy has a tier and a numeric priority (0–1000, lower wins within the tier); each rule has an action: <code>Accept</code>, <code>Deny</code> or <code>Pass</code> (hand over to the next tier). It's out-of-tree CRDs and CNI support is still limited, so check your plugin before relying on it.<span class="sn"></span><span class="sidenote"><a href="https://network-policy-api.sigs.k8s.io/api-overview/">network-policy-api: API overview</a>.</span></p>
+
+  <!-- Interactive Fill-In Drill -->
+  <h3>Practice: NetworkPolicy rules</h3>
+  <div class="widget fill-in">
+    <ol style="margin:.4rem 0; padding-left:1.3rem;">
+      <li style="margin-bottom:.8rem;">
+        Which automatic namespace label lets a <code>namespaceSelector</code> pick a namespace by name?<br>
+        Label key = <input class="blank" data-answer="kubernetes.io/metadata.name" size="26" aria-label="Label key">
+      </li>
+      <li>
+        After a default-deny egress policy, which port must you allow (UDP and TCP) to CoreDNS?<br>
+        Port = <input class="blank" data-answer="53" size="3" aria-label="Port">
+      </li>
+    </ol>
+  </div>
+</section>
+
+<section>
+  <h2>Hands-on: Gateway API routing and default-deny policy on kind + Cilium</h2>
+  <div class="callout">
+    <span class="box-label">Lab status</span>
+    <p>Verified against docs 2026-12 (kind v0.33, Cilium 1.20.6, Envoy Gateway v1.10.1, which installs the Gateway API v1.6.1 CRDs it was built against; the current Gateway API release is v1.7.1); not yet run on your Mac — tell your teacher if any step's output differs. Run everything in your Mac's Terminal from the course's root folder. Manifests are in <code>labs/k8s/step-82/</code>; read each file before applying it. You'll keep this cluster for Step 83.</p>
+  </div>
+  <ol class="steps" data-key="0094-gateway-netpol-lab">
+    <li>Install the tools (once) and create a cluster with no CNI and no kube-proxy:
+      <pre><code><span class="prompt">$ </span>brew install kind kubernetes-cli helm cilium-cli hubble
+<span class="prompt">$ </span>kind create cluster --config labs/k8s/kind-cilium-lab.yaml
+<span class="prompt">$ </span>kubectl get nodes</code></pre>
+      Expect three nodes in <code>NotReady</code>: with no CNI, no Pod can get an IP yet.
+    </li>
+    <li>Install Cilium as the CNI, the Service load balancer (replacing kube-proxy) and the NetworkPolicy enforcer. Without kube-proxy, Cilium must be told where the API server is:
+      <pre><code><span class="prompt">$ </span>cilium install --version 1.20.6 \
+    --set kubeProxyReplacement=true \
+    --set k8sServiceHost=cilium-lab-control-plane \
+    --set k8sServicePort=6443
+<span class="prompt">$ </span>cilium status --wait
+<span class="prompt">$ </span>cilium hubble enable
+<span class="prompt">$ </span>kubectl get nodes</code></pre>
+      Expect <code>Cilium: OK</code> and <code>Operator: OK</code>, then all nodes <code>Ready</code>. (How Cilium does this with eBPF is Step 83.)
+    </li>
+    <li>Install Envoy Gateway, a Gateway API implementation. Its Helm chart also installs the Gateway API CRDs:
+      <pre><code><span class="prompt">$ </span>helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 \
+    -n envoy-gateway-system --create-namespace
+<span class="prompt">$ </span>kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for=condition=Available
+<span class="prompt">$ </span>kubectl get crd | grep gateway.networking.k8s.io</code></pre>
+      Expect CRDs such as <code>gatewayclasses</code>, <code>gateways</code>, <code>httproutes</code> and <code>grpcroutes</code>.
+    </li>
+    <li>Deploy the shop (three echo backends and a toolbox Pod) and an outside client:
+      <pre><code><span class="prompt">$ </span>kubectl apply -f labs/k8s/step-82/00-shop.yaml
+<span class="prompt">$ </span>kubectl -n shop wait --for=condition=Available deployment --all --timeout=3m
+<span class="prompt">$ </span>kubectl -n other run client --image=nicolaka/netshoot --restart=Never -- sleep infinity
+<span class="prompt">$ </span>kubectl -n other wait --for=condition=Ready pod/client</code></pre>
+    </li>
+    <li>Apply the GatewayClass, Gateway and HTTPRoute, then read their status:
+      <pre><code><span class="prompt">$ </span>kubectl apply -f labs/k8s/step-82/10-gateway.yaml
+<span class="prompt">$ </span>kubectl get gatewayclass eg
+<span class="prompt">$ </span>kubectl -n shop get gateway shop-gw
+<span class="prompt">$ </span>kubectl -n shop get httproute shop -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status}{"\n"}{end}'</code></pre>
+      Expect the GatewayClass <code>ACCEPTED True</code> and the route's conditions <code>Accepted=True</code> and <code>ResolvedRefs=True</code>. The Gateway may show no address and <code>PROGRAMMED False</code> (reason such as <code>AddressNotAssigned</code>) because kind has no cloud load balancer. That's fine: we'll call Envoy through its Service.
+    </li>
+    <li>Find the Service in front of the Envoy proxy that Envoy Gateway created for <code>shop-gw</code>:
+      <pre><code><span class="prompt">$ </span>export ENVOY_SERVICE=$(kubectl get svc -n envoy-gateway-system \
+    --selector=gateway.envoyproxy.io/owning-gateway-namespace=shop,gateway.envoyproxy.io/owning-gateway-name=shop-gw \
+    -o jsonpath='{.items[0].metadata.name}')
+<span class="prompt">$ </span>echo $ENVOY_SERVICE</code></pre>
+    </li>
+    <li>Exercise the route rules from the outside client. The echo server replies with JSON naming the Pod that answered:
+      <pre><code><span class="prompt">$ </span>kubectl -n other exec client -- curl -s -H 'Host: shop.example.com' \
+    http://$ENVOY_SERVICE.envoy-gateway-system/api/orders | grep '"pod"'
+<span class="prompt">$ </span>kubectl -n other exec client -- curl -s -H 'Host: shop.example.com' -H 'x-canary: true' \
+    http://$ENVOY_SERVICE.envoy-gateway-system/ | grep '"pod"'
+<span class="prompt">$ </span>kubectl -n other exec client -- env SVC=$ENVOY_SERVICE bash -c \
+    'for i in $(seq 40); do curl -s -H "Host: shop.example.com" http://$SVC.envoy-gateway-system/ | grep "\"pod\""; done' | sort | uniq -c
+<span class="prompt">$ </span>kubectl -n other exec client -- curl -s -o /dev/null -w '%{http_code}\n' \
+    -H 'Host: nope.example.com' http://$ENVOY_SERVICE.envoy-gateway-system/</code></pre>
+      Expect an <code>api-…</code> Pod, then a <code>web-canary-…</code> Pod (the header rule beats the plain <code>/</code> rule), then roughly 36 <code>web-…</code> to 4 <code>web-canary-…</code> (the 90/10 weights), and finally <code>404</code> for a host no listener serves.
+    </li>
+    <li>Before any policy, the shop is wide open. Call a backend directly, skipping the Gateway:
+      <pre><code><span class="prompt">$ </span>kubectl -n other exec client -- curl -s -m 3 -o /dev/null -w '%{http_code}\n' http://web.shop/</code></pre>
+      Expect <code>200</code>. Any Pod in any namespace can do this.
+    </li>
+    <li>Apply default deny for the whole namespace and retest three paths:
+      <pre><code><span class="prompt">$ </span>kubectl apply -f labs/k8s/step-82/20-default-deny.yaml
+<span class="prompt">$ </span>kubectl -n other exec client -- curl -s -m 3 -o /dev/null -w '%{http_code}\n' http://web.shop/
+<span class="prompt">$ </span>kubectl -n other exec client -- curl -s -m 15 -o /dev/null -w '%{http_code}\n' \
+    -H 'Host: shop.example.com' http://$ENVOY_SERVICE.envoy-gateway-system/
+<span class="prompt">$ </span>kubectl -n shop exec deploy/toolbox -- dig +time=2 +tries=1 api.shop.svc.cluster.local</code></pre>
+      Expect <code>000</code> (curl timed out: dropped, not refused), then, after Envoy's connect timeout (about 10 seconds), an Envoy error such as <code>503</code>: Envoy itself is reachable, but it can't connect to the backend, then a dig timeout: the egress deny blocked DNS too.
+    </li>
+    <li>Allow DNS, and see that names resolve but connections are still blocked:
+      <pre><code><span class="prompt">$ </span>kubectl apply -f labs/k8s/step-82/21-allow-dns.yaml
+<span class="prompt">$ </span>kubectl -n shop exec deploy/toolbox -- dig +short api.shop.svc.cluster.local
+<span class="prompt">$ </span>kubectl -n shop exec deploy/toolbox -- curl -s -m 3 -o /dev/null -w '%{http_code}\n' http://api/</code></pre>
+      Expect the api ClusterIP, then <code>000</code>.
+    </li>
+    <li>Let the Gateway's Envoy Pods in, and let the toolbox call the api (both directions need an allow):
+      <pre><code><span class="prompt">$ </span>kubectl apply -f labs/k8s/step-82/22-allow-gateway.yaml
+<span class="prompt">$ </span>kubectl apply -f labs/k8s/step-82/23-allow-toolbox-to-api.yaml
+<span class="prompt">$ </span>kubectl -n other exec client -- curl -s -m 5 -o /dev/null -w '%{http_code}\n' \
+    -H 'Host: shop.example.com' http://$ENVOY_SERVICE.envoy-gateway-system/
+<span class="prompt">$ </span>kubectl -n other exec client -- curl -s -m 3 -o /dev/null -w '%{http_code}\n' http://web.shop/
+<span class="prompt">$ </span>kubectl -n shop exec deploy/toolbox -- curl -s -m 3 -o /dev/null -w '%{http_code}\n' http://api/
+<span class="prompt">$ </span>kubectl -n shop exec deploy/toolbox -- curl -s -m 3 -o /dev/null -w '%{http_code}\n' http://web/</code></pre>
+      Expect <code>200</code> through the Gateway, <code>000</code> direct from <code>other</code>, <code>200</code> toolbox→api, and <code>000</code> toolbox→web (nothing allows it).
+    </li>
+    <li>Watch the drops with Hubble (Cilium's flow log):
+      <pre><code><span class="prompt">$ </span>kubectl -n shop exec deploy/toolbox -- curl -s -m 3 http://web/ ; \
+  hubble observe -P --namespace shop --verdict DROPPED --last 10</code></pre>
+      Expect flows from <code>shop/toolbox-…</code> to <code>shop/web-…:3000</code> marked <code>DROPPED (Policy denied)</code>. This is the logging plain NetworkPolicy doesn't give you.
+    </li>
+    <li>Optional: reach the Gateway from your Mac's browser or curl through a port-forward:
+      <pre><code><span class="prompt">$ </span>kubectl -n envoy-gateway-system port-forward service/$ENVOY_SERVICE 8888:80 &amp;
+<span class="prompt">$ </span>curl -s -H 'Host: shop.example.com' http://localhost:8888/api/ | head</code></pre>
+      Stop it with <code>kill %1</code>. Keep the cluster for Step 83, or remove it with <code>kind delete cluster --name cilium-lab</code>.
+    </li>
+  </ol>
+</section>
+
+<section>
+  <h2>Free recall practice</h2>
+  <div class="recall" data-key="0094-recall">
+    <p class="r-prompt">From memory: why did the Kubernetes project freeze Ingress and retire ingress-nginx, and how does Gateway API split responsibilities? Then explain how to lock down a namespace with NetworkPolicy without breaking DNS.</p>
+    <div class="keypoints">
+      <p><strong>Key points to compare against:</strong></p>
+      <ul>
+        <li><strong>Ingress limits:</strong> host/path only; everything else in non-portable controller annotations; one object shared by platform and app teams; HTTP only. Ingress is GA but frozen. ingress-nginx (snippet-annotation security problems, too few maintainers) was retired in March 2026: no fixes, read-only repo. Migrate to Gateway API (<code>ingress2gateway</code> helps).</li>
+        <li><strong>Gateway API:</strong> GatewayClass (infra provider: which controller), Gateway (cluster operator: listeners, TLS, which namespaces may attach), HTTPRoute/GRPCRoute (developers: matches, weights, filters), ReferenceGrant for cross-namespace refs. Precedence: exact path, longest prefix, method, most headers, most query params. GAMMA: routes with a Service as parent configure mesh traffic.</li>
+        <li><strong>NetworkPolicy:</strong> needs an enforcing CNI; allow-only, additive, per direction; both ends must allow; replies implicit; container ports after DNAT. Default deny with <code>podSelector: {}</code>, then allow DNS (UDP+TCP 53 to kube-dns in kube-system), then each required flow. Watch the one-dash AND/OR gotcha. Admin-level cluster-wide policy is the ClusterNetworkPolicy API (v1beta1, out-of-tree) or CNI-specific CRDs.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+
+  <h2>Code example: Java &amp; Kotlin</h2>
+  <p>Gateway API's match precedence in a few lines: the same rules as your lab's HTTPRoute, plus an exact-path rule.</p>
+  <div class="code-tabs">
+    <div class="tab-buttons">
+      <button type="button" class="tab-btn active" data-lang="java">Java 25</button>
+      <button type="button" class="tab-btn" data-lang="kotlin">Kotlin</button>
+    </div>
+    <div class="tab-panel active" data-lang="java">
+      <div class="code-block-header">
+        <span class="code-lang-label">Java 25</span>
+        <button type="button" class="btn-copy" title="Copy code">Copy</button>
+      </div>
+      <pre><code>// RoutePrecedence.java · run: java RoutePrecedence.java
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+
+public class RoutePrecedence {
+    record Match(String pathType, String path, Map&lt;String, String&gt; headers, String backend) {}
+
+    // PathPrefix matches whole path segments: "/api" matches "/api" and "/api/x", not "/apiary".
+    static boolean pathMatches(Match m, String path) {
+        if (m.pathType().equals("Exact")) return path.equals(m.path());
+        if (m.path().equals("/")) return true;
+        return path.equals(m.path()) || path.startsWith(m.path() + "/");
+    }
+
+    static boolean headersMatch(Match m, Map&lt;String, String&gt; headers) {
+        return m.headers().entrySet().stream()
+                .allMatch(e -&gt; e.getValue().equals(headers.get(e.getKey())));
+    }
+
+    // Gateway API precedence: Exact path, then longest prefix, then most header matches.
+    static final Comparator&lt;Match&gt; PRECEDENCE = Comparator
+            .comparing((Match m) -&gt; !m.pathType().equals("Exact"))
+            .thenComparing(m -&gt; -m.path().length())
+            .thenComparing(m -&gt; -m.headers().size());
+
+    static String route(List&lt;Match&gt; rules, String path, Map&lt;String, String&gt; headers) {
+        return rules.stream()
+                .filter(m -&gt; pathMatches(m, path) &amp;&amp; headersMatch(m, headers))
+                .sorted(PRECEDENCE)
+                .map(Match::backend)
+                .findFirst()
+                .orElse("404 (no rule matched)");
+    }
+
+    public static void main(String[] args) {
+        List&lt;Match&gt; rules = List.of(
+                new Match("PathPrefix", "/", Map.of(), "web (90/10 split)"),
+                new Match("PathPrefix", "/", Map.of("x-canary", "true"), "web-canary"),
+                new Match("PathPrefix", "/api", Map.of(), "api"),
+                new Match("Exact", "/api/health", Map.of(), "health-check"));
+
+        System.out.println(route(rules, "/products", Map.of()));
+        System.out.println(route(rules, "/products", Map.of("x-canary", "true")));
+        System.out.println(route(rules, "/api/orders", Map.of("x-canary", "true")));
+        System.out.println(route(rules, "/api/health", Map.of()));
+        System.out.println(route(rules, "/apiary", Map.of()));
+    }
+}
+/* Output:
+web (90/10 split)
+web-canary
+api
+health-check
+web (90/10 split) */</code></pre>
+    </div>
+    <div class="tab-panel" data-lang="kotlin">
+      <div class="code-block-header">
+        <span class="code-lang-label">Kotlin</span>
+        <button type="button" class="btn-copy" title="Copy code">Copy</button>
+      </div>
+      <pre><code>// RoutePrecedence.kt
+data class Match(val pathType: String, val path: String, val headers: Map&lt;String, String&gt;, val backend: String)
+
+// PathPrefix matches whole path segments: "/api" matches "/api/x", not "/apiary".
+fun pathMatches(m: Match, path: String): Boolean = when {
+    m.pathType == "Exact" -&gt; path == m.path
+    m.path == "/" -&gt; true
+    else -&gt; path == m.path || path.startsWith(m.path + "/")
+}
+
+fun route(rules: List&lt;Match&gt;, path: String, headers: Map&lt;String, String&gt;): String =
+    rules.filter { pathMatches(it, path) &amp;&amp; it.headers.all { (k, v) -&gt; headers[k] == v } }
+        .sortedWith(compareBy&lt;Match&gt;({ it.pathType != "Exact" }, { -it.path.length }, { -it.headers.size }))
+        .firstOrNull()?.backend ?: "404 (no rule matched)"
+
+fun main() {
+    val rules = listOf(
+        Match("PathPrefix", "/", emptyMap(), "web (90/10 split)"),
+        Match("PathPrefix", "/", mapOf("x-canary" to "true"), "web-canary"),
+        Match("PathPrefix", "/api", emptyMap(), "api"),
+        Match("Exact", "/api/health", emptyMap(), "health-check"),
+    )
+    println(route(rules, "/products", emptyMap()))
+    println(route(rules, "/products", mapOf("x-canary" to "true")))
+    println(route(rules, "/api/orders", mapOf("x-canary" to "true")))
+    println(route(rules, "/api/health", emptyMap()))
+    println(route(rules, "/apiary", emptyMap()))
+}</code></pre>
+    </div>
+  </div>
+
+  <h2>Interactive Code Practice: NetworkPolicy Ingress Evaluator</h2>
+  <div class="code-practice" data-key="0094-networkpolicy-evaluator">
+    <div class="practice-bar">
+      <span class="practice-title">Interactive Code Practice · Java 25</span>
+      <span class="runner-badge" title="Daemon connection status">checking runner…</span>
+    </div>
+    <p class="practice-desc">Implement <code>isIngressAllowed</code>: decide whether a connection from Pod <code>src</code> to Pod <code>dst</code> on a port is allowed by a list of ingress NetworkPolicies, using the Kubernetes rules: a Pod no policy selects is open; once selected, only the union of the selecting policies' rules is allowed; a rule needs both its port and its source to match; <code>podSelector</code> alone means "in the policy's namespace"; both selectors in one peer means AND. The <code>matches</code> helper is given. The 11 tests include the AND/OR gotcha.</p>
+    <div class="editor-shell">
+      <textarea class="practice-editor" spellcheck="false" autocomplete="off" autocapitalize="off" rows="28">import java.util.*;
+
+public class Solution {
+    // A Pod: its namespace and labels.
+    public record Pod(String namespace, Map<String, String> labels) {}
+
+    // One entry of a "from" list. A null selector means "field not set";
+    // an empty map means "select everything".
+    //   podSelector only        -> matching Pods in the POLICY's namespace
+    //   namespaceSelector only  -> every Pod in matching namespaces
+    //   both (one entry)        -> matching Pods in matching namespaces (AND)
+    public record Peer(Map<String, String> namespaceSelector, Map<String, String> podSelector) {}
+
+    // One ingress rule. Empty "from" = any source; empty "ports" = any port.
+    // Source and port must BOTH match.
+    public record Rule(List<Peer> from, List<Integer> ports) {}
+
+    // A NetworkPolicy with policyTypes: [Ingress].
+    public record Policy(String namespace, Map<String, String> podSelector, List<Rule> ingress) {}
+
+    // Every label in the selector must be present with the same value (given).
+    static boolean matches(Map<String, String> selector, Map<String, String> labels) {
+        for (var e : selector.entrySet()) {
+            if (!e.getValue().equals(labels.get(e.getKey()))) return false;
+        }
+        return true;
+    }
+
+    public static boolean isIngressAllowed(Pod src, Pod dst, int port, List<Policy> policies,
+                                           Map<String, Map<String, String>> namespaceLabels) {
+        // TODO 1: find the policies that select dst (same namespace, podSelector matches dst's labels).
+        // TODO 2: if none select dst, dst is not isolated: allow.
+        // TODO 3: otherwise allow only if SOME rule of SOME selecting policy matches
+        //         both the port and the source (see the Peer comment for the three cases).
+        return false;
+    }
+}</textarea>
+    </div>
+    <div class="practice-actions">
+      <button type="button" class="btn btn-run">▶ Run &amp; Check</button>
+      <button type="button" class="btn btn-secondary btn-reset">Reset</button>
+      <button type="button" class="btn btn-secondary btn-hint">💡 Hint</button>
+      <button type="button" class="btn btn-secondary btn-solution">Show Solution</button>
+    </div>
+    <div class="practice-hints" hidden></div>
+    <div class="practice-solution" hidden></div>
+    <div class="practice-console" hidden>
+      <div class="console-head">Test Output:</div>
+      <pre class="console-body"></pre>
+    </div>
+    <script type="text/plain" class="starter-code">import java.util.*;
+
+public class Solution {
+    // A Pod: its namespace and labels.
+    public record Pod(String namespace, Map<String, String> labels) {}
+
+    // One entry of a "from" list. A null selector means "field not set";
+    // an empty map means "select everything".
+    //   podSelector only        -> matching Pods in the POLICY's namespace
+    //   namespaceSelector only  -> every Pod in matching namespaces
+    //   both (one entry)        -> matching Pods in matching namespaces (AND)
+    public record Peer(Map<String, String> namespaceSelector, Map<String, String> podSelector) {}
+
+    // One ingress rule. Empty "from" = any source; empty "ports" = any port.
+    // Source and port must BOTH match.
+    public record Rule(List<Peer> from, List<Integer> ports) {}
+
+    // A NetworkPolicy with policyTypes: [Ingress].
+    public record Policy(String namespace, Map<String, String> podSelector, List<Rule> ingress) {}
+
+    // Every label in the selector must be present with the same value (given).
+    static boolean matches(Map<String, String> selector, Map<String, String> labels) {
+        for (var e : selector.entrySet()) {
+            if (!e.getValue().equals(labels.get(e.getKey()))) return false;
+        }
+        return true;
+    }
+
+    public static boolean isIngressAllowed(Pod src, Pod dst, int port, List<Policy> policies,
+                                           Map<String, Map<String, String>> namespaceLabels) {
+        // TODO 1: find the policies that select dst (same namespace, podSelector matches dst's labels).
+        // TODO 2: if none select dst, dst is not isolated: allow.
+        // TODO 3: otherwise allow only if SOME rule of SOME selecting policy matches
+        //         both the port and the source (see the Peer comment for the three cases).
+        return false;
+    }
+}</script>
+    <script type="text/plain" class="test-harness">
+// __STUDENT_CODE__
+
+import java.util.*;
+
+public class Lab {
+    static int passed = 0, total = 0;
+
+    static void check(String name, boolean expected, boolean actual) {
+        total++;
+        if (expected == actual) {
+            passed++;
+            System.out.println("PASS " + name);
+        } else {
+            System.out.println("FAIL " + name + ": expected " + (expected ? "ALLOW" : "DENY") + ", got " + (actual ? "ALLOW" : "DENY"));
+        }
+    }
+
+    public static void main(String[] args) {
+        Map<String, Map<String, String>> nsLabels = Map.of(
+            "shop", Map.of("kubernetes.io/metadata.name", "shop"),
+            "other", Map.of("kubernetes.io/metadata.name", "other"),
+            "monitoring", Map.of("kubernetes.io/metadata.name", "monitoring", "team", "sre"));
+
+        var web = new Solution.Pod("shop", Map.of("app", "web"));
+        var api = new Solution.Pod("shop", Map.of("app", "api"));
+        var toolbox = new Solution.Pod("shop", Map.of("app", "toolbox"));
+        var outsiderWeb = new Solution.Pod("other", Map.of("app", "web"));
+        var prometheus = new Solution.Pod("monitoring", Map.of("app", "prometheus"));
+        var grafana = new Solution.Pod("monitoring", Map.of("app", "grafana"));
+
+        var denyAll = new Solution.Policy("shop", Map.of(), List.of());
+        var webToApi = new Solution.Policy("shop", Map.of("app", "api"), List.of(
+            new Solution.Rule(List.of(new Solution.Peer(null, Map.of("app", "web"))), List.of(3000))));
+
+        // 1. No policy selects api: everything is allowed
+        check("no policy -> allow", true, Solution.isIngressAllowed(toolbox, api, 3000, List.of(), nsLabels));
+        // 2. Default deny: podSelector {} with no rules isolates every Pod in shop
+        check("default deny -> deny", false, Solution.isIngressAllowed(web, api, 3000, List.of(denyAll), nsLabels));
+        // 3. Allow web -> api on 3000 (policies add up: deny-all + allow)
+        check("web->api:3000 allowed", true, Solution.isIngressAllowed(web, api, 3000, List.of(denyAll, webToApi), nsLabels));
+        // 4. Same source, wrong port
+        check("web->api:8080 denied", false, Solution.isIngressAllowed(web, api, 8080, List.of(denyAll, webToApi), nsLabels));
+        // 5. podSelector alone only matches Pods in the policy's own namespace
+        check("app=web in other ns denied", false, Solution.isIngressAllowed(outsiderWeb, api, 3000, List.of(denyAll, webToApi), nsLabels));
+        // 6. A policy that selects a different Pod doesn't isolate api
+        var onlyWeb = new Solution.Policy("shop", Map.of("app", "web"), List.of());
+        check("policy on web leaves api open", true, Solution.isIngressAllowed(toolbox, api, 3000, List.of(onlyWeb), nsLabels));
+
+        // AND vs OR: allow monitoring namespace's prometheus Pod to scrape api on 9090
+        var and = new Solution.Policy("shop", Map.of("app", "api"), List.of(new Solution.Rule(List.of(
+            new Solution.Peer(Map.of("team", "sre"), Map.of("app", "prometheus"))), List.of(9090))));
+        var or = new Solution.Policy("shop", Map.of("app", "api"), List.of(new Solution.Rule(List.of(
+            new Solution.Peer(Map.of("team", "sre"), null),
+            new Solution.Peer(null, Map.of("app", "prometheus"))), List.of(9090))));
+        // 7. One entry with both selectors = AND: prometheus allowed
+        check("AND: prometheus allowed", true, Solution.isIngressAllowed(prometheus, api, 9090, List.of(and), nsLabels));
+        // 8. One entry with both selectors = AND: grafana (same ns, wrong label) denied
+        check("AND: grafana denied", false, Solution.isIngressAllowed(grafana, api, 9090, List.of(and), nsLabels));
+        // 9. Two entries = OR: the whole sre namespace gets in, grafana included
+        check("OR: grafana allowed", true, Solution.isIngressAllowed(grafana, api, 9090, List.of(or), nsLabels));
+        // 10. Empty "from" with a port list = any source on that port
+        var anyOn3000 = new Solution.Policy("shop", Map.of("app", "web"), List.of(new Solution.Rule(List.of(), List.of(3000))));
+        check("empty from = any source", true, Solution.isIngressAllowed(outsiderWeb, web, 3000, List.of(anyOn3000), nsLabels));
+        // 11. Namespace selected by its automatic name label
+        var fromOtherNs = new Solution.Policy("shop", Map.of("app", "web"), List.of(new Solution.Rule(List.of(
+            new Solution.Peer(Map.of("kubernetes.io/metadata.name", "other"), null)), List.of())));
+        check("namespace by name label", true, Solution.isIngressAllowed(outsiderWeb, web, 80, List.of(fromOtherNs), nsLabels));
+
+        System.out.printf("Passed %d of %d tests.%nSUMMARY:%d/%d%n", passed, total, passed, total);
+        if (passed != total) System.exit(1);
+    }
+}
+</script>
+    <script type="text/plain" class="solution-code">import java.util.*;
+
+public class Solution {
+    // A Pod: its namespace and labels.
+    public record Pod(String namespace, Map<String, String> labels) {}
+
+    // One entry of a "from" list. A null selector means "field not set";
+    // an empty map means "select everything".
+    //   podSelector only        -> matching Pods in the POLICY's namespace
+    //   namespaceSelector only  -> every Pod in matching namespaces
+    //   both (one entry)        -> matching Pods in matching namespaces (AND)
+    public record Peer(Map<String, String> namespaceSelector, Map<String, String> podSelector) {}
+
+    // One ingress rule. Empty "from" = any source; empty "ports" = any port.
+    // Source and port must BOTH match.
+    public record Rule(List<Peer> from, List<Integer> ports) {}
+
+    // A NetworkPolicy with policyTypes: [Ingress].
+    public record Policy(String namespace, Map<String, String> podSelector, List<Rule> ingress) {}
+
+    // Every label in the selector must be present with the same value.
+    static boolean matches(Map<String, String> selector, Map<String, String> labels) {
+        for (var e : selector.entrySet()) {
+            if (!e.getValue().equals(labels.get(e.getKey()))) return false;
+        }
+        return true;
+    }
+
+    static boolean peerMatches(Peer peer, Pod src, String policyNamespace,
+                               Map<String, Map<String, String>> namespaceLabels) {
+        boolean nsOk = peer.namespaceSelector() == null
+                ? src.namespace().equals(policyNamespace)
+                : matches(peer.namespaceSelector(), namespaceLabels.getOrDefault(src.namespace(), Map.of()));
+        boolean podOk = peer.podSelector() == null || matches(peer.podSelector(), src.labels());
+        return nsOk && podOk;
+    }
+
+    public static boolean isIngressAllowed(Pod src, Pod dst, int port, List<Policy> policies,
+                                           Map<String, Map<String, String>> namespaceLabels) {
+        boolean isolated = false;
+        for (Policy p : policies) {
+            if (!p.namespace().equals(dst.namespace()) || !matches(p.podSelector(), dst.labels())) continue;
+            isolated = true;                                   // some policy selects dst
+            for (Rule r : p.ingress()) {
+                boolean portOk = r.ports().isEmpty() || r.ports().contains(port);
+                boolean fromOk = r.from().isEmpty();
+                for (Peer peer : r.from()) {
+                    if (peerMatches(peer, src, p.namespace(), namespaceLabels)) { fromOk = true; break; }
+                }
+                if (portOk && fromOk) return true;             // policies are a union of allows
+            }
+        }
+        return !isolated;                                      // not selected by any policy: allow all
+    }
+}</script>
+    <script type="application/json" class="hints-data">["Loop over the policies; skip any whose namespace differs from dst's or whose podSelector doesn't match dst's labels. If you skipped all of them, dst isn't isolated: return true.", "For each rule of a selecting policy: the port matches if the rule's port list is empty or contains the port; the source matches if the from list is empty or any peer matches. Return true as soon as one rule matches both.", "Peer matching: if namespaceSelector is null, the source must be in the POLICY's namespace; otherwise the source namespace's labels must match it. Then, if podSelector is not null, the source Pod's labels must match too."]</script>
+  </div>
+
+<section>
+  <h2>Check yourself</h2>
+  <div class="quiz">
+    <div class="q" data-answer="2">
+      <p class="q-prompt">What was the main structural limit of the Ingress API that Gateway API was designed to fix?</p>
+      <ol class="options">
+        <li data-why="Incorrect: Ingress is GA and supported; it is frozen, not removed, so it works in every current release.">it was removed from Kubernetes in release 1.30</li>
+        <li data-why="Incorrect: Ingress controllers do terminate TLS; the spec has a tls section for certificates.">it could not terminate TLS for any hostname</li>
+        <li data-why="Correct! Ingress only standardised host and path; everything else lived in controller-specific annotations, and one object mixed platform and app concerns.">anything beyond host and path needed vendor annotations</li>
+        <li data-why="Incorrect: Ingress routes to Services, which balance across many Pods; that was never the limit.">it could only send traffic to a single backend Pod</li>
+      </ol>
+      <div class="q-explain">Ingress standardised only host/path routing; rewrites, canaries, header matching and more were controller-specific annotations, and one resource had to be shared by platform and app teams.</div>
+    </div>
+    <div class="q" data-answer="0">
+      <p class="q-prompt">In Gateway API's role model, which resource does an application team normally own and edit?</p>
+      <ol class="options">
+        <li data-why="Correct! Developers own HTTPRoutes (or GRPCRoutes) in their namespace: matches, weights and filters for their Services.">HTTPRoute</li>
+        <li data-why="Incorrect: GatewayClass is the infrastructure provider's resource; it names the controller that implements Gateways.">GatewayClass</li>
+        <li data-why="Incorrect: the Gateway (listeners, certificates, allowed namespaces) is normally the cluster operator's resource.">Gateway</li>
+        <li data-why="Incorrect: a ReferenceGrant is written by the owner of the namespace being referenced, to allow other namespaces in.">ReferenceGrant</li>
+      </ol>
+      <div class="q-explain">GatewayClass belongs to the infrastructure provider, Gateway to the cluster operator, and Routes to application developers.</div>
+    </div>
+    <div class="q" data-answer="3">
+      <p class="q-prompt">After you apply a default-deny policy for ingress and egress, Pods in the namespace report "unknown host" for every Service. Why?</p>
+      <ol class="options">
+        <li data-why="Incorrect: NetworkPolicy never edits Pod files; resolv.conf is unchanged, the queries are just blocked.">the policy deletes each Pod's /etc/resolv.conf entries</li>
+        <li data-why="Incorrect: CoreDNS keeps serving the rest of the cluster; only these Pods' queries to it are dropped.">CoreDNS crashes when any namespace becomes isolated</li>
+        <li data-why="Incorrect: ClusterIPs keep working for allowed traffic; the failure here happens earlier, at name resolution.">Service ClusterIPs are removed for isolated namespaces</li>
+        <li data-why="Correct! Default-deny egress also blocks DNS queries to CoreDNS, so lookups time out. Allow UDP and TCP 53 to the kube-dns Pods in kube-system.">egress to CoreDNS on port 53 is now denied too</li>
+      </ol>
+      <div class="q-explain">A default-deny egress policy blocks DNS as well; add an egress allow to the kube-dns Pods on UDP and TCP port 53.</div>
+    </div>
+    <div class="q" data-answer="1">
+      <p class="q-prompt">An ingress rule has one <code>from</code> entry containing both <code>namespaceSelector: {team: sre}</code> and <code>podSelector: {app: prometheus}</code>. Which sources are allowed?</p>
+      <ol class="options">
+        <li data-why="Incorrect: that is the OR form, written as two separate list items (two dashes).">every Pod in team=sre namespaces, plus local prometheus Pods</li>
+        <li data-why="Correct! Both selectors in one list item are ANDed: only Pods labelled app=prometheus that run in namespaces labelled team=sre.">prometheus Pods that run in namespaces labelled team=sre</li>
+        <li data-why="Incorrect: a podSelector inside the same item as a namespaceSelector applies to the selected namespaces, not only the policy's own.">prometheus Pods in the policy's own namespace only</li>
+        <li data-why="Incorrect: the namespaceSelector narrows the namespaces; it doesn't open the rule to the whole cluster.">every Pod in the cluster labelled app=prometheus</li>
+      </ol>
+      <div class="q-explain">One list item with both selectors means AND. Two list items mean OR, which silently widens the rule to the whole namespace.</div>
+    </div>
+    <div class="q" data-answer="2">
+      <p class="q-prompt">With GAMMA, how does an HTTPRoute configure east-west traffic inside a service mesh?</p>
+      <ol class="options">
+        <li data-why="Incorrect: GAMMA deliberately doesn't use Gateway or GatewayClass for mesh traffic.">it attaches to a dedicated mesh GatewayClass</li>
+        <li data-why="Incorrect: GAMMA routes are ordinary HTTPRoutes; the mesh reads them, no Ingress annotations are involved.">it is converted into Ingress objects with annotations</li>
+        <li data-why="Correct! The route's parentRefs names a Service; the mesh applies the route to traffic sent to that Service (producer route in its namespace, consumer route elsewhere).">its parentRefs points at a Service instead of a Gateway</li>
+        <li data-why="Incorrect: routes are API objects interpreted by the mesh's control plane, not code inside application containers.">its rules are compiled into each application's code</li>
+      </ol>
+      <div class="q-explain">GAMMA binds routes directly to Services via parentRefs, so the same HTTPRoute API drives mesh routing.</div>
+    </div>
+    <div class="q" data-answer="0">
+      <p class="q-prompt">You find a cluster still running the community ingress-nginx controller in 2027. What is its status?</p>
+      <ol class="options">
+        <li data-why="Correct! It was retired in March 2026: it keeps running, but there are no new releases, bug fixes or security patches, so plan a migration (for example to Gateway API).">it still runs, but it gets no fixes or security patches</li>
+        <li data-why="Incorrect: retirement doesn't stop existing installs; they keep serving traffic, which is exactly why they are a quiet risk.">it stopped serving traffic on its retirement date</li>
+        <li data-why="Incorrect: maintenance stopped in March 2026; there is no longer any long-term support line from the Kubernetes project.">it moved to a long-term support branch until 2028</li>
+        <li data-why="Incorrect: Kubernetes doesn't bundle ingress-nginx, and Ingress (the API) was frozen, not replaced by the controller.">it became the built-in Kubernetes Ingress controller</li>
+      </ol>
+      <div class="q-explain">ingress-nginx was retired in March 2026: existing installs keep working, unpatched, and the repository is read-only.</div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="source">
+    <span class="box-label">Primary source</span>
+    <p><a href="https://kubernetes.io/docs/concepts/services-networking/network-policies/">Kubernetes docs: Network Policies</a> (read the AND/OR and default-policy sections twice) and <a href="https://gateway-api.sigs.k8s.io/docs/">Gateway API docs</a> (Overview and the HTTPRoute guide).</p>
+    <p>Background: <a href="https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/">Ingress NGINX retirement</a>; <a href="https://docs.cilium.io/en/stable/observability/hubble/setup/">Hubble setup</a>.</p>
+  </div>
+  <div class="ask">
+    <span class="box-label">Ask your teacher</span>
+    <p>Anything unclear, or anything here you think is wrong: ask your teacher in chat. Bring your <code>hubble observe</code> output or a policy that doesn't do what you expect; I'll help you find the missing allow.</p>
+  </div>
+</section>
+
+<nav class="lesson-nav">
+  <a class="prev" href="0062-kubernetes-services-and-kubeproxy.html"><small>&larr; Previous</small>Step 81 · Kubernetes Services &amp; kube-proxy</a>
+  <a class="next" href="0063-ebpf-networking-and-cilium.html"><small>Next &rarr;</small>Step 83 · eBPF Modern Networking &amp; Cilium</a>
+</nav>
+
+</article>
+
+<script src="../assets/quiz.js"></script>
+<script src="../assets/steps.js"></script>
+<script src="../assets/fill-in.js"></script>
+<script src="../assets/recall.js"></script>
+<script src="../assets/code-tabs.js"></script>
+<script src="../assets/code-practice.js"></script>
+</body>
+</html>

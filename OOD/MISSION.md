@@ -1,22 +1,23 @@
-# Mission: Senior, Staff & Principal Object-Oriented & Low-Level Design (2027)
+# Mission: Pass Mid-Level and Senior OOD Rounds in 2027
 
 ## Why
-Master Senior, Staff, and Principal-level Object-Oriented Design (OOD) and Low-Level Design (LLD) to decisively pass 45-minute live architecture and AI-assisted refactoring interviews at Mid-Tech (Stripe, Datadog, Shopify, Airbnb, DoorDash, Figma) and Big-Tech (Meta, Google, Uber, Netflix, Apple, Amazon) in 2027, securing an L5/L6+ offer.
+Move from junior Android developer to a mid-level or senior role at a mid-size or big tech company in 2027. The object-oriented (low-level) design round is one of the gates, and this course is preparation for it.
 
 ## Success looks like
-- Drive any 45-minute OOD/LLD round from ambiguous prompt (or flawed AI-generated starter code) using a disciplined 5-phase pacing framework without interviewer hand-holding.
-- Model Rich Domain Entities and immutable Value Objects (`Money`, typed IDs) with strict invariant guards, defensive copying, and zero primitive obsession.
-- Compose extensible systems using Strategy Registries, Composite/Specification trees (Unix `find` search), Command undo/redo stacks, and guarded Finite State Machines (`sealed interface`).
-- Write concurrency-safe in-memory domain logic defending against check-then-act races, self-transfer bugs, and circular-wait deadlocks via Read-Write locks, lock ordering, atomic CAS, and bounded TTL leases.
-- Implement flagship interview engines cleanly from a blank whiteboard under a 45-minute clock: O(1) Parking Garage, LOOK/SCAN Elevator Dispatcher, Expiring Seat/Inventory Holds, O(1) LRU+TTL Cache, Multi-Tenant Token Bucket Rate Limiter, Interceptor Pipeline + Single-Probe Circuit Breaker, Geospatial Ride Matcher, and Priority Delayed Job Scheduler.
-- Bridge in-memory OOD cleanly to distributed boundaries via Aggregate Roots, optimistic version stamping, idempotent request locking, Transactional Outbox staging, and orchestrated Saga compensations in the **NexusFlow** capstone engine.
+- Run a 45-minute round alone: agreed requirements, entities, class sketch, working core code, then the interviewer's twist.
+- **Mid-level:** pass Mock `0008` from a blank page in 45 minutes, with rules in the right classes and edge cases handled.
+- **Senior:** pass Mock `0014` the same way, raising races, limits and trade-offs before being asked.
+- Write the solutions in Kotlin, including thread-safe ones that pass tests on real threads.
+- Explain any design from this course out loud in two minutes, including the alternative that was rejected.
+- Design a small Android library (image loader, `0017`) and defend its scope, caching and cancellation choices.
+- Complete at least three live mock interviews with another person.
 
 ## Constraints
-- Tightly scoped, self-contained HTML lessons (`lessons/0001-*.html` – `0015-*.html`) built on shared `./assets/` components with 100% client-side execution and zero build-tool friction.
-- Language strategy: Instant automated test feedback in modern JavaScript (`#private` fields), paired in every lesson with **Kotlin 2.3 (Primary)**, **Python 3.14 (Secondary)**, and **Java 25 LTS (Secondary)** architectural implementations.
-- Storage-strength pedagogy (`/teach`): Guided scaffold + Blank Whiteboard 45-minute mock mode, interleaved mock interview labs (`0008`, `0014`), and diagnostic quizzes with randomized `A`–`D` answers and uniform word counts (zero formatting tells).
+- Kotlin is the interview language. Python and Java are for comparison only.
+- Kotlin labs need internet and `Open Course.command`. JavaScript labs are the offline backup.
+- Core modules come first; `0010` and `0015` are optional (see "Your Path" in `index.html`).
 
 ## Out of scope
-- Cluster-level infrastructure administration (DNS, CDN routing, Kafka broker internals, Raft consensus, database replication topologies) covered in the separate Backend System Design workspace, except where distributed realities dictate in-memory object seams (Aggregate Roots, Outbox, Idempotency, Sagas).
-- Pure LeetCode dynamic-programming or graph-theory puzzles unrelated to production object modeling.
-- Front-end UI framework styling tutorials.
+- Staff and Principal level expectations.
+- Backend system design (sharding, consensus, Kafka internals) and pure algorithm puzzles.
+- Android UI and full mobile system design, beyond the library design in `0017`.

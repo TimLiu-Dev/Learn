@@ -1,6 +1,6 @@
 /**
  * Reusable Teaching Components (2027 /teach Edition)
- * 1. PolyglotTabs: Interactive Kotlin 2.3 (Primary) • Python 3.14 • Java 25 LTS translation switcher
+ * 1. PolyglotTabs: Interactive Kotlin 2.5 (Primary) • Python 3.15 • Java 25 LTS translation switcher
  * 2. LessonTracker: Per-lesson completion button + Master Plan live progress dashboard
  */
 
@@ -9,10 +9,10 @@ class PolyglotTabs {
     this.container = document.getElementById(config.containerId || 'polyglotContainer');
     if (!this.container) return;
     this.title = config.title || 'Interview Delivery Translation: Kotlin • Python • Java 25';
-    this.subtitle = config.subtitle || 'Practice invariants in the browser runner below, then rehearse live whiteboard syntax in Kotlin (Primary), Python, or Java.';
+    this.subtitle = config.subtitle || 'The same idea in three languages. These are excerpts: the full Kotlin version is the lab below.';
     this.languages = [
-      { key: 'kotlin', label: 'Kotlin 2.3 (Primary)', badgeClass: 'lang-pill-kotlin', data: config.kotlin },
-      { key: 'python', label: 'Python 3.14 (Secondary)', badgeClass: 'lang-pill-python', data: config.python },
+      { key: 'kotlin', label: 'Kotlin 2.5 (Primary)', badgeClass: 'lang-pill-kotlin', data: config.kotlin },
+      { key: 'python', label: 'Python 3.15 (Secondary)', badgeClass: 'lang-pill-python', data: config.python },
       { key: 'java', label: 'Java 25 LTS (Secondary)', badgeClass: 'lang-pill-java', data: config.java }
     ].filter((l) => l.data);
 
@@ -92,22 +92,19 @@ class LessonTracker {
     const footerStatus = document.getElementById('lessonFooterStatus');
 
     const updateUI = () => {
-      const manual = localStorage.getItem(completeKey) === 'true';
+      const saved = localStorage.getItem(completeKey); // 'true', 'false' (unmarked by hand) or null
       const prac = JSON.parse(localStorage.getItem(`ood-progress-practice:${practiceId}`) || 'null');
       const quiz = JSON.parse(localStorage.getItem(`ood-progress-quiz:${quizId}`) || 'null');
       const autoComplete = Boolean(prac && prac.passed === prac.total && quiz && quiz.correct === quiz.total);
-      const isDone = manual || autoComplete;
-
-      if (autoComplete && !manual) {
-        localStorage.setItem(completeKey, 'true');
-      }
+      const isDone = saved === 'true' || (saved === null && autoComplete);
+      if (isDone) localStorage.setItem(completeKey, 'true');
 
       if (btn) {
         btn.textContent = isDone ? '✓ Module Mastered (Click to Unmark)' : 'Mark Module Complete';
         btn.className = isDone ? 'btn-primary btn-completed' : 'btn-secondary';
       }
       if (footerStatus) {
-        const pracLabel = prac ? `Sandbox ${prac.passed}/${prac.total}` : 'Sandbox Pending';
+        const pracLabel = prac ? `Lab ${prac.passed}/${prac.total}` : 'Lab Pending';
         const quizLabel = quiz ? `Quiz ${quiz.correct}/${quiz.total}` : 'Quiz Pending';
         footerStatus.textContent = `Module ${moduleId} • ${pracLabel} • ${quizLabel}${isDone ? ' • ✓ Mastered' : ''}`;
       }
@@ -115,12 +112,8 @@ class LessonTracker {
 
     if (btn) {
       btn.addEventListener('click', () => {
-        const current = localStorage.getItem(completeKey) === 'true';
-        if (current) {
-          localStorage.removeItem(completeKey);
-        } else {
-          localStorage.setItem(completeKey, 'true');
-        }
+        const wasDone = localStorage.getItem(completeKey) === 'true';
+        localStorage.setItem(completeKey, wasDone ? 'false' : 'true');
         updateUI();
       });
     }
@@ -141,25 +134,26 @@ class LessonTracker {
       let totalQuizPossible = modules.length * 4;
 
       modules.forEach((mod) => {
-        const isComplete = localStorage.getItem(`ood-module-complete:${mod.id}`) === 'true';
+        const saved = localStorage.getItem(`ood-module-complete:${mod.id}`);
         const prac = JSON.parse(localStorage.getItem(`ood-progress-practice:ood-${mod.id}-practice`) || 'null');
         const quiz = JSON.parse(localStorage.getItem(`ood-progress-quiz:ood-quiz-${mod.id}`) || 'null');
 
         const pracPassed = Boolean(prac && prac.passed === prac.total);
         if (pracPassed) sandboxGreen++;
         if (quiz) totalQuizCorrect += quiz.correct || 0;
-        if (isComplete || (pracPassed && quiz && quiz.correct === quiz.total)) completedCount++;
+        const isComplete = saved === 'true' || Boolean(saved === null && pracPassed && quiz && quiz.correct === quiz.total);
+        if (isComplete) completedCount++;
 
         const card = document.querySelector(`[data-module-card="${mod.id}"]`);
         if (card) {
           const pill = card.querySelector('.status-pill');
           if (pill) {
-            if (isComplete || (pracPassed && quiz && quiz.correct === quiz.total)) {
+            if (isComplete) {
               pill.className = 'status-pill status-mastered';
               pill.textContent = `✓ Mastered${prac && prac.whiteboardPassed ? ' (Whiteboard)' : ''}`;
             } else if (pracPassed || (quiz && quiz.answered > 0)) {
               pill.className = 'status-pill status-inprogress';
-              const pStr = pracPassed ? 'Sandbox ✓' : 'Sandbox…';
+              const pStr = pracPassed ? 'Lab ✓' : 'Lab…';
               const qStr = quiz ? `Quiz ${quiz.correct}/${quiz.total}` : 'Quiz…';
               pill.textContent = `⚡ ${pStr} • ${qStr}`;
             } else {
@@ -172,7 +166,7 @@ class LessonTracker {
 
       const pct = Math.round((completedCount / modules.length) * 100);
       if (summaryEl) {
-        summaryEl.textContent = `${completedCount} / ${modules.length} Modules Mastered (${pct}%) • ${sandboxGreen}/${modules.length} Sandboxes Green • ${totalQuizCorrect}/${totalQuizPossible} Quiz Score`;
+        summaryEl.textContent = `${completedCount} / ${modules.length} Modules Mastered (${pct}%) • ${sandboxGreen}/${modules.length} Labs Passed • ${totalQuizCorrect}/${totalQuizPossible} Quiz Score`;
       }
       if (fillEl) {
         fillEl.style.width = `${pct}%`;

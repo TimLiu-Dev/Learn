@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Step 62 · AI/ML Data-Centre Fabrics: RoCEv2 &amp; Lossless Ethernet</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+<article class="page">
+
+<header>
+  <p class="crumbs"><a href="../index.html">Networking</a> · Part 2 — Senior Network Engineer · Step 62</p>
+  <h1>AI/ML Data-Centre Fabrics: RoCEv2 &amp; Lossless Ethernet</h1>
+  <p class="subtitle">Why GPU training traffic breaks ordinary data-centre assumptions: collectives and elephant flows, RDMA over Converged Ethernet, PFC and ECN/DCQCN and how they fail, incast and buffers, rail-optimized topologies, packet spraying and Ultra Ethernet, and InfiniBand vs Ethernet</p>
+  <div class="meta"><span>~120–150 min</span><span>Tools: pen and paper, Containerlab <code>evpn</code> lab, <code>tc</code>, <code>iperf3</code>, Java 25</span><span class="badge interview">★★ interview</span><span class="badge prod">⚡ production</span></div>
+</header>
+
+<section>
+  <div class="win">
+    <span class="box-label">Your win today</span>
+    <p>You'll be able to explain, with numbers, why an AI training cluster needs a different network from a web data centre: you'll estimate an all-reduce's time, size an incast burst against a switch buffer and a PFC headroom budget, watch shallow-buffer drops turn into ECN marks in the <code>evpn</code> lab, and say when you'd choose RoCEv2, Ultra Ethernet or InfiniBand.</p>
+  </div>
+
+  <div class="warmup">
+    <span class="box-label">Warm-up · from earlier steps</span>
+    <p>Two minutes, from memory, before you read on (Step 51, ECMP; Step 57, spine-leaf fabrics; Step 61, QoS):</p>
+    <div class="recall" data-key="0091-warmup-ecmp-ecn">
+      <p class="r-prompt">How does a router choose among equal-cost paths for a packet, and why per flow rather than per packet? And what does a switch do with a packet's ECN bits when its queue grows, instead of dropping it?</p>
+      <div class="keypoints">
+        ECMP hashes header fields (source/destination IP, protocol, and with L4 hashing the ports) and picks a next hop from the hash, so all packets of one flow take the same path and arrive in order; different flows spread out statistically. With ECN, an AQM queue that would otherwise drop sets the IP header's ECN field to CE (Congestion Experienced) on an ECN-capable packet; the receiver echoes it to the sender, which slows down without losing anything.
+      </div>
+    </div>
+  </div>
+
+  <h2>Why GPU training traffic is different</h2>
+  <p class="lede">A web data centre carries millions of small, independent flows: if one is slow, one user waits. A training job is one program spread over thousands of GPUs that stop and wait for each other many times a second. The slowest flow sets the speed of the whole job, and every idle second costs GPU time.</p>
+  <p>In data-parallel training each GPU computes gradients on its share of the batch; then all GPUs must combine (sum) their gradients before the next step. That combining is a <strong class="term">collective</strong> operation, run by a library such as NCCL:</p>
+  <ul>
+    <li><strong>All-reduce:</strong> every GPU ends with the sum of everyone's data (gradient synchronisation).</li>
+    <li><strong>Reduce-scatter</strong> and <strong>all-gather:</strong> each GPU ends with one summed shard, or with every GPU's shard. An all-reduce is a reduce-scatter followed by an all-gather; sharded training (FSDP) uses them separately.</li>
+    <li><strong>All-to-all:</strong> every GPU sends a different piece to every other GPU (mixture-of-experts models).</li>
+  </ul>
+  <p>In a <strong>ring all-reduce</strong> of <em>S</em> bytes over <em>n</em> GPUs, each GPU sends (and receives) 2(<em>n</em>−1)/<em>n</em> × <em>S</em> bytes: <em>n</em>−1 steps of reduce-scatter and <em>n</em>−1 of all-gather, each moving <em>S</em>/<em>n</em>. So the time is about 2(<em>n</em>−1)/<em>n</em> × <em>S</em> / <em>B</em> for per-GPU bandwidth <em>B</em>, almost independent of <em>n</em>. NCCL's test tool reports this as <strong>bus bandwidth</strong>: <code>busbw = algbw × 2(n−1)/n</code>, where algbw = <em>S</em> / time. Comparing busbw with the NIC's line rate tells you how well the network is doing.<span class="sn"></span><span class="sidenote"><a href="https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md">nccl-tests: Performance reported by NCCL tests</a>; <a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html">NCCL collectives</a>.</span></p>
+  <p>What that means for the network:</p>
+  <table class="session-table" style="margin: 1.2rem 0;">
+    <thead><tr><th>Property</th><th>Web/cloud data centre</th><th>AI training back-end</th></tr></thead>
+    <tbody>
+      <tr><td>Flows</td><td>Millions, mostly short ("mice")</td><td>Few, huge, long-lived ("elephants"): one or a few per GPU pair</td></tr>
+      <tr><td>Entropy for ECMP</td><td>High: hashing spreads load well</td><td>Low: a handful of flows can collide on one link</td></tr>
+      <tr><td>Timing</td><td>Independent requests</td><td>Synchronised: all GPUs send at once, then all wait (bursty, on/off)</td></tr>
+      <tr><td>What matters</td><td>Median and p99 per request</td><td>The slowest flow of each collective (tail = job time)</td></tr>
+      <tr><td>Loss tolerance</td><td>TCP recovers; a retransmit is cheap</td><td>RDMA NICs recover slowly; a drop can stall a collective</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Three networks, not one</h3>
+  <ul>
+    <li><strong>Scale-up:</strong> GPUs inside one server or rack, linked by NVLink/NVSwitch (or the open UALink): terabytes per second, memory semantics, not Ethernet or IP.</li>
+    <li><strong>Back-end (scale-out):</strong> GPU-to-GPU across servers for collectives. One NIC per GPU, typically 400 or 800 Gb/s: an NVIDIA DGX H100 has eight 400 Gb/s ConnectX-7 ports, one per GPU. This is the RDMA fabric of this lesson.</li>
+    <li><strong>Front-end:</strong> the ordinary data-centre network for storage, data loading, checkpoints, logging and users. Your Step 57 EVPN fabric is a front-end network.</li>
+  </ul>
+  <p>Meta, for example, runs a dedicated RoCE back-end per "AI Zone" (a two-tier Clos of rack and cluster switches), separate from its front-end network.<span class="sn"></span><span class="sidenote">Gangidi et al., <a href="https://doi.org/10.1145/3651890.3672233">RDMA over Ethernet for Distributed Training at Meta Scale</a>, SIGCOMM 2024; summary on <a href="https://engineering.fb.com/2024/08/05/data-center-engineering/roce-network-distributed-ai-training-at-scale/">Meta's engineering blog</a>.</span></p>
+
+  <h2>RDMA and RoCEv2</h2>
+  <p><strong class="term">RDMA</strong> (remote direct memory access) lets a NIC read or write another machine's memory (including GPU memory, with GPUDirect RDMA) without the remote CPU or kernel touching the data. The application posts work requests to queue pairs (QPs); the NIC does segmentation, reliability and the copy. That removes the kernel TCP stack from the path, so latency is a few microseconds and a 400 Gb/s port runs at line rate with almost no CPU.</p>
+  <p>RDMA began on InfiniBand. <strong class="term">RoCEv2</strong> (RDMA over Converged Ethernet, version 2) carries the same InfiniBand transport headers inside <strong>UDP</strong> over IP, destination port <strong>4791</strong>, so it is routable over an ordinary L3 Clos. The UDP source port is chosen per queue pair, which gives ECMP the entropy to spread flows, the same trick VXLAN uses (Step 56).</p>
+  <pre><code>Ethernet | IP (DSCP, ECN) | UDP dst 4791, src = per-QP entropy | IB BTH (QP, PSN) | payload | ICRC</code></pre>
+  <p>The catch is loss. Classic RoCE NICs recover from a missing packet with <strong>go-back-N</strong>: the receiver discards everything after the gap and the sender resends from the lost packet onwards. At 400 Gb/s with microsecond RTTs, even 0.1% loss collapses throughput, and the collective waits. Hence the classic design goal: make Ethernet <strong>lossless</strong> for RDMA traffic.</p>
+
+  <h2>Lossless Ethernet: PFC, ECN and DCQCN</h2>
+  <h3>PFC: pause before you drop</h3>
+  <p><strong class="term">Priority-based Flow Control</strong> (IEEE 802.1Qbb, now part of 802.1Q) is a per-priority PAUSE. Traffic is split into up to eight priorities (from the VLAN PCP bits or, more often now, DSCP). When a switch's ingress buffer for a lossless priority passes the <strong>XOFF</strong> threshold, it sends a PFC frame telling the upstream neighbour to stop sending that priority; below <strong>XON</strong> it lets it resume. Other priorities keep flowing. <strong>ETS</strong> (802.1Qaz) then shares the link's bandwidth between priority groups, much like CBWFQ in Step 61.</p>
+  <p>PAUSE isn't instant: bytes already on the wire, and frames the neighbour has started, still arrive. Each lossless port and priority needs <strong>headroom</strong> above XOFF to absorb them, roughly 2 × cable delay × line rate plus a couple of maximum-size frames and the neighbour's reaction time. That headroom is reserved, so a switch can only afford one or two lossless priorities.</p>
+
+  <h3>ECN and DCQCN: slow down before you pause</h3>
+  <p>PFC is a blunt emergency brake. The steady-state control is end-to-end congestion control driven by ECN, the same CE marking you met in Step 61. <strong class="term">DCQCN</strong> (Zhu et al., SIGCOMM 2015) is the standard RoCEv2 scheme:</p>
+  <ol>
+    <li>The switch (congestion point) marks CE with a RED-like probability that rises between two queue thresholds, Kmin and Kmax.</li>
+    <li>The receiving NIC (notification point) sees CE and sends a <strong>CNP</strong> (Congestion Notification Packet) back to the sender.</li>
+    <li>The sending NIC (reaction point) cuts that QP's rate, then recovers it gradually, all in hardware.</li>
+  </ol>
+  <p>The tuning rule is that ECN must fire well before PFC: Kmin and Kmax sit far below XOFF, so senders slow down and PAUSE stays rare.<span class="sn"></span><span class="sidenote">Zhu et al., <a href="https://doi.org/10.1145/2785956.2787484">Congestion Control for Large-Scale RDMA Deployments</a>, SIGCOMM 2015.</span></p>
+
+  <h3>How a lossless network fails</h3>
+  <p>Microsoft's account of running RoCEv2 at scale is the classic list of failure modes; every one of them shows up in AI clusters today.<span class="sn"></span><span class="sidenote">Guo et al., <a href="https://doi.org/10.1145/2934872.2934908">RDMA over Commodity Ethernet at Scale</a>, SIGCOMM 2016.</span></p>
+  <ul>
+    <li><strong>Head-of-line blocking and congestion spreading.</strong> PAUSE stops a whole priority on a link, including flows that aren't going to the congested port. A hotspot spreads backwards hop by hop and slows innocent flows ("victim flows").</li>
+    <li><strong>PFC pause storms.</strong> A broken NIC or a host that stops draining its receive queue sends PAUSE forever. Its switch fills and pauses its neighbours, and so on, until a large part of the fabric is frozen by one server.</li>
+    <li><strong>PFC deadlock.</strong> If buffers wait on each other in a cycle (switch A paused by B, B by C, C by A), nothing ever drains. Routing loops (even transient ones during convergence) and up-down-up paths in a Clos create such cycles.</li>
+    <li><strong>The fixes:</strong> PFC <strong>watchdogs</strong> that notice a queue paused for too long and drop (or stop honouring PAUSE on) that queue; keeping lossless traffic on strictly up-down Clos paths; limiting lossless traffic to the back-end and to one or two priorities; and tuning ECN so PFC rarely triggers.</li>
+  </ul>
+  <p>Meta's 2024 paper adds the operator's view: for its 400G deployments it ran <em>without</em> DCQCN (tuning it proved fragile), relied on PFC as the safety net, and controlled congestion in the collective library instead: a receiver sends a clear-to-send before the sender may post its RDMA write, which bounds the data in flight.</p>
+
+  <h3>Tie-back to QoS (Step 61)</h3>
+  <p>Everything above is Step 61 applied to one traffic class: DSCP classifies RoCE traffic into a lossless queue (often DSCP 26 mapped to priority 3) and the CNPs into a strict-priority queue (often DSCP 48), ETS gives the queues their bandwidth shares, and ECN thresholds are AQM settings on that queue. The trust boundary is the server NIC, which marks DSCP itself.</p>
+
+  <!-- Interactive Fill-In Drill -->
+  <h3>Practice: RDMA vocabulary</h3>
+  <div class="widget fill-in">
+    <ol style="margin:.4rem 0; padding-left:1.3rem;">
+      <li style="margin-bottom:.8rem;">
+        Which UDP destination port identifies RoCEv2 traffic?<br>
+        Port = <input class="blank" data-answer="4791" size="5" aria-label="UDP port">
+      </li>
+      <li style="margin-bottom:.8rem;">
+        Which IEEE standard defines Priority-based Flow Control?<br>
+        Standard = 802.1<input class="blank" data-answer="Qbb|qbb" size="4" aria-label="IEEE 802.1 amendment">
+      </li>
+      <li style="margin-bottom:.8rem;">
+        In DCQCN, what packet does the receiving NIC send back when it sees a CE mark? (acronym)<br>
+        Packet = <input class="blank" data-answer="CNP|cnp" size="5" aria-label="Packet acronym">
+      </li>
+      <li>
+        A ring all-reduce over 4 GPUs: each GPU sends how many times the buffer size <em>S</em>? (decimal)<br>
+        Factor = <input class="blank" data-answer="1.5|1,5|3/2" size="5" aria-label="Factor">
+      </li>
+    </ol>
+  </div>
+</section>
+
+<section>
+  <h2>Incast and buffers</h2>
+  <p><strong class="term">Incast</strong> is many senders answering one receiver at the same moment, which is exactly what the synchronised steps of a collective (and an all-to-all) produce. Their combined rate exceeds the receiver's port, and the difference piles up in the last switch's egress queue. A shallow-buffer data-centre switch ASIC has some tens of megabytes of packet buffer shared by <em>all</em> its ports, so a big enough incast fills it in microseconds.</p>
+  <p>Your choices: drop (and let RDMA's go-back-N hurt), PAUSE (and risk the spreading above), or prevent the burst: ECN-driven rate control, receiver-driven admission (Meta's clear-to-send), or schedulers in the collective library that avoid many-to-one patterns.</p>
+
+  <h2>Topology: rail-optimized fabrics</h2>
+  <p>Collectives mostly exchange data between GPUs with the <em>same index</em> in different servers (GPU 3 of server A with GPU 3 of server B), because each server's GPUs work on matching shards. A <strong>rail-optimized</strong> design wires NIC <em>i</em> of every server in a group to the same leaf switch, "rail <em>i</em>". Same-index GPUs are then one switch hop apart, and traffic between different indexes first crosses the server's NVLink to the right GPU, then the rail. In NVIDIA's DGX SuperPOD reference architecture each scalable unit of 32 DGX servers is rail-aligned, so every GPU is one hop from its peers in the other 31 nodes; the rails then meet in a spine layer.<span class="sn"></span><span class="sidenote">NVIDIA: <a href="https://docs.nvidia.com/dgx-superpod/reference-architecture-scalable-infrastructure-h100/latest/network-fabrics.html">DGX SuperPOD (H100) network fabrics</a>.</span></p>
+  <p>The back-end is usually non-blocking (1:1, no oversubscription) inside a unit, unlike a front-end Clos that is often 3:1 at the leaf.</p>
+
+  <h2>Load balancing: when ECMP isn't enough</h2>
+  <p>Step 51's ECMP hashes each flow onto one path. With thousands of mice that averages out; with eight elephants on eight uplinks, the chance that no two collide is 8!/8<sup>8</sup> ≈ 0.24%. Usually at least two share a link, that link runs at half speed per flow, and the collective waits for it. Answers, from least to most invasive:</p>
+  <ul>
+    <li><strong>More entropy:</strong> more queue pairs per GPU pair (Meta's "QP scaling") and hashing on extra fields such as the RoCE destination QP. Meta reports up to 40% better all-reduce this way, but it stays probabilistic.</li>
+    <li><strong>Flowlet switching:</strong> a flow may change path when it has paused long enough (a gap bigger than the path delay difference) that reordering is impossible.</li>
+    <li><strong>Adaptive routing:</strong> the switch picks the least-loaded uplink per packet or flowlet, using its local queue depths.</li>
+    <li><strong>Packet spraying:</strong> every packet of a flow may take any path. Load is perfectly even, but packets arrive out of order, so the receiving NIC must place them directly into memory regardless of order. That needs a new transport.</li>
+  </ul>
+
+  <h2>Ultra Ethernet</h2>
+  <p>The <strong class="term">Ultra Ethernet Consortium</strong> (UEC, a Linux Foundation project) designs that new transport for AI and HPC over standard Ethernet. Specification 1.0 was released on 11 June 2025, followed by fixes 1.0.1–1.0.3 and <strong>version 1.1 on 12 October 2026</strong>, the current one.<span class="sn"></span><span class="sidenote"><a href="https://ultraethernet.org/specification-history/">UEC specification history</a>; <a href="https://ultraethernet.org/wp-content/uploads/sites/20/2026/10/UE-Specification-1.1.pdf">UE Specification 1.1 (PDF)</a>.</span> Its main ideas:</p>
+  <ul>
+    <li><strong>Ultra Ethernet Transport (UET)</strong> over UDP/IP (port 4793), designed for <strong>packet spraying</strong> across all ECMP paths, with out-of-order delivery straight into memory and selective (not go-back-N) retransmission.</li>
+    <li><strong>Congestion control built in:</strong> NSCC (sender-based, driven by ECN and delay signals from the network) and RCCC (receiver-based, the receiver grants credits), which can work together.</li>
+    <li><strong>Packet trimming</strong> (optional): a congested switch cuts a packet down to its header instead of dropping it, so the receiver learns immediately what to ask for again.</li>
+    <li><strong>Link layer options:</strong> Link Level Retry (LLR) retransmits a corrupted frame on the one hop that lost it, and credit-based flow control is offered as an alternative to PFC.</li>
+  </ul>
+  <p>The direction of travel: tolerate loss and reordering with a smarter transport instead of making Ethernet lossless with PFC. In 2027 you'll still find mostly RoCEv2 fabrics in production, with UEC-capable NICs and switches arriving.</p>
+
+  <h2>InfiniBand or Ethernet?</h2>
+  <table class="session-table" style="margin: 1.2rem 0;">
+    <thead><tr><th></th><th>InfiniBand</th><th>Ethernet (RoCEv2, UEC)</th></tr></thead>
+    <tbody>
+      <tr><td>Losslessness</td><td>Built in: credit-based link-level flow control, a sender only sends when the next hop has buffer</td><td>Added: PFC (and its failure modes), or a loss-tolerant transport (UEC)</td></tr>
+      <tr><td>Routing</td><td>Central subnet manager, adaptive routing</td><td>BGP/ECMP Clos as in Step 57, plus adaptive routing or spraying in newer ASICs</td></tr>
+      <tr><td>Collectives in the network</td><td>SHARP: switches perform reductions themselves</td><td>Emerging (in-network collectives are on UEC's roadmap)</td></tr>
+      <tr><td>Ecosystem</td><td>Essentially one vendor (NVIDIA)</td><td>Many switch and NIC vendors, the tooling and staff you already have</td></tr>
+      <tr><td>Typical choice</td><td>Turnkey HPC/AI clusters where performance per GPU trumps everything</td><td>Hyperscalers and large clusters that want multi-vendor supply, scale and one operational model</td></tr>
+    </tbody>
+  </table>
+  <p>An interview answer that lands: "InfiniBand gives you losslessness and in-network reduction out of the box; Ethernet gives you scale, vendor choice and familiar operations, and closes the performance gap with RoCEv2 tuning today and Ultra Ethernet's transport next."</p>
+</section>
+
+<section>
+  <h2>Hands-on 1: back-of-the-envelope numbers (pen and paper)</h2>
+  <p>Do each calculation before you reveal the answer. Use 1 GB = 10<sup>9</sup> bytes and 400 Gb/s = 50 GB/s.</p>
+  <div class="recall" data-key="0091-calc-allreduce">
+    <p class="r-prompt">1. Eight GPUs, each with a 400 Gb/s NIC, all-reduce 10 GB of gradients with a ring. How long does it take (bandwidth only)? And with 1024 GPUs? If one GPU's flow shares its uplink with another flow, what happens to the 8-GPU time?</p>
+    <div class="keypoints">
+      Each GPU sends 2 × 7/8 × 10 GB = 17.5 GB; 17.5 / 50 = 0.35 s. With 1024 GPUs: 2 × 1023/1024 × 10 GB ≈ 19.98 GB, about 0.40 s; the ring's bandwidth cost barely grows (its latency term, 2(n−1) steps, does). If one flow gets only half a link, every step of the ring waits for it: about 0.70 s, double the time for the whole job. That's why one ECMP collision matters.
+    </div>
+  </div>
+  <div class="recall" data-key="0091-calc-incast">
+    <p class="r-prompt">2. 31 servers each send a 1 MB message to the same GPU at 400 Gb/s at the same instant. The receiver's port drains at 400 Gb/s. How much data queues at the last switch?</p>
+    <div class="keypoints">
+      Each sender needs 1 MB / 50 GB/s = 20 µs. In those 20 µs, 31 MB arrive and only 1 MB leaves, so about 30 MB queue up; draining it takes another 0.6 ms. That's a large share of a whole switch's tens of MB of shared buffer, for one port. Without ECN or admission control, the choice is drops or PAUSE.
+    </div>
+  </div>
+  <div class="recall" data-key="0091-calc-headroom">
+    <p class="r-prompt">3. PFC headroom: a 400 Gb/s link over 100 m of fibre (about 5 ns per metre). After the switch sends PAUSE, how many bytes can still arrive? Ignore frame sizes first, then add two 4 KB frames. With 64 ports and 2 lossless priorities, how much buffer is reserved?</p>
+    <div class="keypoints">
+      One-way delay 100 m × 5 ns = 0.5 µs; the PAUSE travels upstream and the last bytes travel back, so about 1 µs × 400 Gb/s = 400,000 bits = 50 KB. Plus a frame the neighbour had started and one in flight (about 8 KB): roughly 58 KB, more with the neighbour's reaction time. 64 ports × 2 priorities × ~58 KB ≈ 7.4 MB of buffer that can't be used for anything else, which is why switches support only a couple of lossless classes.
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Hands-on 2: flow entropy and incast in the <code>evpn</code> lab [VM]</h2>
+  <div class="callout"><small>Verified against docs 2026-12 (tc(8), tc-htb(8), tc-fq_codel(8), tc-bfifo(8), the kernel's ip-sysctl and VXLAN source, containerlab.dev); not yet run on your Mac — tell your teacher if any step's output differs.</small></div>
+  <p>No laptop can emulate RDMA or PFC: Linux veth links don't carry PAUSE frames. What you <em>can</em> reproduce are the two forces behind every AI-fabric design: flows need entropy to spread, and synchronised senders overflow a shallow queue unless ECN slows them first. You use the <code>evpn</code> fabric from Steps 56–57 (<code>labs/evpn/README.md</code>) unchanged: h1–h4 share one subnet, stretched by VXLAN over two spines. The leaves' FRR image includes full iproute2, so <code>tc</code> works there; the <code>htb</code>, <code>bfifo</code> and <code>fq_codel</code> qdiscs must be in the OrbStack kernel (tell your teacher if one is missing).</p>
+  <ol class="steps" data-key="0091-evpn-incast-lab">
+    <li><strong>[VM]</strong> Deploy the base fabric (use <code>--reconfigure</code> if a previous step left another configuration running), check h1 reaches h4, and start three iperf3 servers on h4:
+      <pre><code><span class="prompt">$ </span>cd "$COURSE/labs/evpn"
+<span class="prompt">$ </span>clab deploy -t evpn.clab.yml --reconfigure
+<span class="prompt">$ </span>docker exec clab-evpn-h1 ping -c3 10.10.100.14
+<span class="prompt">$ </span>docker exec clab-evpn-h4 sh -c 'for p in 5201 5202 5203; do iperf3 -s -D -p $p; done'</code></pre>
+      Give BGP about 30 s after deploy. Expect replies from 10.10.100.14.
+    </li>
+    <li>Entropy: each inner flow gets its own outer UDP source port. In a second terminal, capture VXLAN packets leaving leaf1 on both uplinks; in the first, run four parallel TCP flows from h1 to h4:
+      <pre><code><span class="prompt">$ </span>sudo ip netns exec clab-evpn-leaf1 tcpdump -nni any -c 40 'udp dst port 4789 and src host 10.255.1.1'   # terminal 2
+<span class="prompt">$ </span>docker exec clab-evpn-h1 iperf3 -c 10.10.100.14 -P 4 -t 5</code></pre>
+      Expect lines like <code>eth1 Out IP 10.255.1.1.51234 &gt; 10.255.1.4.4789: VXLAN, flags [I] (0x08), vni 100</code>. The outer addresses never change; the outer <strong>source port</strong> takes about four different values, one per inner TCP flow, because the kernel derives it from a hash of the inner headers. That port is the only thing that lets an underlay switch hashing on L4 put the flows on different spines. RoCEv2 does the same with a per-QP source port.
+    </li>
+    <li>Which uplinks did the flows use? Compare the bytes each uplink sent during a 5-second run:
+      <pre><code><span class="prompt">$ </span>for i in 1 2; do docker exec clab-evpn-leaf1 cat /sys/class/net/eth$i/statistics/tx_bytes; done
+<span class="prompt">$ </span>docker exec clab-evpn-h1 iperf3 -c 10.10.100.14 -P 4 -t 5 | tail -3
+<span class="prompt">$ </span>for i in 1 2; do docker exec clab-evpn-leaf1 cat /sys/class/net/eth$i/statistics/tx_bytes; done</code></pre>
+      Subtract to get each uplink's share. Don't be surprised by an uneven split, even everything on one spine: the leaf's routes to the VTEPs are ECMP, but Linux's VXLAN driver caches its underlay route per remote VTEP, so a software VTEP spreads far less evenly than a hardware switch that hashes every packet. With four elephants and two links, a lopsided split is the AI-fabric problem in miniature. (For routed, non-tunnel traffic, Linux's per-packet choice is set by <code>net.ipv4.fib_multipath_hash_policy</code>: 0 hashes on L3 only, 1 adds the ports, as in Step 51.)
+    </li>
+    <li>Incast baseline. Run all three senders at once against h4 and note each sender's rate and <code>Retr</code> (retransmissions):
+      <pre><code><span class="prompt">$ </span>for i in 1 2 3; do docker exec clab-evpn-h$i iperf3 -c 10.10.100.14 -p 520$i -t 10 | grep sender &amp; done; wait</code></pre>
+      With no bottleneck configured, the veth links are fast and Retr stays low.
+    </li>
+    <li>Give h4 a slow port with a shallow buffer: shape leaf4's eth3 (towards h4) to 100 Mb/s with a 30 KB byte FIFO, about twenty 1500-byte packets. Rerun the incast and read the queue's counters:
+      <pre><code><span class="prompt">$ </span>docker exec clab-evpn-leaf4 tc qdisc replace dev eth3 root handle 1: htb default 10
+<span class="prompt">$ </span>docker exec clab-evpn-leaf4 tc class add dev eth3 parent 1: classid 1:10 htb rate 100mbit
+<span class="prompt">$ </span>docker exec clab-evpn-leaf4 tc qdisc add dev eth3 parent 1:10 handle 10: bfifo limit 30kb
+<span class="prompt">$ </span>for i in 1 2 3; do docker exec clab-evpn-h$i iperf3 -c 10.10.100.14 -p 520$i -t 10 | grep sender &amp; done; wait
+<span class="prompt">$ </span>docker exec clab-evpn-leaf4 tc -s qdisc show dev eth3</code></pre>
+      Expect the three rates to add up to a little under 100 Mb/s, Retr in the hundreds or more per sender, and the <code>bfifo</code> line showing <code>dropped</code> in the hundreds or thousands. Every drop is a TCP retransmission; for RoCE with go-back-N each would have been far more expensive.
+    </li>
+    <li>Now mark instead of drop. Turn on ECN for the senders' TCP (h4 accepts ECN by default), and replace the FIFO with fq_codel with ECN and a 1 ms target, a stand-in for a data-centre switch's ECN threshold:
+      <pre><code><span class="prompt">$ </span>for i in 1 2 3; do docker exec clab-evpn-h$i sysctl -w net.ipv4.tcp_ecn=1; done
+<span class="prompt">$ </span>docker exec clab-evpn-leaf4 tc qdisc replace dev eth3 parent 1:10 handle 10: fq_codel ecn target 1ms interval 10ms
+<span class="prompt">$ </span>for i in 1 2 3; do docker exec clab-evpn-h$i iperf3 -c 10.10.100.14 -p 520$i -t 10 | grep sender &amp; done; wait
+<span class="prompt">$ </span>docker exec clab-evpn-leaf4 tc -s qdisc show dev eth3</code></pre>
+      Expect about the same total rate, Retr near zero, and the <code>fq_codel</code> statistics showing a large <code>ecn_mark</code> count with few or no drops. The senders slowed down because the queue told them to, not because they lost packets. That is DCQCN's job for RoCE, done here by TCP.
+    </li>
+    <li>Optional: if <code>docker exec clab-evpn-h1 sysctl net.ipv4.tcp_available_congestion_control</code> lists <code>dctcp</code>, set <code>net.ipv4.tcp_congestion_control=dctcp</code> on h1–h3 and repeat: DCTCP reacts to the <em>fraction</em> of marked packets, the data-centre style of ECN control.</li>
+    <li>Clean up: <code>docker exec clab-evpn-leaf4 tc qdisc del dev eth3 root</code>, set <code>net.ipv4.tcp_ecn=2</code> on h1–h3 again, and <code>clab destroy -t evpn.clab.yml --cleanup</code> when you're done.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>Free recall practice</h2>
+  <div class="recall" data-key="0091-recall">
+    <p class="r-prompt">From memory: why does AI training traffic need a different network design from a web data centre? Explain RoCEv2's sensitivity to loss, how PFC and ECN/DCQCN work together, three ways PFC fails, and the load-balancing and transport changes that Ultra Ethernet brings. Finish with when you'd pick InfiniBand.</p>
+    <div class="keypoints">
+      <p><strong>Key points to compare against:</strong></p>
+      <ul>
+        <li><strong>Traffic:</strong> collectives (all-reduce = reduce-scatter + all-gather; all-to-all for MoE) make few, synchronised elephant flows; the slowest flow sets job time. Ring all-reduce moves 2(n−1)/n × S per GPU; busbw = algbw × 2(n−1)/n. Separate scale-up (NVLink), back-end (RDMA) and front-end networks.</li>
+        <li><strong>RoCEv2:</strong> InfiniBand transport over UDP 4791, per-QP source port for entropy; NIC go-back-N recovery makes loss very expensive, hence lossless Ethernet.</li>
+        <li><strong>PFC + ECN:</strong> PFC (802.1Qbb) pauses one priority above XOFF and needs headroom; ETS (802.1Qaz) shares bandwidth. DCQCN: switch ECN marking between Kmin and Kmax, receiver NIC sends CNP, sender NIC cuts rate. ECN thresholds sit well below XOFF.</li>
+        <li><strong>Failures:</strong> head-of-line blocking and congestion spreading, pause storms from a broken NIC, deadlock from cyclic buffer dependencies; fixes are watchdogs, up-down routing, few lossless classes, good ECN tuning. Meta ran 400G without DCQCN, using PFC plus receiver-driven clear-to-send in NCCL.</li>
+        <li><strong>Load balancing and topology:</strong> ECMP collisions with few elephants; fixes from more QPs/entropy to flowlets, adaptive routing and packet spraying. Rail-optimized: NIC i of every server on leaf i.</li>
+        <li><strong>UEC and InfiniBand:</strong> UEC 1.0 (June 2025), now 1.1 (October 2026): UET over UDP with spraying, out-of-order delivery, NSCC/RCCC, trimming, LLR. InfiniBand: credit-based lossless, SHARP, single vendor; Ethernet: scale, choice, one operational model.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+  <h2>Code example: why a few elephant flows break ECMP</h2>
+  <p>Eight elephant flows hashed onto eight equal-cost uplinks, 100,000 times. A collective finishes only when its slowest flow does, so the busiest uplink decides the job's speed.</p>
+  <div class="code-tabs">
+    <div class="code-tabs-nav">
+      <button type="button" class="tab-btn active" data-lang="java">Java 25</button>
+      <button type="button" class="tab-btn" data-lang="kotlin">Kotlin</button>
+      <button type="button" class="code-copy-btn" aria-label="Copy code">Copy</button>
+    </div>
+    <div class="tab-panel active" data-lang="java">
+      <pre><code>// EcmpCollisions.java · run: java EcmpCollisions.java
+// 8 elephant flows (one per GPU NIC) over 8 equal-cost uplinks. A collective finishes
+// only when its slowest flow does, so what matters is the busiest uplink.
+import java.util.Random;
+
+public class EcmpCollisions {
+    public static void main(String[] args) {
+        int flows = 8, links = 8, trials = 100_000;
+        Random rnd = new Random(42);               // a hash of each flow's 5-tuple behaves like this
+        int[] worst = new int[flows + 1];
+        double sumWorst = 0;
+        for (int t = 0; t &lt; trials; t++) {
+            int[] load = new int[links];
+            for (int f = 0; f &lt; flows; f++) load[rnd.nextInt(links)]++;   // per-flow ECMP hashing
+            int max = 0;
+            for (int l : load) max = Math.max(max, l);
+            worst[max]++;
+            sumWorst += max;
+        }
+        System.out.printf("per-flow hashing: no collision in %.2f%% of trials%n", 100.0 * worst[1] / trials);
+        for (int k = 1; k &lt;= 4; k++)
+            System.out.printf("  busiest uplink carries %d flows: %5.1f%%%n", k, 100.0 * worst[k] / trials);
+        System.out.printf("  average slowdown of the collective: %.2fx%n", sumWorst / trials);
+        System.out.println("packet spraying: every flow is split over all 8 uplinks -&gt; 1.00x");
+    }
+}
+/* Output:
+per-flow hashing: no collision in 0.23% of trials
+  busiest uplink carries 1 flows:   0.2%
+  busiest uplink carries 2 flows:  50.1%
+  busiest uplink carries 3 flows:  40.7%
+  busiest uplink carries 4 flows:   7.9%
+  average slowdown of the collective: 2.60x
+packet spraying: every flow is split over all 8 uplinks -&gt; 1.00x */</code></pre>
+    </div>
+    <div class="tab-panel" data-lang="kotlin">
+      <pre><code>// EcmpCollisions.kt
+import java.util.Random
+
+fun main() {
+    val flows = 8
+    val links = 8
+    val trials = 100_000
+    val rnd = Random(42)                       // a hash of each flow's 5-tuple behaves like this
+    val worst = IntArray(flows + 1)
+    var sumWorst = 0.0
+    repeat(trials) {
+        val load = IntArray(links)
+        repeat(flows) { load[rnd.nextInt(links)]++ }   // per-flow ECMP hashing
+        val max = load.max()
+        worst[max]++
+        sumWorst += max
+    }
+    println("per-flow hashing: no collision in %.2f%% of trials".format(100.0 * worst[1] / trials))
+    for (k in 1..4) println("  busiest uplink carries %d flows: %5.1f%%".format(k, 100.0 * worst[k] / trials))
+    println("  average slowdown of the collective: %.2fx".format(sumWorst / trials))
+    println("packet spraying: every flow is split over all 8 uplinks -&gt; 1.00x")
+}</code></pre>
+    </div>
+  </div>
+
+  <h2>Interactive Code Practice: all-reduce timing and a lossless queue</h2>
+  <div class="code-practice" data-key="0091-lossless-queue">
+    <div class="practice-bar">
+      <span class="practice-title">Interactive Code Practice · Java 25</span>
+      <span class="runner-badge" title="Daemon connection status">checking runner…</span>
+    </div>
+    <p class="practice-desc">Three methods. <code>allReduceSeconds</code>: ring all-reduce time, 2(n−1)/n × bytes ÷ (GB/s × 10<sup>9</sup>), and 0 for one GPU. <code>busBandwidth</code>: algbw × 2(n−1)/n. <code>simulate</code>: one switch egress queue, tick by tick. Each tick: (1) add the tick's offered packets to the senders' backlog; unless PFC is on and the queue has paused its senders, they send up to <code>ingressPacketsPerTick</code> packets from the backlog; each packet is dropped if it doesn't fit in the buffer, otherwise enqueued and ECN-marked if the queue is now above the ECN threshold; (2) record the maximum queue; if PFC is on, not yet paused and the queue is at or above XOFF, pause the senders and count one pause; (3) drain up to <code>drainBytesPerTick</code> (that's delivered); (4) if paused and the queue is at or below XON, resume. The 11 tests compare drops with and without PFC, and with too little headroom.</p>
+    <div class="editor-shell">
+      <textarea class="practice-editor" spellcheck="false" autocomplete="off" autocapitalize="off" rows="30">public class Solution {
+    // Ring all-reduce: every GPU sends (and receives) 2(n-1)/n * bytes.
+    public static double allReduceSeconds(long bytes, int gpus, double linkGBps) {
+        // TODO
+        return 0.0;
+    }
+
+    // nccl-tests bus bandwidth for all-reduce: algbw * 2(n-1)/n.
+    public static double busBandwidth(double algBandwidth, int gpus) {
+        // TODO
+        return 0.0;
+    }
+
+    public record Config(int bufferBytes, int ecnThresholdBytes, boolean pfc,
+                         int xoffBytes, int xonBytes, int drainBytesPerTick,
+                         int ingressPacketsPerTick) {}
+
+    public record Result(long deliveredBytes, int ecnMarked, int dropped, int pauses, int maxQueueBytes) {}
+
+    // One egress queue on a switch port, simulated for 'ticks' ticks.
+    // offeredPackets[t] = packets the senders want to send at tick t (0 after the array ends).
+    public static Result simulate(Config c, int[] offeredPackets, int packetBytes, int ticks) {
+        // TODO: follow the four steps in the description, in order, every tick.
+        return new Result(0, 0, 0, 0, 0);
+    }
+}</textarea>
+    </div>
+    <div class="practice-actions">
+      <button type="button" class="btn btn-run">▶ Run &amp; Check</button>
+      <button type="button" class="btn btn-secondary btn-reset">Reset</button>
+      <button type="button" class="btn btn-secondary btn-hint">💡 Hint</button>
+      <button type="button" class="btn btn-secondary btn-solution">Show Solution</button>
+    </div>
+    <div class="practice-hints" hidden></div>
+    <div class="practice-solution" hidden></div>
+    <div class="practice-console" hidden>
+      <div class="console-head">Test Output:</div>
+      <pre class="console-body"></pre>
+    </div>
+    <script type="text/plain" class="starter-code">public class Solution {
+    // Ring all-reduce: every GPU sends (and receives) 2(n-1)/n * bytes.
+    public static double allReduceSeconds(long bytes, int gpus, double linkGBps) {
+        // TODO
+        return 0.0;
+    }
+
+    // nccl-tests bus bandwidth for all-reduce: algbw * 2(n-1)/n.
+    public static double busBandwidth(double algBandwidth, int gpus) {
+        // TODO
+        return 0.0;
+    }
+
+    public record Config(int bufferBytes, int ecnThresholdBytes, boolean pfc,
+                         int xoffBytes, int xonBytes, int drainBytesPerTick,
+                         int ingressPacketsPerTick) {}
+
+    public record Result(long deliveredBytes, int ecnMarked, int dropped, int pauses, int maxQueueBytes) {}
+
+    // One egress queue on a switch port, simulated for 'ticks' ticks.
+    // offeredPackets[t] = packets the senders want to send at tick t (0 after the array ends).
+    public static Result simulate(Config c, int[] offeredPackets, int packetBytes, int ticks) {
+        // TODO: follow the four steps in the description, in order, every tick.
+        return new Result(0, 0, 0, 0, 0);
+    }
+}</script>
+    <script type="text/plain" class="test-harness">
+// __STUDENT_CODE__
+
+public class Lab {
+    static int passed = 0, total = 0;
+
+    static void check(String name, boolean ok, String got) {
+        total++;
+        if (ok) { passed++; System.out.println("PASS " + name); }
+        else System.out.println("FAIL " + name + ": got " + got);
+    }
+
+    public static void main(String[] args) {
+        double t8 = Solution.allReduceSeconds(10_000_000_000L, 8, 50);
+        check("1 all-reduce 10 GB over 8 GPUs at 50 GB/s = 0.35 s", Math.abs(t8 - 0.35) < 1e-9, String.valueOf(t8));
+        double t1024 = Solution.allReduceSeconds(10_000_000_000L, 1024, 50);
+        check("2 1024 GPUs barely slower: 0.3996 s", Math.abs(t1024 - 0.399609375) < 1e-9, String.valueOf(t1024));
+        double t1 = Solution.allReduceSeconds(10_000_000_000L, 1, 50);
+        check("3 a single GPU sends nothing", t1 == 0.0, String.valueOf(t1));
+        double bus = Solution.busBandwidth(100, 4);
+        check("4 busbw = algbw x 2(n-1)/n = 150", Math.abs(bus - 150) < 1e-9, String.valueOf(bus));
+
+        // Light load: 2 packets of 1000 B per tick into a port that drains 2000 B per tick.
+        var light = Solution.simulate(new Solution.Config(10_000, 4_000, false, 0, 0, 2_000, 8),
+                new int[]{2, 2, 2, 2, 2}, 1000, 10);
+        check("5 light load: everything delivered, no drops, marks or pauses",
+                light.deliveredBytes() == 10_000 && light.dropped() == 0 && light.ecnMarked() == 0
+                        && light.pauses() == 0 && light.maxQueueBytes() == 2_000, light.toString());
+
+        // Incast: 8 packets per tick for 3 ticks into a 10 KB buffer draining 2 KB per tick.
+        int[] incast = {8, 8, 8};
+        var drop = Solution.simulate(new Solution.Config(10_000, 4_000, false, 0, 0, 2_000, 8), incast, 1000, 30);
+        check("6 incast without PFC drops 10 packets", drop.dropped() == 10, drop.toString());
+        check("7 without PFC: 14 KB delivered, 10 ECN marks", drop.deliveredBytes() == 14_000 && drop.ecnMarked() == 10, drop.toString());
+
+        // PFC with 8 KB of headroom above XOFF (buffer 10 KB, XOFF 2 KB): one tick's burst fits.
+        var pfc = Solution.simulate(new Solution.Config(10_000, 4_000, true, 2_000, 1_000, 2_000, 8), incast, 1000, 30);
+        check("8 PFC with enough headroom: lossless, all 24 KB delivered", pfc.dropped() == 0 && pfc.deliveredBytes() == 24_000, pfc.toString());
+        check("9 PFC paused the senders three times", pfc.pauses() == 3, pfc.toString());
+        check("10 PFC kept the queue at or below 8 KB", pfc.maxQueueBytes() == 8_000, pfc.toString());
+
+        // XOFF at 9 KB leaves only 1 KB of headroom: PAUSE comes too late.
+        var tight = Solution.simulate(new Solution.Config(10_000, 4_000, true, 9_000, 1_000, 2_000, 8), incast, 1000, 30);
+        check("11 too little headroom: PFC still drops 4 packets", tight.dropped() == 4 && tight.pauses() == 1, tight.toString());
+
+        System.out.printf("Passed %d of %d tests.%nSUMMARY:%d/%d%n", passed, total, passed, total);
+        if (passed != total) System.exit(1);
+    }
+}
+</script>
+    <script type="text/plain" class="solution-code">public class Solution {
+    // Ring all-reduce: every GPU sends (and receives) 2(n-1)/n * bytes.
+    public static double allReduceSeconds(long bytes, int gpus, double linkGBps) {
+        if (gpus <= 1) return 0.0;
+        double perGpu = 2.0 * (gpus - 1) / gpus * bytes;
+        return perGpu / (linkGBps * 1e9);
+    }
+
+    // nccl-tests bus bandwidth for all-reduce: algbw * 2(n-1)/n.
+    public static double busBandwidth(double algBandwidth, int gpus) {
+        return algBandwidth * 2.0 * (gpus - 1) / gpus;
+    }
+
+    public record Config(int bufferBytes, int ecnThresholdBytes, boolean pfc,
+                         int xoffBytes, int xonBytes, int drainBytesPerTick,
+                         int ingressPacketsPerTick) {}
+
+    public record Result(long deliveredBytes, int ecnMarked, int dropped, int pauses, int maxQueueBytes) {}
+
+    // One egress queue on a switch port, simulated for 'ticks' ticks.
+    public static Result simulate(Config c, int[] offeredPackets, int packetBytes, int ticks) {
+        long delivered = 0;
+        int marked = 0, dropped = 0, pauses = 0, maxQueue = 0;
+        int queue = 0, backlog = 0;
+        boolean paused = false;
+        for (int t = 0; t < ticks; t++) {
+            backlog += t < offeredPackets.length ? offeredPackets[t] : 0;
+            if (!(c.pfc() && paused)) {                       // 1. senders transmit unless paused
+                int send = Math.min(backlog, c.ingressPacketsPerTick());
+                backlog -= send;
+                for (int i = 0; i < send; i++) {
+                    if (queue + packetBytes > c.bufferBytes()) { dropped++; continue; }
+                    queue += packetBytes;
+                    if (queue > c.ecnThresholdBytes()) marked++;
+                }
+            }
+            maxQueue = Math.max(maxQueue, queue);
+            if (c.pfc() && !paused && queue >= c.xoffBytes()) { paused = true; pauses++; }   // 2. XOFF
+            int out = Math.min(queue, c.drainBytesPerTick());                               // 3. drain
+            queue -= out;
+            delivered += out;
+            if (paused && queue <= c.xonBytes()) paused = false;                            // 4. XON
+        }
+        return new Result(delivered, marked, dropped, pauses, maxQueue);
+    }
+}</script>
+    <script type="application/json" class="hints-data">["allReduceSeconds: return 0 for one GPU; otherwise 2.0 * (gpus - 1) / gpus * bytes / (linkGBps * 1e9). Use 2.0, not 2, so the division isn't integer division. busBandwidth is the same factor times algBandwidth.", "simulate keeps queue (bytes), backlog (packets) and a paused flag across ticks. Each tick: backlog += offered (0 past the end of the array); if PFC is off or not paused, send = min(backlog, ingressPacketsPerTick), backlog -= send, and for each packet drop it if queue + packetBytes > bufferBytes, else add it and count an ECN mark if queue > ecnThresholdBytes.", "After sending: maxQueue = max(maxQueue, queue); if pfc and not paused and queue >= xoffBytes, set paused and count a pause; then out = min(queue, drainBytesPerTick), queue -= out, delivered += out; finally if paused and queue <= xonBytes, clear paused."]</script>
+  </div>
+
+<section>
+  <h2>Check yourself</h2>
+  <div class="quiz">
+    <div class="q" data-answer="2">
+      <p class="q-prompt">A training job's step time doubles although average link utilisation is only 40%. Which property of AI traffic best explains it?</p>
+      <ol class="options">
+        <li data-why="Training traffic is the opposite: a few large flows. Many small flows would hash evenly across paths.">it consists of millions of short, independent flows</li>
+        <li data-why="Packet size doesn't make links collide; AI traffic actually uses large frames, and average utilisation is low here.">its packets are too small for jumbo-frame links</li>
+        <li data-why="A few synchronised elephant flows can collide on one link while others sit idle; the collective waits for the slowest flow, so averages hide the problem.">the collective waits for flows that collide on one link</li>
+        <li data-why="Collectives are GPU-to-GPU on the back-end network; DNS lookups play no part in a running training step.">every collective step starts with a slow DNS lookup</li>
+      </ol>
+      <div class="q-explain">Low entropy plus synchronisation: one ECMP collision halves a flow's bandwidth, and the whole all-reduce runs at that speed.</div>
+    </div>
+    <div class="q" data-answer="0">
+      <p class="q-prompt">Why have RoCEv2 deployments traditionally needed a lossless network?</p>
+      <ol class="options">
+        <li data-why="Classic RoCE NICs use go-back-N: one lost packet throws away everything after it and resends from the gap, which collapses throughput at high speed.">its NICs recover from loss with costly go-back-N resends</li>
+        <li data-why="RoCEv2 runs over UDP, but its InfiniBand transport has sequence numbers and retransmission; the problem is how slowly it recovers, not that it can't.">UDP has no way at all to detect a missing packet</li>
+        <li data-why="RoCEv2 headers are not encrypted by default; encryption has nothing to do with loss sensitivity.">encryption keys reset whenever a single packet is lost</li>
+        <li data-why="ECMP works with RoCEv2 thanks to the per-QP UDP source port; losslessness isn't about routing.">ECMP cannot route RoCEv2 packets without PFC frames</li>
+      </ol>
+      <div class="q-explain">Go-back-N recovery makes even small loss rates very expensive, so RoCE fabrics use PFC as a safety net and ECN/DCQCN to avoid triggering it. UEC's transport removes this need with selective retransmission.</div>
+    </div>
+    <div class="q" data-answer="3">
+      <p class="q-prompt">One server's NIC fails so that it keeps sending PFC PAUSE frames. Soon many unrelated jobs slow down. What is happening, and what limits it?</p>
+      <ol class="options">
+        <li data-why="ECN marks only ask senders to slow down; they don't propagate a stop through the fabric, and they don't freeze queues.">ECN marks loop through the fabric; disable ECN everywhere</li>
+        <li data-why="PAUSE frames don't change routing tables; BGP keeps its routes, the queues are what freeze.">BGP withdraws every route to the server; add static routes</li>
+        <li data-why="A broadcast storm needs flooding, which a routed Clos doesn't do; PFC is a hop-by-hop link mechanism.">a broadcast storm floods the fabric; enable storm control</li>
+        <li data-why="A pause storm spreads hop by hop as each paused switch fills and pauses its own neighbours. A PFC watchdog notices a queue stuck in pause and stops honouring or drops it.">a pause storm spreads upstream; PFC watchdogs contain it</li>
+      </ol>
+      <div class="q-explain">PFC is hop-by-hop backpressure, so one misbehaving endpoint can freeze large parts of the fabric. Watchdogs, few lossless classes and ECN tuning keep it rare.</div>
+    </div>
+    <div class="q" data-answer="1">
+      <p class="q-prompt">In a well-tuned RoCEv2 fabric, how should the ECN marking thresholds relate to the PFC XOFF threshold?</p>
+      <ol class="options">
+        <li data-why="If ECN only fires after XOFF, PAUSE is already on the wire; senders are stopped rather than slowed, and PFC's side effects become routine.">ECN should start marking only after PFC has paused</li>
+        <li data-why="Marking early lets DCQCN (or another ECN-based control) slow senders down before the queue gets near XOFF, so PAUSE stays a rare safety net.">ECN thresholds should sit well below the XOFF threshold</li>
+        <li data-why="Equal thresholds would mean marking and pausing at the same moment, so the end-to-end control gets no time to act first.">both should be set to exactly the same queue depth</li>
+        <li data-why="ECN marking is a property of the queue, and RoCE traffic lives in a lossless queue that uses both mechanisms.">ECN applies only to TCP queues, so the two never interact</li>
+      </ol>
+      <div class="q-explain">Kmin/Kmax below XOFF: ECN does the steady-state control, PFC only catches what it misses.</div>
+    </div>
+    <div class="q" data-answer="2">
+      <p class="q-prompt">What does packet spraying require that per-flow ECMP does not?</p>
+      <ol class="options">
+        <li data-why="Spraying works on ordinary L3 Clos fabrics; it changes how switches choose a path, not the topology.">a single spine switch so that all paths are the same</li>
+        <li data-why="Spraying still uses ECMP's equal-cost paths; it just chooses among them per packet instead of per flow.">routing protocols that advertise one path per flow</li>
+        <li data-why="Packets of one flow take different paths and arrive out of order, so the receiver must accept them in any order, as UEC's transport and NIC placement do.">a transport that accepts packets out of order</li>
+        <li data-why="Spraying is about using every path evenly; it doesn't need lossless Ethernet any more than flow hashing does.">PFC enabled on every priority of every link</li>
+      </ol>
+      <div class="q-explain">Per-packet path choice balances load perfectly but reorders packets, which is why Ultra Ethernet pairs spraying with a reorder-tolerant transport.</div>
+    </div>
+    <div class="q" data-answer="0">
+      <p class="q-prompt">What does a rail-optimized topology connect to the same leaf switch?</p>
+      <ol class="options">
+        <li data-why="NIC i of every server goes to leaf (rail) i, so GPUs with the same index, which exchange most collective traffic, are one hop apart.">the NICs with the same index in every server of a group</li>
+        <li data-why="That's a classic top-of-rack design; a rail spans many racks so same-index GPUs share a switch.">all eight NICs of one server, as top-of-rack ports</li>
+        <li data-why="Storage and front-end traffic live on the front-end network, not on the back-end rails.">the storage servers and the front-end load balancers</li>
+        <li data-why="Spines are a separate tier above the rail leaves; they are not attached to the same leaf.">every spine switch, so that each rail has a full mesh</li>
+      </ol>
+      <div class="q-explain">Rails group same-index GPUs one hop apart; NVLink inside the server moves data to the right rail before it leaves.</div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="source">
+    <span class="box-label">Primary source</span>
+    <p>Gangidi et al., <a href="https://doi.org/10.1145/3651890.3672233">RDMA over Ethernet for Distributed Training at Meta Scale</a> (SIGCOMM 2024; <a href="https://engineering.fb.com/wp-content/uploads/2024/08/sigcomm24-final246.pdf">PDF</a>): a production RoCE back-end end to end, including what didn't work. Then skim the <a href="https://ultraethernet.org/wp-content/uploads/sites/20/2026/10/UE-Specification-1.1.pdf">Ultra Ethernet Specification 1.1</a> overview chapters for where the industry is heading.</p>
+    <p>Classics: <a href="https://doi.org/10.1145/2785956.2787484">DCQCN</a> (SIGCOMM 2015) and <a href="https://doi.org/10.1145/2934872.2934908">RDMA over Commodity Ethernet at Scale</a> (SIGCOMM 2016). Related glossary entries: <a href="../reference/glossary.html#ecmp">ECMP</a>, <a href="../reference/glossary.html#clos-spine-leaf-fabric">Clos spine-leaf fabric</a>, <a href="../reference/glossary.html#qos">QoS</a>.</p>
+  </div>
+  <div class="ask">
+    <span class="box-label">Ask your teacher</span>
+    <p>Anything unclear, or anything here you think is wrong: ask your teacher in chat. Bring your three pen-and-paper answers and your <code>tc -s qdisc</code> output from the incast runs; I'll check your numbers and help you read the counters.</p>
+  </div>
+</section>
+
+<nav class="lesson-nav">
+  <a class="prev" href="0048-quality-of-service.html"><small>&larr; Previous</small>Step 61 · Quality of Service: DSCP &amp; Queuing</a>
+  <a class="next" href="0049-network-telemetry.html"><small>Next &rarr;</small>Step 63 · Network Telemetry: SNMP, Syslog, Flows &amp; gNMI</a>
+</nav>
+
+</article>
+
+<script src="../assets/quiz.js"></script>
+<script src="../assets/steps.js"></script>
+<script src="../assets/fill-in.js"></script>
+<script src="../assets/recall.js"></script>
+<script src="../assets/code-tabs.js"></script>
+<script src="../assets/code-practice.js"></script>
+</body>
+</html>
