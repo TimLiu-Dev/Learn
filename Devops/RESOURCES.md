@@ -17,7 +17,7 @@
 ### Containers, CI/CD, Mobile & App Delivery
 - [Docs: Docker Multi-Stage Builds & Compose Spec (`docs.docker.com`)](https://docs.docker.com/build/building/multi-stage/)
   Official guides for lean multi-stage Dockerfiles, `.dockerignore`, BuildKit cache mounts, non-root containers, and Compose service definitions. Use for: Lessons 0004–0005.
-- [Docs: GitHub Actions Security Hardening & OIDC (`docs.github.com`)](https://docs.github.com/en/actions/security-guides/security-hardening-your-deployments)
+- [Docs: GitHub Actions Security Hardening & OIDC (`docs.github.com`)](https://docs.github.com/en/actions/reference/security/oidc)
   Official reference for workflow triggers, caching, reusable `workflow_call` templates, least-privilege `GITHUB_TOKEN`, and keyless OIDC cloud federation. Use for: Lessons 0006–0008, 0013, 0022, and 0025.
 - [Docs: Android App Signing & Release Publishing (`developer.android.com`)](https://developer.android.com/studio/publish/app-signing)
   Official guide to upload keys, Play App Signing, R8 mapping files, and release artifact security. Use for: Lesson 0007 and Capstone 1 (0011).

@@ -39,15 +39,15 @@ A cloud-portable, production-hardened order intake and asynchronous ledger worke
 
 ## 2. Repository Layout
 
-- [docker-compose.yml](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/docker-compose.yml) — PostgreSQL 16, Redis 7, `api`, and `worker` services with healthchecks and 30s stop grace periods.
-- [Dockerfile](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/Dockerfile) — Multi-stage non-root Alpine build with built-in `HEALTHCHECK`.
-- [db/migrations/0001_init.sql](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/db/migrations/0001_init.sql) — Schema for `inventory`, `orders`, `idempotency_keys`, `outbox_events`, `processed_events`, and `ledger_entries` with B-tree and partial indexes.
-- [db/migrations/0002_seed.sql](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/db/migrations/0002_seed.sql) — Idempotent seed SKUs (`SKU-KB-01`, `SKU-MS-02`, `SKU-POISON-99`).
-- [src/domain.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/domain.js) — Pure dependency-free domain rules shared by runtime services and tests.
-- [src/server.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/server.js) — Express-free `node:http` API server.
-- [src/worker.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/worker.js) — Outbox poller, idempotent consumer, backoff + jitter scheduler, and DLQ router.
-- [docs/adr/0001-transactional-outbox-and-idempotency.md](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/docs/adr/0001-transactional-outbox-and-idempotency.md) — Senior Architecture Decision Record.
-- [tests/verify-invariants.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/tests/verify-invariants.js) — Zero-DB domain invariant test suite runnable with `node` or macOS `jsc`.
+- [docker-compose.yml](./docker-compose.yml) — PostgreSQL 16, Redis 7, `api`, and `worker` services with healthchecks and 30s stop grace periods.
+- [Dockerfile](./Dockerfile) — Multi-stage non-root Alpine build with built-in `HEALTHCHECK`.
+- [db/migrations/0001_init.sql](./db/migrations/0001_init.sql) — Schema for `inventory`, `orders`, `idempotency_keys`, `outbox_events`, `processed_events`, and `ledger_entries` with B-tree and partial indexes.
+- [db/migrations/0002_seed.sql](./db/migrations/0002_seed.sql) — Idempotent seed SKUs (`SKU-KB-01`, `SKU-MS-02`, `SKU-POISON-99`).
+- [src/domain.js](./src/domain.js) — Pure dependency-free domain rules shared by runtime services and tests.
+- [src/server.js](./src/server.js) — Express-free `node:http` API server.
+- [src/worker.js](./src/worker.js) — Outbox poller, idempotent consumer, backoff + jitter scheduler, and DLQ router.
+- [docs/adr/0001-transactional-outbox-and-idempotency.md](./docs/adr/0001-transactional-outbox-and-idempotency.md) — Senior Architecture Decision Record.
+- [tests/verify-invariants.js](./tests/verify-invariants.js) — Zero-DB domain invariant test suite runnable with `node` or macOS `jsc`.
 
 ---
 
@@ -56,7 +56,7 @@ A cloud-portable, production-hardened order intake and asynchronous ledger worke
 ### Run the Full Stack (Docker Compose)
 
 ```bash
-cd /Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend
+cd projects/capstone-1-order-backend   # from the workspace root
 docker compose up --build -d
 docker compose ps
 ```
@@ -72,6 +72,15 @@ node tests/verify-invariants.js
 # Or with macOS JavaScriptCore (jsc)
 /System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc tests/verify-invariants.js
 ```
+
+### Run Integration Tests (Stack Must Be Up)
+
+```bash
+docker compose down -v && docker compose up --build -d --wait
+npm run test:integration
+```
+
+These hit the real API, PostgreSQL and worker: idempotent replay, payload conflict, 40 concurrent buyers with no overselling, a readable `413`, and poison-event DLQ routing. They expect fresh seed stock.
 
 ---
 
@@ -159,18 +168,18 @@ node tests/verify-invariants.js
 
 | Lesson | Concept | Where Implemented in This Capstone |
 | :--- | :--- | :--- |
-| **0001** Request Lifecycle | Keep-alive timeout > proxy timeout (avoid 502 race) | `server.keepAliveTimeout = 65000`, `server.headersTimeout = 66000` in [src/server.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/server.js) |
-| **0002** CIDR, Routing & Ports | Explicit service ports & container bridge isolation | Service DNS (`postgres`, `redis`) & port bindings in [docker-compose.yml](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/docker-compose.yml) |
-| **0003** Linux Processes & Signals | Graceful `SIGTERM` socket draining inside stop grace window | `SIGTERM`/`SIGINT` handlers in [src/server.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/server.js) and [src/worker.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/worker.js); `stop_grace_period: 30s` |
-| **0004** API Design | Deterministic status codes (`201`, `400`, `404`, `409`, `422`, `503`) | Request validation & JSON error contracts in [src/server.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/server.js) |
-| **0005** Auth & Trust Boundaries | Non-root execution & strict input bounds | `USER appuser` in [Dockerfile](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/Dockerfile); body size cap & schema validation in [src/server.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/server.js) |
-| **0006** Caching Patterns | Cache-aside with TTL + jitter & post-commit invalidation | `GET /inventory/:sku` (`30 + rand(0,6)s` TTL) & `redis.del(...)` on order commit in [src/server.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/server.js) |
-| **0007** PostgreSQL Internals | B-tree / partial indexes & bounded connection pooling | `idx_outbox_pending_next_run` (`WHERE status = 'PENDING'`) in [db/migrations/0001_init.sql](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/db/migrations/0001_init.sql); `PG_POOL_MAX` in [src/db.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/db.js) |
-| **0008** ACID & Optimistic Locking | Single TX boundary, `version` check & `CHECK (available >= 0)` | Optimistic update loop & advisory key lock in [src/server.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/server.js) and [src/domain.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/domain.js) |
+| **0001** Request Lifecycle | Keep-alive timeout > proxy timeout (avoid 502 race) | `server.keepAliveTimeout = 65000`, `server.headersTimeout = 66000` in [src/server.js](./src/server.js) |
+| **0002** CIDR, Routing & Ports | Explicit service ports & container bridge isolation | Service DNS (`postgres`, `redis`) & port bindings in [docker-compose.yml](./docker-compose.yml) |
+| **0003** Linux Processes & Signals | Graceful `SIGTERM` socket draining inside stop grace window | `SIGTERM`/`SIGINT` handlers in [src/server.js](./src/server.js) and [src/worker.js](./src/worker.js); `stop_grace_period: 30s` |
+| **0004** API Design | Deterministic status codes (`201`, `400`, `404`, `409`, `422`, `503`) | Request validation & JSON error contracts in [src/server.js](./src/server.js) |
+| **0005** Auth & Trust Boundaries | Non-root execution & strict input bounds | `USER appuser` in [Dockerfile](./Dockerfile); body size cap & schema validation in [src/server.js](./src/server.js) |
+| **0006** Caching Patterns | Cache-aside with TTL + jitter & post-commit invalidation | `GET /inventory/:sku` (`30 + rand(0,6)s` TTL) & `redis.del(...)` on order commit in [src/server.js](./src/server.js) |
+| **0007** PostgreSQL Internals | B-tree / partial indexes & bounded connection pooling | `idx_outbox_pending_next_run` (`WHERE status = 'PENDING'`) in [db/migrations/0001_init.sql](./db/migrations/0001_init.sql); `PG_POOL_MAX` in [src/db.js](./src/db.js) |
+| **0008** ACID & Optimistic Locking | Single TX boundary, `version` check & `CHECK (available >= 0)` | Optimistic update loop & advisory key lock in [src/server.js](./src/server.js) and [src/domain.js](./src/domain.js) |
 | **0009** SQL vs NoSQL Modeling | Relational ACID core + Redis KV ephemeral cache | Normalized relational tables in Postgres; key-value TTL cache in Redis |
-| **0010** Timeouts, Backoff & Jitter | Full-jitter exponential backoff & bounded DB/HTTP timeouts | `computeBackoffWithJitterMs` in [src/domain.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/domain.js); `requestTimeout` & `connectionTimeoutMillis` |
-| **0011** Queues, Outbox & DLQ | Transactional Outbox, `SKIP LOCKED`, `processed_events`, DLQ | `outbox_events` + `processed_events` in [src/worker.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/worker.js) |
-| **0012** Docker Multi-Stage & Health | Multi-stage Alpine, non-root `USER`, `/healthz` vs `/readyz` | [Dockerfile](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/Dockerfile) and [docker-compose.yml](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/docker-compose.yml) |
-| **0013** Observability | Structured JSON logs & W3C `traceparent` / `traceId` propagation | `parseOrCreateTraceContext` in [src/domain.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/domain.js); [src/logger.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/src/logger.js) |
-| **0014** Testing & ADRs | Zero-DB invariant suite & Architecture Decision Record | [tests/verify-invariants.js](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/tests/verify-invariants.js) & [docs/adr/0001-transactional-outbox-and-idempotency.md](file:///Users/tl/Documents/Learns/AWS/projects/capstone-1-order-backend/docs/adr/0001-transactional-outbox-and-idempotency.md) |
+| **0010** Timeouts, Backoff & Jitter | Full-jitter exponential backoff & bounded DB/HTTP timeouts | `computeBackoffWithJitterMs` in [src/domain.js](./src/domain.js); `requestTimeout` & `connectionTimeoutMillis` |
+| **0011** Queues, Outbox & DLQ | Transactional Outbox, `SKIP LOCKED`, `processed_events`, DLQ | `outbox_events` + `processed_events` in [src/worker.js](./src/worker.js) |
+| **0012** Docker Multi-Stage & Health | Multi-stage Alpine, non-root `USER`, `/healthz` vs `/readyz` | [Dockerfile](./Dockerfile) and [docker-compose.yml](./docker-compose.yml) |
+| **0013** Observability | Structured JSON logs & W3C `traceparent` / `traceId` propagation | `parseOrCreateTraceContext` in [src/domain.js](./src/domain.js); [src/logger.js](./src/logger.js) |
+| **0014** Testing & ADRs | Zero-DB invariant suite & Architecture Decision Record | [tests/verify-invariants.js](./tests/verify-invariants.js) & [docs/adr/0001-transactional-outbox-and-idempotency.md](./docs/adr/0001-transactional-outbox-and-idempotency.md) |
 | **0015** Part 1 Capstone Synthesis | End-to-end invariant conservation from HTTP to Ledger | Complete runnable stack & `verifyOrderPipeline` reference verifier |

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Capstone 02 — PulseQueue: Rate-Limited Concurrent Task Scheduler + Live Android Client</title>
+  <title>Project 2 — PulseQueue: Rate-Limited Concurrent Task Scheduler + Live Android Client</title>
   <link rel="stylesheet" href="../assets/concurrency-theme.css" />
   <style>
     .arch-diagram {
@@ -96,7 +96,7 @@
     <div class="topbar-inner">
       <div class="top-left">
         <a class="back-link" href="../master_plan.html">← Master Plan Legend</a>
-        <strong style="font-size: 0.95rem;">Capstone 02 · Full-Stack Distributed Concurrency</strong>
+        <strong style="font-size: 0.95rem;">Project 2 · PulseQueue</strong>
       </div>
       <div class="status-pills">
         <a class="pill" href="../reference/coroutines-flow-patterns.html">Flow Patterns</a>
@@ -109,11 +109,14 @@
 
   <main class="container">
     <section class="hero">
-      <div class="eyebrow">Capstone 02 · Full-Stack Systems · JVM Backend + Android Client</div>
+      <div class="eyebrow">Project 2 · Mid-Level Backend · With a Senior Extension</div>
       <h1>PulseQueue: Rate-Limited Concurrent Task Scheduler + Live Android Client</h1>
       <p class="hero-sub">
         End-to-end JVM backend &amp; Android client concurrency system: Token-Bucket gateway backpressure, priority worker pool with leases &amp; fencing tokens, graceful shutdown draining, and Android reconciliation.
       </p>
+      <div class="callout tip">
+        <strong>Two levels in one project.</strong> For the <strong>mid level</strong>, build milestones 1, 2, 4 and 5, with one server and no fencing. For the <strong>senior extension</strong>, come back after <a href="0018-distributed-locks-fencing-crdts.html">Lesson 18</a> and do Lab 2.2, milestone 3 and milestone 6. The page shows the full senior design, so do not worry about parts that mention fencing tokens yet.
+      </div>
       <div class="toc-row">
         <a class="toc-chip" href="#architecture">1. Architecture &amp; Invariants</a>
         <a class="toc-chip" href="#simulator">2. Interactive Chaos Simulator</a>
@@ -139,7 +142,8 @@ JVM API Gateway (Token-Bucket Rate Limiter -> HTTP 429 + Circuit Breaker)
    │
    ▼
 PulseQueue Scheduler (Bounded Priority Queue + Worker Pool + Leases)
-   └──► Durable Job Store (Fencing Token CAS + Dead-Letter Queue)</pre>
+   └──► Durable Job Store (Fencing Token CAS + Dead-Letter Queue)
+        (the blueprint below keeps this in memory; you must back it with Postgres)</pre>
 
       <h3 style="margin-top: 24px;">Exact Concurrency Invariants</h3>
       <div class="table-wrap">
@@ -160,7 +164,7 @@ PulseQueue Scheduler (Bounded Priority Queue + Worker Pool + Leases)
             <tr>
               <td><strong>I2 · Idempotent Enqueue</strong></td>
               <td>Client-generated <code>Idempotency-Key</code> checked atomically before token/queue consumption</td>
-              <td>Network drops or retry storms for an already-admitted key return HTTP <code>200</code> with the existing <code>jobId</code> and zero duplicate executions.</td>
+              <td>Network drops or retry storms for an already-admitted key return HTTP <code>200</code> with the existing <code>jobId</code> and never enqueue a second job.</td>
             </tr>
             <tr>
               <td><strong>I3 · Monotonic Fencing Token CAS</strong></td>
@@ -210,18 +214,19 @@ PulseQueue Scheduler (Bounded Priority Queue + Worker Pool + Leases)
             <tr>
               <td><strong>Worker GC Pause Split-Brain</strong></td>
               <td>Paused Worker A wakes up and commits stale result over Worker B</td>
-              <td>Storage enforces <code>UPDATE ... WHERE last_token &lt; :token AND status != 'COMPLETED'</code>.</td>
+              <td>Storage enforces <code>UPDATE ... WHERE job_id = :id AND current_token = :token AND status = 'LEASED'</code>.</td>
             </tr>
             <tr>
               <td><strong>Virtual Thread Carrier Pinning</strong></td>
               <td><code>synchronized</code> block around JDBC call stalls all carrier threads</td>
-              <td>Replace <code>synchronized</code> with <code>ReentrantLock</code> or Kotlin <code>Mutex</code> so virtual threads unmount cleanly on I/O.</td>
+              <td>Replace <code>synchronized</code> with <code>ReentrantLock</code> or Kotlin <code>Mutex</code> so virtual threads unmount cleanly on I/O. Needed on Java 21&ndash;23 only: JDK 24+ (<a href="https://openjdk.org/jeps/491" target="_blank" rel="noopener">JEP 491</a>), including Java 25 LTS, no longer pins on <code>synchronized</code>.</td>
             </tr>
           </tbody>
         </table>
       </div>
 
-      <h3 style="margin-top: 26px;">2027 Senior Resume Benchmark Targets</h3>
+      <h3 style="margin-top: 26px;">Example Targets to Test Against</h3>
+      <p>These are goals to aim for, not results. Nothing on this page has measured them. Set your own after a first load test.</p>
       <div class="metric-grid">
         <div class="metric-card">
           <div class="metric-val">p99 &le; 12 ms</div>
@@ -229,7 +234,7 @@ PulseQueue Scheduler (Bounded Priority Queue + Worker Pool + Leases)
         </div>
         <div class="metric-card">
           <div class="metric-val">0 Duplicates</div>
-          <div class="metric-label">Terminal commit corruption or double-execution across 1,000 injected worker kills, GC stalls, and network drops.</div>
+          <div class="metric-label">Duplicate terminal <em>commits</em> (a job may still <em>run</em> twice, so side effects need their own idempotency key) across 1,000 injected worker kills, GC stalls, and network drops.</div>
         </div>
         <div class="metric-card">
           <div class="metric-val">&lt; 512 MB Heap</div>
@@ -387,37 +392,32 @@ class GatewayRateLimiter(
         idempotencyKey: String,
         currentQueueDepth: Int,
         enqueue: suspend () -&gt; String
-    ): AdmissionResult {
-        idempotencyIndex[idempotencyKey]?.let { existing -&gt;
-            return AdmissionResult.Accepted(existing, deduplicated = true)
+    ): AdmissionResult = mutex.withLock {
+        // Dedup check, token deduction and enqueue are ONE critical section, so two
+        // concurrent requests with the same key can never both enqueue.
+        idempotencyIndex[idempotencyKey]?.let { return@withLock AdmissionResult.Accepted(it, deduplicated = true) }
+
+        val now = nanoClock()
+        val elapsedSec = (now - lastRefillNanos).coerceAtLeast(0L) / 1_000_000_000.0
+        tokens = min(capacity, tokens + elapsedSec * refillPerSecond)
+        lastRefillNanos = now
+        if (tokens &lt; 1.0) {
+            val waitMs = ceil(((1.0 - tokens) / refillPerSecond) * 1000.0).toLong().coerceAtLeast(10L)
+            return@withLock AdmissionResult.Rejected(429, "RATE_LIMITED", waitMs)
         }
+        if (currentQueueDepth &gt;= maxQueueDepth) {
+            return@withLock AdmissionResult.Rejected(429, "QUEUE_FULL", retryAfterMs = 100L)
+        }
+        // Checked last and serialized by the lock, so HALF_OPEN admits one probe at a time.
         if (!breaker.allowRequest()) {
-            return AdmissionResult.Rejected(503, "CIRCUIT_OPEN", retryAfterMs = 1_000L)
+            return@withLock AdmissionResult.Rejected(503, "CIRCUIT_OPEN", retryAfterMs = 1_000L)
         }
-        val permitted = mutex.withLock {
-            idempotencyIndex[idempotencyKey]?.let { return@admit AdmissionResult.Accepted(it, true) }
-            val now = nanoClock()
-            val elapsedSec = ((now - lastRefillNanos).coerceAtLeast(0L)) / 1_000_000_000.0
-            tokens = min(capacity, tokens + elapsedSec * refillPerSecond)
-            lastRefillNanos = now
-
-            if (tokens &lt; 1.0) {
-                val waitMs = ceil(((1.0 - tokens) / refillPerSecond) * 1000.0).toLong().coerceAtLeast(10L)
-                return@withLock AdmissionResult.Rejected(429, "RATE_LIMITED", waitMs)
-            }
-            if (currentQueueDepth &gt;= maxQueueDepth) {
-                return@withLock AdmissionResult.Rejected(429, "QUEUE_FULL", retryAfterMs = 100L)
-            }
-            tokens -= 1.0
-            null
-        }
-        if (permitted != null) return permitted
-
-        return try {
+        tokens -= 1.0
+        try {
             val jobId = enqueue()
-            val raced = idempotencyIndex.putIfAbsent(idempotencyKey, jobId)
+            idempotencyIndex[idempotencyKey] = jobId
             breaker.recordSuccess()
-            AdmissionResult.Accepted(raced ?: jobId, deduplicated = raced != null)
+            AdmissionResult.Accepted(jobId, deduplicated = false)
         } catch (t: Throwable) {
             breaker.recordFailure()
             throw t
@@ -567,7 +567,7 @@ class WorkerPool(
     private val drainDeadlineMs: Long = 5_000L,
     private val executeJob: suspend (LeaseGrant) -&gt; String
 ) {
-    // JEP 444 Virtual Threads keep blocking JDBC/HTTP calls non-pinning when ReentrantLock/Mutex is used.
+    // Blocking JDBC/HTTP calls unmount the virtual thread. On Java 21-23 avoid synchronized around them (fixed by JEP 491 in JDK 24+).
     private val virtualDispatcher = Executors.newVirtualThreadPerTaskExecutor().asCoroutineDispatcher()
     private val accepting = AtomicBoolean(true)
     private val inFlight = ConcurrentHashMap.newKeySet&lt;Job&gt;()
@@ -584,8 +584,14 @@ class WorkerPool(
                         continue
                     }
                     val taskJob = launch {
-                        val output = executeJob(lease)
-                        scheduler.commitWithFence(lease.jobId, lease.fencingToken, output)
+                        try {
+                            val output = executeJob(lease)
+                            scheduler.commitWithFence(lease.jobId, lease.fencingToken, output)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (e: Exception) {
+                            // Contain it: the lease expires, then the job is retried or sent to the DLQ.
+                        }
                     }
                     inFlight.add(taskJob)
                     try {
@@ -796,7 +802,7 @@ class ChaosLoadTest {
     <!-- PART 04 -->
     <section class="section" id="labs">
       <div class="section-tag">Part 04 · 3 End-to-End Runnable Verification Labs</div>
-      <h2>Capstone Coding Lab Suite (Runs Live in Your Browser)</h2>
+      <h2>Project Labs (Runs Live in Your Browser)</h2>
       <p class="section-lead">
         Each lab isolates a core invariant of PulseQueue. Starter implementations intentionally fail adversarial tests—fix the bugs and click <strong>Run &amp; Check Tests</strong> (<code>Cmd/Ctrl + Enter</code>).
       </p>
@@ -805,7 +811,7 @@ class ChaosLoadTest {
       <article class="lab-card" id="lab-1">
         <div class="lab-header">
           <div>
-            <span class="lab-badge">CAPSTONE LAB 2.1 · GATEWAY BACKPRESSURE</span>
+            <span class="lab-badge">PROJECT LAB 2.1 · GATEWAY BACKPRESSURE</span>
             <h3 style="margin:8px 0 4px;"><code>PulseGateway</code>: Token Bucket + Bounded Queue + Idempotency</h3>
             <p style="margin:0; color:var(--text-muted); font-size:0.93rem;">
               Implement <code>PulseGateway</code> admission control returning <code>429</code> on empty bucket or full queue while deduplicating retries by <code>idempotencyKey</code>.
@@ -841,7 +847,7 @@ class ChaosLoadTest {
       <article class="lab-card" id="lab-2">
         <div class="lab-header">
           <div>
-            <span class="lab-badge">CAPSTONE LAB 2.2 · FENCED WORKER SCHEDULER</span>
+            <span class="lab-badge">LAB 2.2 · SENIOR EXTENSION · FENCED WORKER SCHEDULER</span>
             <h3 style="margin:8px 0 4px;"><code>FencedWorkerScheduler</code>: Priority Leases, Fencing Tokens &amp; DLQ</h3>
             <p style="margin:0; color:var(--text-muted); font-size:0.93rem;">
               Issue strictly monotonic fencing tokens per lease, reclaim expired leases on worker crashes, enforce storage CAS on commit, and route exhausted jobs to <code>DLQ</code>.
@@ -874,7 +880,7 @@ class ChaosLoadTest {
       <article class="lab-card" id="lab-3">
         <div class="lab-header">
           <div>
-            <span class="lab-badge">CAPSTONE LAB 2.3 · GRACEFUL DRAIN &amp; RECONCILIATION</span>
+            <span class="lab-badge">PROJECT LAB 2.3 · GRACEFUL DRAIN &amp; RECONCILIATION</span>
             <h3 style="margin:8px 0 4px;"><code>GracefulDrainManager</code>: Stop Ingress → Bounded Drain → Checkpoint &amp; Reconcile</h3>
             <p style="margin:0; color:var(--text-muted); font-size:0.93rem;">
               Coordinate server shutdown within <code>drainDeadlineMs</code>, checkpoint unfinished or queued jobs, and reconcile the Android client outbox cleanly.
@@ -916,21 +922,68 @@ class ChaosLoadTest {
       <div id="quiz-container" style="margin-top:20px;"></div>
     </section>
 
+    <section class="section" id="build-guide">
+      <div class="section-tag">Build Guide · Your Own Repository</div>
+      <h2>Build PulseQueue for Real</h2>
+      <p class="section-lead">The labs above check your understanding with small JavaScript models. They are not the project. This section is the plan for the real one, and the resume bullets below apply only once it is finished.</p>
+      <div class="card">
+        <h3 style="margin-top:0;">Setup</h3>
+        <ul class="cite-list">
+          <li>Gradle project with <code>:server</code> (Ktor or Spring Boot) and <code>:android</code>. JDK 25 toolchain.</li>
+          <li><code>docker compose</code> with PostgreSQL. Use Testcontainers for tests against the same version.</li>
+          <li>Tables: <code>jobs</code> with a unique <code>idempotency_key</code>, status, <code>current_token</code> and <code>lease_until</code>, plus <code>dead_letters</code>.</li>
+          </ul>
+      </div>
+      <h3>Milestones</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:22%;">Milestone</th><th style="width:40%;">Build</th><th>Done when</th></tr></thead>
+          <tbody>
+            <tr><td><strong>1. Submit API and worker</strong></td><td>One worker loop that claims jobs with <code>FOR UPDATE SKIP LOCKED</code> (Lesson 41). <code>POST /jobs</code> with an <code>Idempotency-Key</code>. The unique constraint in Postgres decides duplicates.</td><td>100 concurrent posts with the same key create one job.</td></tr>
+            <tr><td><strong>2. Overload</strong></td><td>Token bucket, a bounded backlog, and 429 or 503 with <code>Retry-After</code>.</td><td>A burst is rejected quickly and the backlog never exceeds its limit.</td></tr>
+            <tr><td><strong>3. Workers and leases</strong><br/><em>Senior extension</em></td><td>Claim with <code>FOR UPDATE SKIP LOCKED</code>. Issue a rising token per claim, renew the lease while working, and commit only if the token still matches.</td><td>A paused worker's late commit updates zero rows.</td></tr>
+            <tr><td><strong>4. Failure handling</strong></td><td>Retries with backoff, then a dead-letter table. A failing job must never stop its worker.</td><td>One poison job among 1,000 good ones: 1,000 complete and 1 is dead-lettered.</td></tr>
+            <tr><td><strong>5. Shutdown</strong></td><td>On <code>SIGTERM</code>: stop claiming, finish what is running, release the rest.</td><td><code>docker stop</code> under load loses no jobs.</td></tr>
+            <tr><td><strong>6. Android client</strong><br/><em>Senior extension</em></td><td>Room outbox, retry with jitter, and live status over SSE or WebSocket exposed as a <code>Flow</code>.</td><td>Server restart during use: the UI reconnects and catches up.</td></tr>
+            </tbody>
+        </table>
+      </div>
+      <div class="two-col" style="margin-top:18px;">
+        <div class="card">
+          <h3 style="margin-top:0;">Acceptance tests</h3>
+          <ul class="cite-list">
+          <li>Kill a worker container at random during a run. Every accepted job reaches a final state.</li>
+          <li>Freeze a worker with <code>docker pause</code> past its lease, then resume it. Its commit is rejected.</li>
+          <li>Double-tap submit on the phone while offline. One job is created.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0;">Measure before you claim</h3>
+          <ul class="cite-list">
+          <li>Load test with <a href="https://grafana.com/docs/k6/latest/" target="_blank" rel="noopener">k6</a>: accepted requests per second, p50, p99 and rejection rate, reported together.</li>
+          <li>Number of worker kills and pauses, and duplicate commits seen.</li>
+          <li>Fencing prevents duplicate <em>commits</em>, not duplicate <em>runs</em>. Say it that way.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="callout mentor"><strong>Stuck on a milestone?</strong> Ask your AI teacher to review that one milestone in your repo. Write the code yourself first: defending it in an interview depends on it.</div>
+    </section>
+
     <!-- PART 06 -->
     <section class="section" id="takeaways">
       <div class="section-tag">Part 06 · Resume Bullets, Primary Sources &amp; Teacher Check-In</div>
       <h2>2027 Senior Resume Impact, Primary Sources &amp; Review</h2>
 
       <div class="card">
-        <h3 style="margin-top:0;">Ready-to-Use 2027 Senior Resume Bullets</h3>
+        <h3 style="margin-top:0;">Resume Bullet Templates (use only after you build the project and measure your own numbers)</h3>
         <div class="resume-box">
-          • Architected <strong>PulseQueue</strong>, an end-to-end JVM + Android concurrent task scheduler pairing a Token-Bucket / Circuit-Breaker API gateway with Java 21 Virtual Thread workers, holding <code>p99 &le; 12ms</code> at 5k req/s while shedding 10&times; traffic spikes cleanly via HTTP <code>429</code>.
+          • Built <strong>PulseQueue</strong> ([repo link]), a Ktor + Postgres job scheduler with a token-bucket gateway and an Android client; [measured p99] at [measured req/s] on [hardware], shedding overload with HTTP <code>429</code>.
         </div>
         <div class="resume-box">
-          • Eliminated duplicate terminal commits across 1,000+ injected worker crashes and stop-the-world GC pauses by combining TTL-bounded worker leases, monotonic fencing tokens, storage-layer Compare-And-Set, and bounded Dead-Letter Queue routing.
+          • Prevented duplicate terminal commits across [N] scripted worker kills and pauses using TTL leases, fencing tokens checked in SQL, and a Dead-Letter Queue.
         </div>
         <div class="resume-box" style="margin-bottom:0;">
-          • Built an offline-first Android reconciliation client using a durable Room Outbox, Exponential Backoff with Full Jitter, <code>Idempotency-Key</code> deduplication, and <code>SharedFlow</code> live status streams—maintaining 120fps Compose rendering during server restarts and graceful drains.
+          • Built its offline-first Android client: Room outbox, full-jitter retries with <code>Idempotency-Key</code>, and live job status over [SSE/WebSocket] exposed as a Flow.
         </div>
       </div>
 
@@ -938,7 +991,7 @@ class ChaosLoadTest {
         <h3 style="margin-top:0;">Primary Sources &amp; Cross-References</h3>
         <ul class="cite-list">
           <li><a href="https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html" target="_blank" rel="noopener">Martin Kleppmann: "How to do distributed locking"</a> — Why lease timeouts alone fail under GC pauses and why monotonic fencing tokens verified by storage CAS are mandatory.</li>
-          <li><a href="https://openjdk.org/jeps/444" target="_blank" rel="noopener">OpenJDK JEP 444: Virtual Threads</a> — Carrier thread unmounting on blocking I/O and why replacing <code>synchronized</code> with <code>ReentrantLock</code> prevents tail-latency pinning.</li>
+          <li><a href="https://openjdk.org/jeps/444" target="_blank" rel="noopener">OpenJDK JEP 444: Virtual Threads</a> — Carrier thread unmounting on blocking I/O and why <code>synchronized</code> pinned carriers on Java 21&ndash;23 (removed in JDK 24 by <a href="https://openjdk.org/jeps/491" target="_blank" rel="noopener">JEP 491</a>).</li>
           <li><a href="https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/" target="_blank" rel="noopener">AWS Builders' Library: Timeouts, Retries, and Backoff with Jitter</a> — Mathematical proof that Full Jitter collapses synchronized retry storms.</li>
           <li><a href="../reference/coroutines-flow-patterns.html">Reference: Coroutines &amp; Flow Patterns</a> and <a href="../reference/concurrency-cheat-sheet.html">Core Concurrency Cheat Sheet</a>.</li>
         </ul>
@@ -949,9 +1002,9 @@ class ChaosLoadTest {
       </div>
 
       <div class="footer-nav">
-        <a class="btn" href="0019-capstone-syncforge-android.html">← Capstone 01: SyncForge</a>
-        <a class="btn" href="../master_plan.html">Master Plan</a>
-        <a class="btn primary" href="../master_plan.html">Master Plan Legend →</a>
+        <a class="btn" href="0043-on-the-job-backend-tickets.html">← On the Job: Backend Tickets</a>
+        <a class="btn" href="../master_plan.html">Master Plan (step 33 of 53)</a>
+        <a class="btn primary" href="0002-cpu-caches-memory-visibility-jmm.html">Next: Lesson 02: Memory Model →</a>
       </div>
     </section>
   </main>
@@ -999,7 +1052,7 @@ class ChaosLoadTest {
           {
             c: { cls: 'io', txt: 'SYNCED UI' }, g: { cls: 'io', txt: 'PUSH EVENT' }, s: { cls: 'io', txt: 'DURABLE' },
             gw: '10/10 · Q:0/4', lease: 'Idle', store: 'COMPLETED (t=1)', client: 'SYNCED (0 left)',
-            type: 'good', msg: 'Gateway pushes completion over SharedFlow; Android marks outbox row SYNCED off Main thread at 120fps.'
+            type: 'good', msg: 'Gateway pushes completion over SSE/WebSocket and the client republishes it as a SharedFlow (in-process only); Android marks outbox row SYNCED off Main thread at 120fps.'
           }
         ],
         verdict: { cls: 'callout tip', html: '<strong>Normal Flow Complete:</strong> 1 token consumed, 1 monotonic lease (#1) issued, CAS committed once, Android reconciled cleanly.' }
@@ -1329,10 +1382,11 @@ class ChaosLoadTest {
   }
 }`,
         kotlinEquivalent: `suspend fun admit(req: SubmitRequest): AdmissionResult {
-    idempotencyIndex[req.idempotencyKey]?.let {
-        return AdmissionResult.Accepted(it, deduplicated = true)
-    }
     return mutex.withLock {
+        // Inside the lock: a check outside it lets two concurrent retries both enqueue
+        idempotencyIndex[req.idempotencyKey]?.let {
+            return@withLock AdmissionResult.Accepted(it, deduplicated = true)
+        }
         refillTokens()
         when {
             tokens < 1.0 -> AdmissionResult.Rejected(429, "RATE_LIMITED", retryAfterMs())
@@ -1358,7 +1412,10 @@ class ChaosLoadTest {
               assertEq(r2.status, 202);
               assertEq(r3.status, 429);
               assertEq(r3.reason, 'RATE_LIMITED');
-              assertEq(r3.retryAfterMs > 0, true, 'Expected positive retryAfterMs');
+              assertEq(r3.retryAfterMs, 500, 'One token at 2 per second takes 500ms');
+              gw.advanceTime(500);
+              const again = gw.submit({ idempotencyKey: 'k3', priority: 1, payload: 'c' });
+              assertEq(again.status, 202, 'A rejected request must not be remembered as done');
             }
           },
           {
@@ -1387,6 +1444,9 @@ class ChaosLoadTest {
               assertEq(full.reason, 'QUEUE_FULL');
               const first = gw.drainOne();
               assertEq(first.idempotencyKey, 'high');
+              const fifo = new Gateway({ capacity: 10, refillPerSec: 10, maxQueueSize: 5 });
+              ['first', 'second'].forEach((k) => fifo.submit({ idempotencyKey: k, priority: 3, payload: k }));
+              assertEq(fifo.drainOne().idempotencyKey, 'first', 'Equal priority must stay first-in, first-out');
               assertEq(gw.submit({ idempotencyKey: 'after-drain', priority: 5, payload: 'ok' }).status, 202);
             }
           },
@@ -1909,7 +1969,7 @@ class ChaosLoadTest {
         ],
         correct: 0,
         why: [
-          'CORRECT (A): In Java 21 (JEP 444), blocking I/O inside a synchronized monitor pins the virtual thread to its OS carrier thread, starving the ForkJoinPool.',
+          'CORRECT (A): In Java 21 (JEP 444), blocking I/O inside a synchronized monitor pins the virtual thread to its OS carrier thread, starving the ForkJoinPool. JDK 24+ (JEP 491) removed this cause, so on Java 25 look elsewhere first, such as the DB pool.',
           'WRONG (B): It is the exact opposite—ReentrantLock or Mutex allows unmounting, whereas synchronized pins carriers in Java 21.',
           'WRONG (C): Averages at 50% load mask queueing cliffs and coordinated omission; tail latency (p99/p99.9) must be measured under saturation.',
           'WRONG (D): Dispatchers.Main is an Android UI-thread dispatcher and does not exist on headless JVM backend services.'

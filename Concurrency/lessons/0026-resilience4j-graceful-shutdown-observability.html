@@ -103,7 +103,7 @@
         High-concurrency Spring Boot systems fail in three predictable places: cascading retries into a dying dependency, killing active Virtual Threads during Kubernetes deploys, and losing <code>MDC</code> trace IDs across async hops.
         Follow <a href="https://resilience4j.readme.io/docs" target="_blank" rel="noopener">Resilience4j Official Documentation</a>,
         <a href="https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html" target="_blank" rel="noopener">Spring Boot Graceful Shutdown</a>, and
-        <a href="https://micrometer.io/docs/contextPropagation" target="_blank" rel="noopener">Micrometer Context Propagation</a>.
+        <a href="https://docs.micrometer.io/context-propagation/reference/" target="_blank" rel="noopener">Micrometer Context Propagation</a>.
       </p>
 
       <div class="two-col">
@@ -111,7 +111,7 @@
           <h3 style="margin-top:0; color:var(--accent);">1. Semaphore vs. ThreadPool Bulkhead</h3>
           <p style="color:var(--text-muted); margin-bottom:0;">
             <strong>SemaphoreBulkhead</strong> caps concurrent callers with a lock-free permit counter (<code>Semaphore</code>) on the <em>caller's</em> thread. With Java 21–25+ Virtual Threads, waiting or blocking inside the guarded I/O call unmounts cleanly with zero extra OS threads.<br/><br/>
-            <strong>ThreadPoolBulkhead</strong> copies calls onto a separate bounded platform-thread pool + <code>ArrayBlockingQueue</code>—built for legacy non-virtual-thread isolation or isolating CPU/JNI work, and it drops <code>ThreadLocal</code>s unless wrapped with a <code>ContextPropagatingTaskDecorator</code>.
+            <strong>ThreadPoolBulkhead</strong> copies calls onto a separate bounded platform-thread pool + <code>ArrayBlockingQueue</code>—built for legacy non-virtual-thread isolation or isolating CPU/JNI work, and it drops <code>ThreadLocal</code>s unless you configure a Resilience4j <code>ContextPropagator</code> (<code>ContextPropagatingTaskDecorator</code> is for Spring executors).
           </p>
         </div>
 
@@ -165,7 +165,7 @@
             </tr>
             <tr>
               <td><strong><code>server.shutdown=graceful</code></strong></td>
-              <td>Refuses new traffic (<code>503</code>) while draining active work</td>
+              <td>Stops accepting new connections at the network layer while draining active work</td>
               <td>Waits up to <code>timeout-per-shutdown-phase</code> (default <code>30s</code>) for Virtual Threads &amp; Kafka</td>
               <td>Without Kubernetes <code>preStop</code> sleep, <code>kube-proxy</code> sends packets after <code>SIGTERM</code></td>
             </tr>
@@ -183,7 +183,7 @@
         <strong>The Kubernetes <code>SIGTERM</code> / <code>kube-proxy</code> Race:</strong>
         Sending <code>SIGTERM</code> to a Pod and updating iptables/IPVS endpoints across cluster nodes happen <em>asynchronously</em>
         (<a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination" target="_blank" rel="noopener">Kubernetes Pod Termination</a>).
-        Without a <code>preStop</code> sleep (e.g., 5–10s), your Spring Boot app flips to <code>REFUSING_TRAFFIC</code> and rejects legitimate Service traffic with <code>503</code> before Ingress stops routing to it.
+        Without a <code>preStop</code> sleep (e.g., 5–10s), your Spring Boot app flips to <code>REFUSING_TRAFFIC</code> and refuses connections from legitimate Service traffic before Ingress stops routing to it.
       </div>
     </section>
 
@@ -303,6 +303,8 @@ resilience4j:
       ledgerClient:
         slidingWindowSize: 20
         failureRateThreshold: 50
+        ignoreExceptions:            # Local saturation is not a downstream failure
+          - io.github.resilience4j.bulkhead.BulkheadFullException
   ratelimiter:
     rateLimiterAspectOrder: 3
   bulkhead:                        # SemaphoreBulkhead (Virtual Thread friendly!)
@@ -331,7 +333,7 @@ terminationGracePeriodSeconds: 30</pre>
           </div>
           <div>
             <div class="compare-head"><span class="tag-good">✓ SENIOR PATTERN: Coordinated Drain Window &amp; preStop</span></div>
-<pre># application.yml (Spring Boot 3.4+)
+<pre># application.yml (Spring Boot 4.x)
 server:
   shutdown: graceful
 spring:
@@ -340,7 +342,8 @@ spring:
   kafka:
     listener:
       ack-mode: record
-      shutdown-timeout: 25000        # Finish current poll batch before closing consumer
+      # No Boot property for the drain timeout (default 10s). Set it in Java:
+      # factory.getContainerProperties().setShutdownTimeout(25_000);
 management:
   endpoint:
     health:
@@ -352,7 +355,7 @@ lifecycle:
   preStop:
     exec:
       command: ["sh", "-c", "sleep 5"]
-terminationGracePeriodSeconds: 45  # Must exceed preStop (5s) + shutdown-phase (30s)</pre>
+terminationGracePeriodSeconds: 70  # preStop (5s) + 30s for EACH phase (Kafka, then web)</pre>
           </div>
         </div>
       </div>
@@ -385,10 +388,10 @@ private final ContextSnapshotFactory snapshots = ContextSnapshotFactory.builder(
 
 public CompletableFuture&lt;Receipt&gt; processOrder(Order order, ExecutorService vtExecutor) {
     ContextSnapshot snapshot = snapshots.captureAll();
-    return CompletableFuture.supplyAsync(snapshot.wrap(() -&gt; {
+    return CompletableFuture.supplyAsync(() -&gt; {
         log.info("Processing trace={} tenant={}", MDC.get("traceId"), MDC.get("tenantId"));
         return ledgerClient.charge(order);
-    }), vtExecutor);
+    }, snapshot.wrapExecutor(vtExecutor));
 }</pre>
           </div>
         </div>
@@ -440,6 +443,7 @@ public CompletableFuture&lt;Receipt&gt; processOrder(Order order, ExecutorServic
           <span class="lab-status" id="status-lab-2">Not Run</span>
         </div>
         <div class="callout" style="font-size:0.89rem;">
+          <strong>Model note:</strong> this lab builds a gate inside the app, so it can answer 503. Tomcat's own graceful shutdown refuses the connection instead.<br/>
           • <code>handleRequest(taskFn)</code>: if <code>!this.acceptingTraffic</code>, increment <code>this.rejected503</code> and return <code>{ status: 503, error: 'Service Unavailable' }</code>. Otherwise track an active <code>token = { cancelled: false }</code> in <code>this.inFlight</code>, await <code>taskFn(token)</code>, return <code>{ status: 504, error: 'Shutdown Timeout' }</code> if <code>token.cancelled</code> else increment <code>this.completed</code> and return <code>{ status: 200, value }</code>. Always delete <code>token</code> from <code>inFlight</code> in <code>finally</code> and notify drain waiters if <code>inFlight.size === 0</code>.<br/>
           • <code>beginShutdown()</code>: flip <code>acceptingTraffic = false</code> and <code>readinessState = 'REFUSING_TRAFFIC'</code>. If <code>inFlight.size === 0</code>, return <code>{ outcome: 'DRAINED_CLEANLY', remaining: 0 }</code>. Otherwise wait until drained OR <code>gracefulTimeoutMs</code> expires (marking remaining tokens <code>cancelled = true</code>, incrementing <code>this.timedOut</code>, clearing <code>inFlight</code>, and returning <code>{ outcome: 'TIMEOUT_FORCED', remaining }</code>).
         </div>
@@ -517,9 +521,9 @@ public CompletableFuture&lt;Receipt&gt; processOrder(Order order, ExecutorServic
       </div>
 
       <div class="footer-nav">
-        <a class="btn" href="0025-spring-events-outbox-kafka-consumers.html">← Prev: Lesson 25</a>
-        <a class="btn" href="../master_plan.html">Master Plan Legend</a>
-        <a class="btn primary" href="0027-capstone-ledgerflow-springboot.html">Capstone 03: LedgerFlow →</a>
+        <a class="btn" href="0025-spring-events-outbox-kafka-consumers.html">← Lesson 25: Outbox &amp; Kafka</a>
+        <a class="btn" href="../master_plan.html">Master Plan (step 46 of 53)</a>
+        <a class="btn primary" href="0027-capstone-ledgerflow-springboot.html">Next: Project 4: LedgerFlow →</a>
       </div>
     </section>
   </main>
@@ -560,12 +564,12 @@ public CompletableFuture&lt;Receipt&gt; processOrder(Order order, ExecutorServic
             readiness: { cls: 'down', text: 'DOWN (503 PROBE)' },
             pod: { cls: 'warn', text: 'SIGTERM DRAIN' },
             vt: { cls: 'warn', text: '2 VTs draining' },
-            cb: { cls: 'warn', text: 'NEW REQ -> 503' },
-            gate: { cls: 'sw', txt: 'NEW -> 503' },
+            cb: { cls: 'warn', text: 'NEW REQ REFUSED' },
+            gate: { cls: 'sw', txt: 'NEW REFUSED' },
             worker: { cls: 'tb', txt: 'DRAINING 2 VTs' },
             io: { cls: 'io', txt: 'KAFKA COMMIT' },
             ok: 15, r503: 1, err: 0, type: 'warn',
-            msg: 'SIGTERM reaches Spring Boot: server.shutdown=graceful returns 503 to any straggler, while VT-2/VT-3 and Kafka commit finish.'
+            msg: 'SIGTERM reaches Spring Boot: Tomcat refuses new connections from any straggler, while VT-2/VT-3 and Kafka commit finish.'
           },
           {
             readiness: { cls: 'down', text: 'DOWN (DRAINED)' },
@@ -969,7 +973,7 @@ Supplier<Receipt> decorated = Decorators.ofSupplier(() -> paymentGateway.charge(
           {
             name: 'SemaphoreBulkhead caps concurrency at maxConcurrent=2 and releases permits in finally',
             run: async () => {
-              const chain = new ChainCls({ maxConcurrent: 2, failureThreshold: 10, maxAttempts: 1 });
+              const chain = new ChainCls({ maxConcurrent: 2, failureThreshold: 2, maxAttempts: 1 });
               const outcomes = await Promise.allSettled([
                 chain.execute(async () => { await new Promise((r) => setTimeout(r, 25)); return 1; }),
                 chain.execute(async () => { await new Promise((r) => setTimeout(r, 25)); throw new Error('err'); }),
@@ -980,6 +984,7 @@ Supplier<Receipt> decorated = Decorators.ofSupplier(() -> paymentGateway.charge(
               assertEq(chain.metrics.bulkheadRejected, 2);
               assertEq(outcomes[2].reason.name, 'BulkheadFullException');
               assertEq(outcomes[3].reason.name, 'BulkheadFullException');
+              assertEq(chain.circuitState, 'CLOSED', 'BulkheadFullException must not trip the breaker');
               assertEq(chain.activeBulkhead, 0, 'Permits must return to 0 after errors and completions');
             }
           }
@@ -1094,7 +1099,7 @@ Supplier<Receipt> decorated = Decorators.ofSupplier(() -> paymentGateway.charge(
     });
   }
 }`,
-        kotlinEquivalent: `# application.yml + SmartLifecycle Drain Pattern (Spring Boot 3.4+)
+        kotlinEquivalent: `# application.yml + SmartLifecycle Drain Pattern (Spring Boot 4.x)
 server:
   shutdown: graceful
 spring:
@@ -1103,8 +1108,8 @@ spring:
 
 // Spring AvailabilityChangeEvent updates /actuator/health/readiness automatically:
 AvailabilityChangeEvent.publish(ctx, ReadinessState.REFUSING_TRAFFIC);
-// WebServerGracefulShutdownLifecycle drains active Virtual Threads up to 30s,
-// then KafkaMessageListenerContainer stops cleanly before HikariDataSource closes.`,
+// Kafka listener containers stop first (higher phase), then
+// WebServerGracefulShutdownLifecycle drains HTTP, then HikariDataSource closes.`,
         tests: async (ServerCls) => runTestCases([
           {
             name: 'Rejects new requests with 503 and flips readinessState to REFUSING_TRAFFIC on beginShutdown()',
@@ -1256,7 +1261,7 @@ AvailabilityChangeEvent.publish(ctx, ReadinessState.REFUSING_TRAFFIC);
     return (...args) => this.withSnapshot(snapshot, () => fn(...args));
   }
 }`,
-        kotlinEquivalent: `// Micrometer Context Propagation + TaskDecorator (Spring Boot 3.4+)
+        kotlinEquivalent: `// Micrometer Context Propagation + TaskDecorator (Spring Boot 4.x)
 @Bean
 TaskDecorator contextPropagatingTaskDecorator() {
     ContextSnapshotFactory factory = ContextSnapshotFactory.builder().build();
@@ -1369,7 +1374,7 @@ ContextRegistry.getInstance().registerThreadLocalAccessor(
         ]
       },
       {
-        stem: '2. Your Spring Boot 3.4+ service runs on Java 24 Virtual Threads. Why choose Resilience4j SemaphoreBulkhead over ThreadPoolBulkhead for downstream HTTP isolation?',
+        stem: '2. Your Spring Boot 4 service runs on Java 24 Virtual Threads. Why choose Resilience4j SemaphoreBulkhead over ThreadPoolBulkhead for downstream HTTP isolation?',
         options: [
           'ThreadPoolBulkhead creates a fixed platform thread pool, defeating lightweight Virtual Thread scaling.',
           'SemaphoreBulkhead spawns dedicated OS threads per caller, bypassing Tomcat request queue limits.',
@@ -1396,7 +1401,7 @@ ContextRegistry.getInstance().registerThreadLocalAccessor(
         correct: 1,
         why: [
           'WRONG (A): Immediate abrupt termination happens under server.shutdown=immediate, not graceful.',
-          'CORRECT (B): Spring transitions ReadinessState to REFUSING_TRAFFIC (503 for new arrivals) and waits up to 30s per SmartLifecycle phase for active HTTP Virtual Threads and Kafka listeners to finish before closing HikariCP.',
+          'CORRECT (B): Spring stops accepting new requests at the network layer and waits up to 30s per SmartLifecycle phase for active HTTP Virtual Threads and Kafka listeners to finish before closing HikariCP.',
           'WRONG (C): HikariCP shuts down in a later lifecycle phase after web servers and message listeners finish draining.',
           'WRONG (D): Shutdown waits only up to timeout-per-shutdown-phase for currently running tasks, not future cron schedules.'
         ]

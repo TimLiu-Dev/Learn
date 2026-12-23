@@ -52,14 +52,18 @@ function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let totalBytes = 0;
+    let rejected = false;
 
     req.on("data", (chunk) => {
+      if (rejected) {
+        return; // Drain and discard, so the client can still read our 413
+      }
       totalBytes += chunk.length;
       if (totalBytes > MAX_BODY_BYTES) {
+        rejected = true;
         const err = new Error("Request body too large");
         err.statusCode = 413;
         err.code = "PAYLOAD_TOO_LARGE";
-        req.destroy(err);
         reject(err);
         return;
       }
@@ -220,7 +224,7 @@ async function handleCreateOrder(req, res, traceCtx) {
       res,
       err.statusCode || 400,
       { error: err.code || "INVALID_JSON", message: err.message, traceId: traceCtx.traceId },
-      baseHeaders
+      err.statusCode === 413 ? Object.assign({ connection: "close" }, baseHeaders) : baseHeaders
     );
   }
 

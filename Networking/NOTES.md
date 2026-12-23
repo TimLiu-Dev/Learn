@@ -1,7 +1,7 @@
 # Learning Notes & Conventions
 
 ## Learner preferences (confirmed 2026-12-19)
-- **Pace:** ~3–5 hours per week. Lessons honestly state 60–90 min (Part 1) or 90–180 min (Part 2), not "~25 min".
+- **Pace:** ~3–5 hours per week. Lessons honestly state 60–90 min (Part 1) or 90–180 min (Part 2), not "~25 min". A few dense Part 1 steps (30, 32, 35) honestly state ~75–100 min.
 - **Wants the course end-to-end correct and current for 2027** before and while learning. Chose the full overhaul (correctness, currency, hands-on labs, new sessions).
 - **Code examples must be real, runnable Java 25 + Kotlin**, never placeholder `println` panels.
 - **Progress has to be tracked.** Index checkboxes are stored in the browser; durable progress goes in learning records, written only on evidence of learning.
@@ -37,7 +37,12 @@
    - Each `data-why` explains *its own* option. The widget adds the verdict prefix, so authored "Correct!"/"Incorrect:" lead-ins are stripped.
    - Options have similar length and never refer to positions. Answer positions are kept balanced across the course.
 6. **Learners see "Step N"** (learner order: `scripts/lesson-order.txt` is the source of truth; `audit/lesson-order.md` is the readable table; `open-lesson.sh N` opens Step N). Filenames keep their 00NN numbers so links and localStorage keys stay stable. Cross-references use `Step N (Title)`.
-7. **Verification before shipping a lesson change:**
+7. **Warm-up vs Spaced review.**
+   - The **Warm-up** (top of the lesson) recalls 1–2 ideas from the last few steps that today builds on.
+   - The **Spaced review** (near the end, between `<!-- spaced-review:start/end -->`) asks one question each from Steps N−6, N−15 and N−35, using the `.recall` widget with a "From Step N" link.
+   - Review sessions (Steps 3, 12, 20, 35, 69, 85) and Step 94 have none.
+   - The HTML is the source of truth: edit items in place. If you change a fact in Step N, `grep -l 'href="00NN-' lessons/*.html` finds the boxes that quote it.
+8. **Verification before shipping a lesson change:**
    - `python3 scripts/validate_labs.py` (solutions pass)
    - `python3 scripts/check_starters.py | grep -v '^ok'` (starters fail; empty output = good)
    - `python3 scripts/audit_course.py` (links, hints JSON, quiz integrity)
@@ -57,3 +62,7 @@
   - After changing order or titles, run `scripts/build_nav.py` and `scripts/sync_index.py`.
   - Checks: `scripts/audit_course.py`, `scripts/validate_labs.py`, `scripts/check_starters.py`.
   - Mission restated with milestones.
+- **v4.1 (2026-12-22):**
+  - Independent second review of Part 2, with fixes (`audit/review2-*`).
+  - Spaced review added to 82 lessons (212 questions; each key point checked against a verbatim quote from its source step).
+  - Independent second review of Part 1 (`audit/review3-*`).

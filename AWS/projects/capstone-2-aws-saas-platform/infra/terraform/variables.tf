@@ -1,5 +1,5 @@
 variable "aws_region" {
-  description = "AWS region for CloudPulse bootstrap & network foundation"
+  description = "AWS region for CloudPulse bootstrap"
   type        = string
   default     = "us-east-1"
 }
@@ -15,18 +15,6 @@ variable "environment" {
   }
 }
 
-variable "vpc_cidr" {
-  description = "CIDR block for the Multi-AZ VPC"
-  type        = string
-  default     = "10.20.0.0/16"
-}
-
-variable "availability_zones" {
-  description = "Two Availability Zones for Multi-AZ high availability"
-  type        = list(string)
-  default     = ["us-east-1a", "us-east-1b"]
-}
-
 variable "github_org" {
   description = "GitHub organization or username allowed to assume the OIDC deploy role"
   type        = string
@@ -36,6 +24,17 @@ variable "github_repo" {
   description = "GitHub repository name allowed to assume the OIDC deploy role"
   type        = string
   default     = "capstone-2-aws-saas-platform"
+}
+
+# gh api repos/<org>/<repo> --jq '{owner: .owner.id, repo: .id}'
+variable "github_owner_id" {
+  description = "Numeric GitHub owner ID (part of the immutable OIDC subject)"
+  type        = string
+}
+
+variable "github_repo_id" {
+  description = "Numeric GitHub repository ID (part of the immutable OIDC subject)"
+  type        = string
 }
 
 variable "create_oidc_provider" {

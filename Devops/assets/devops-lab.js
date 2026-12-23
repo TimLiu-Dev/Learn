@@ -244,7 +244,8 @@
           if (ref.includes(":-")) continue;
           const name = ref.replace(/[\$\{\}]/g, "");
           if (!Object.prototype.hasOwnProperty.call(state.env, name)) {
-            return { stdout: "", stderr: `bash: ${name}: unbound variable`, exitCode: 1 };
+            state.exited = true;
+            return { stdout: "", stderr: `bash: ${name}: unbound variable\n`, exitCode: 1 };
           }
         }
       }
@@ -254,17 +255,24 @@
       if (assignMatch && !cleaned.trim().startsWith("export ") || (assignMatch && cleaned.trim().startsWith("export ") && !/\s/.test(assignMatch[2].replace(/(["']).*?\1/g, "")))) {
         const varName = assignMatch[1];
         let val = assignMatch[2].trim();
+        const singleQuoted = val.startsWith("'");
+        let subCode = 0;
         if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
           val = val.slice(1, -1);
         }
         // Basic $(...) command substitution
         const cmdSub = val.match(/^\$\((.+)\)$/);
         if (cmdSub) {
-          const subRes = executePipeline(cmdSub[1]);
+          const subRes = runLogicalLine(cmdSub[1]);
           val = subRes.stdout.replace(/\n+$/, "");
+          subCode = subRes.exitCode;
+          state.exited = false;
+        } else if (!singleQuoted) {
+          val = tokenizeShell(`"${val.replace(/"/g, '\\"')}"`, state.env)[0].val;
         }
         state.env[varName] = val;
-        return { stdout: "", stderr: "", exitCode: 0 };
+        state.env["?"] = String(subCode);
+        return { stdout: "", stderr: "", exitCode: subCode };
       }
 
       let tokens;
@@ -332,12 +340,13 @@
         }
         case "set": {
           for (const a of args) {
-            if (a.startsWith("-") && !a.startsWith("-o")) {
-              if (a.includes("e")) state.opts.e = true;
-              if (a.includes("u")) state.opts.u = true;
-              if (a.includes("x")) state.opts.x = true;
+            if (/^[-+]/.test(a)) {
+              const on = a[0] === "-";
+              if (a.includes("e")) state.opts.e = on;
+              if (a.includes("u")) state.opts.u = on;
+              if (a.includes("x")) state.opts.x = on;
+              if (a.includes("o") && args.includes("pipefail")) state.opts.pipefail = on;
             }
-            if (a === "-o" && args.includes("pipefail")) state.opts.pipefail = true;
           }
           break;
         }
@@ -350,7 +359,8 @@
           break;
         }
         case "exit": {
-          exitCode = parseInt(args[0] || "0", 10) || 0;
+          exitCode = parseInt(args[0] ?? state.env["?"], 10) || 0;
+          state.exited = true;
           break;
         }
         case "trap": {
@@ -379,10 +389,20 @@
         }
         case "rm": {
           const targets = args.filter((a) => !a.startsWith("-"));
-          const force = args.some((a) => a.includes("f"));
+          const rmFlags = args.filter((a) => a.startsWith("-")).join("");
+          const force = rmFlags.includes("f");
+          const recursive = /r/i.test(rmFlags);
           for (const t of targets) {
             const p = resolvePath(state.cwd, t);
-            if (state.files[p]) {
+            const children = Object.keys(state.files).filter((f) => f.startsWith(p + "/"));
+            if (children.length || state.files[p]?.type === "dir") {
+              if (recursive) {
+                [p, ...children].forEach((f) => delete state.files[f]);
+              } else {
+                stderr += `rm: cannot remove '${t}': Is a directory\n`;
+                exitCode = 1;
+              }
+            } else if (state.files[p]) {
               delete state.files[p];
             } else if (!force) {
               stderr += `rm: cannot remove '${t}': No such file or directory\n`;
@@ -876,7 +896,6 @@
           const rec = dns[host] || dns[`${host}:${rtype}`];
           if (!rec) {
             stdout = `; <<>> DiG 9.18 <<>> ${host} ${rtype}\n;; status: NXDOMAIN\n`;
-            exitCode = 1;
           } else if (args.includes("+short")) {
             stdout = `${rec}\n`;
           } else {
@@ -889,7 +908,7 @@
           const url = args.find((a) => /^https?:\/\//.test(a)) || "";
           const cflags = args.filter((a) => a.startsWith("-") && !a.startsWith("--")).join("");
           const headOnly = cflags.includes("I");
-          const showStatus = cflags.includes("s") || cflags.includes("i") || cflags.includes("v") || headOnly;
+          const showStatus = cflags.includes("i") || cflags.includes("v") || headOnly;
           const failOnErr = cflags.includes("f");
           const entry = http[url];
           if (!entry) {
@@ -916,6 +935,10 @@
           break;
         }
         case "openssl": {
+          if (args[0] === "x509" && stdinText) {
+            stdout = stdinText;
+            break;
+          }
           const certs = state.certs || {};
           const target = args.find((a) => certs[a]) || Object.keys(certs)[0];
           const cert = certs[target];
@@ -930,11 +953,11 @@
         case "systemctl": {
           const svcs = state.services || {};
           const action = args[0] || "status";
-          const unit = args[1] || "";
+          const unit = svcs[args[1]] ? args[1] : `${args[1] || ""}.service`;
           if (!svcs[unit]) {
             stderr = `Unit ${unit} could not be found.\n`;
             exitCode = 4;
-          } else if (action === "restart" || action === "start") {
+          } else if (action === "restart" || action === "reload" || action === "start") {
             svcs[unit].active = "active";
             stdout = "";
           } else if (action === "stop") {
@@ -1019,24 +1042,39 @@
       return { stdout, stderr, exitCode };
     }
 
-    function executePipeline(pipelineStr) {
-      // Split by | outside quotes
-      const stages = [];
+    // Splits on separators that sit outside quotes and $(...). matchSep(str, i) returns the separator length, or 0.
+    function splitOutsideQuotes(str, matchSep) {
+      const parts = [];
       let cur = "";
       let q = null;
-      for (let i = 0; i < pipelineStr.length; i++) {
-        const ch = pipelineStr[i];
-        if ((ch === '"' || ch === "'") && pipelineStr[i - 1] !== "\\") {
-          q = q === ch ? null : q ? q : ch;
+      let depth = 0;
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        if (ch === "\\" && q !== "'") {
+          cur += ch + (str[++i] ?? "");
+          continue;
         }
-        if (!q && ch === "|" && pipelineStr[i + 1] !== "|" && pipelineStr[i - 1] !== "|") {
-          stages.push(cur.trim());
+        if (ch === '"' || ch === "'") q = q === ch ? null : q || ch;
+        if (!q && ch === "(") depth++;
+        if (!q && ch === ")") depth--;
+        const len = !q && depth <= 0 ? matchSep(str, i) : 0;
+        if (len) {
+          parts.push({ text: cur.trim(), sep: str.slice(i, i + len) });
           cur = "";
+          i += len - 1;
         } else {
           cur += ch;
         }
       }
-      if (cur.trim()) stages.push(cur.trim());
+      parts.push({ text: cur.trim(), sep: null, openQuote: q });
+      return parts;
+    }
+
+    function executePipeline(pipelineStr) {
+      const negate = /^!\s+/.test(pipelineStr);
+      const stages = splitOutsideQuotes(pipelineStr.replace(/^!\s+/, ""), (str, i) => (str[i] === "|" ? 1 : 0))
+        .map((p) => p.text)
+        .filter(Boolean);
 
       let stdin = "";
       let allErr = "";
@@ -1050,113 +1088,159 @@
         lastCode = res.exitCode;
         if (res.exitCode !== 0) pipefailCode = res.exitCode;
       }
+      if (stages.length > 1) state.exited = false; // exit inside a pipeline only leaves its subshell
 
-      const finalCode = state.opts.pipefail && pipefailCode !== 0 ? pipefailCode : lastCode;
+      let finalCode = state.opts.pipefail && pipefailCode !== 0 ? pipefailCode : lastCode;
+      if (negate) finalCode = finalCode === 0 ? 1 : 0;
       state.env["?"] = String(finalCode);
-      return { stdout: stdin, stderr: allErr, exitCode: finalCode };
+      return { stdout: stdin, stderr: allErr, exitCode: finalCode, negated: negate };
+    }
+
+    // Script text -> flat statement list: joins continuations, drops comments, splits on ";",
+    // and puts then/else/do on their own so blocks parse the same on one line or many.
+    function parseStatements(scriptText) {
+      const statements = [];
+      let pending = "";
+      for (const line of scriptText.split(/\r?\n/)) {
+        pending += line;
+        const beforeComment = splitOutsideQuotes(pending, (str, i) =>
+          str[i] === "#" && (i === 0 || /\s/.test(str[i - 1])) ? str.length - i : 0
+        );
+        if (beforeComment.length === 1 && beforeComment[0].openQuote) {
+          pending += "\n";
+          continue;
+        }
+        const code = beforeComment[0].text;
+        if (beforeComment.length === 1 && code.endsWith("\\")) {
+          pending = code.slice(0, -1) + " ";
+          continue;
+        }
+        pending = "";
+        for (const part of splitOutsideQuotes(code, (str, i) => (str[i] === ";" ? 1 : 0))) {
+          let text = part.text;
+          const kw = text.match(/^(then|else|do)\s+(.+)$/s);
+          if (kw) {
+            statements.push(kw[1]);
+            text = kw[2];
+          }
+          if (text) statements.push(text);
+        }
+      }
+      if (pending.trim()) statements.push(pending.trim());
+      return statements;
     }
 
     function runScript(scriptText) {
-      const lines = scriptText.split(/\r?\n/);
+      const statements = parseStatements(scriptText);
       let out = "";
       let err = "";
       let lastCode = 0;
-      let aborted = false;
+      let pos = 0;
 
-      // Support simple single-level if ... then ... [else ...] fi blocks
-      let i = 0;
-      while (i < lines.length && !aborted) {
-        let raw = lines[i].trim();
-        i++;
-        if (!raw || raw.startsWith("#")) continue;
-
-        if (raw.startsWith("if ")) {
-          const condCmd = raw.replace(/^if\s+/, "").replace(/;\s*then\s*$/, "").trim();
-          const thenLines = [];
-          const elseLines = [];
-          let inElse = false;
-          while (i < lines.length) {
-            const inner = lines[i].trim();
-            i++;
-            if (inner === "then") continue;
-            if (inner === "else") {
-              inElse = true;
-              continue;
-            }
-            if (inner === "fi") break;
-            (inElse ? elseLines : thenLines).push(inner);
-          }
-          const condRes = executePipeline(condCmd);
-          out += condRes.stdout;
-          err += condRes.stderr;
-          const branch = condRes.exitCode === 0 ? thenLines : elseLines;
-          for (const bLine of branch) {
-            if (!bLine || bLine.startsWith("#")) continue;
-            const r = runLogicalLine(bLine);
-            out += r.stdout;
-            err += r.stderr;
-            lastCode = r.exitCode;
-            if (state.opts.e && lastCode !== 0) {
-              aborted = true;
-              break;
-            }
-          }
-          continue;
-        }
-
-        const r = runLogicalLine(raw);
+      function run(line) {
+        const r = runLogicalLine(line);
         out += r.stdout;
         err += r.stderr;
         lastCode = r.exitCode;
-        if (state.opts.e && lastCode !== 0) {
-          err += `[set -e] Script exited early on line with exit code ${lastCode}\n`;
-          aborted = true;
+        return r;
+      }
+
+      // Runs statements until one of `terminators`; with active=false it only skips past them.
+      function runBlock(terminators, active) {
+        while (pos < statements.length) {
+          const st = statements[pos];
+          if (terminators.some((t) => st === t || st.startsWith(t + " "))) return;
+          pos++;
+          const live = active && !state.exited;
+
+          if (/^if\s/.test(st)) {
+            let taken = false;
+            let cond = st.slice(3);
+            while (true) {
+              const hit = live && !taken && !state.exited && run(cond).exitCode === 0;
+              if (live && !taken && !hit) lastCode = 0;
+              if (statements[pos] === "then") pos++;
+              runBlock(["elif", "else", "fi"], hit);
+              taken = taken || hit;
+              const end = statements[pos++] || "fi";
+              if (end.startsWith("elif ")) {
+                cond = end.slice(5);
+                continue;
+              }
+              if (end === "else") {
+                runBlock(["fi"], live && !taken);
+                pos++;
+              }
+              break;
+            }
+            continue;
+          }
+
+          const loop = st.match(/^for\s+([A-Za-z_]\w*)\s+in\s+(.*)$/s);
+          if (loop) {
+            if (statements[pos] === "do") pos++;
+            const start = pos;
+            const items = live ? tokenizeShell(loop[2], state.env).map((t) => t.val) : [];
+            for (const item of items) {
+              if (state.exited) break;
+              state.env[loop[1]] = item;
+              pos = start;
+              runBlock(["done"], true);
+            }
+            pos = start;
+            runBlock(["done"], false);
+            pos++;
+            continue;
+          }
+
+          if (!live) continue;
+          const r = run(st);
+          if (state.opts.e && r.exitCode !== 0 && r.triggersErrexit && !state.exited) {
+            err += `[set -e] Script exited early on line with exit code ${lastCode}\n`;
+            state.exited = true;
+          }
         }
       }
 
+      try {
+        runBlock([], true);
+      } catch (e) {
+        err += `${e.message}\n`;
+        lastCode = 2;
+      }
+
       if (state.traps.EXIT) {
-        const trapRes = executePipeline(state.traps.EXIT);
-        out += trapRes.stdout;
-        err += trapRes.stderr;
+        const exitCode = lastCode;
+        state.exited = false;
+        run(state.traps.EXIT);
+        lastCode = exitCode;
       }
 
       return { stdout: out, stderr: err, exitCode: lastCode, state };
     }
 
     function runLogicalLine(line) {
-      // Split by && or || outside quotes
-      const parts = [];
-      let cur = "";
-      let q = null;
-      for (let i = 0; i < line.length; i++) {
-        const ch = line[i];
-        if ((ch === '"' || ch === "'") && line[i - 1] !== "\\") {
-          q = q === ch ? null : q ? q : ch;
-        }
-        if (!q && ((ch === "&" && line[i + 1] === "&") || (ch === "|" && line[i + 1] === "|"))) {
-          parts.push({ cmd: cur.trim(), op: line.slice(i, i + 2) });
-          cur = "";
-          i++;
-        } else {
-          cur += ch;
-        }
-      }
-      if (cur.trim()) parts.push({ cmd: cur.trim(), op: null });
-
+      const parts = splitOutsideQuotes(line, (str, i) =>
+        str.startsWith("&&", i) || str.startsWith("||", i) ? 2 : 0
+      );
       let out = "";
       let err = "";
       let code = 0;
+      let ranIdx = 0;
+      let negated = false;
 
       for (let idx = 0; idx < parts.length; idx++) {
-        const p = parts[idx];
-        const res = executePipeline(p.cmd);
+        const prevOp = idx > 0 ? parts[idx - 1].sep : null;
+        if (state.exited || (prevOp === "&&" && code !== 0) || (prevOp === "||" && code === 0)) continue;
+        const res = executePipeline(parts[idx].text);
         out += res.stdout;
         err += res.stderr;
         code = res.exitCode;
-        if (p.op === "&&" && code !== 0) break;
-        if (p.op === "||" && code === 0) break;
+        negated = res.negated;
+        ranIdx = idx;
       }
-      return { stdout: out, stderr: err, exitCode: code };
+      // Bash only applies errexit when the LAST command of an && / || list is the one that failed.
+      return { stdout: out, stderr: err, exitCode: code, triggersErrexit: ranIdx === parts.length - 1 && !negated };
     }
 
     return { runScript, state };
@@ -1188,7 +1272,7 @@
         const keys = nonEmpty.map((l) => l.trim().split(":")[0]).filter(Boolean);
         const kindMatch = code.match(/^\s*kind:\s*([A-Za-z0-9_]+)/m);
         const nameMatch = code.match(/^\s*name:\s*([^\s#]+)/m);
-        const svcMatches = [...code.matchAll(/^\s{2}([a-zA-Z0-9_-]+):\s*$/gm)].map((m) => m[1]);
+        const svcMatches = [...code.matchAll(/^\s{2}([a-zA-Z0-9_-]+):[ \t]*(?:#.*)?$/gm)].map((m) => m[1]);
         if (kindMatch) {
           stdout = `[dry-run] Validated Kubernetes/Argo/Policy manifest: kind=${kindMatch[1]} name=${nameMatch ? nameMatch[1] : "(unnamed)"}\n`;
         } else if (code.includes("services:")) {
@@ -1393,10 +1477,12 @@
 
     el.querySelector(".act-check").addEventListener("click", () => {
       const res = executeUserCode();
+      // Commented-out lines must not satisfy checks (keeps shebangs and Dockerfile "# syntax=" directives).
+      const activeCode = textarea.value.replace(/^[ \t]*(#(?!!|\s*syntax=)|\/\/).*$/gm, "");
       const results = cfg.checks.map((chk) => {
         let ok = false;
         try {
-          ok = Boolean(chk.test(textarea.value, res));
+          ok = Boolean(chk.test(activeCode, res));
         } catch (_) {
           ok = false;
         }
@@ -1523,7 +1609,19 @@
             })
             .join("")}
         </ul>
+        <button class="btn btn-sm quiz-retry" type="button">Clear Answer &amp; Retry</button>
       `;
+      feedbackEl.querySelector(".quiz-retry").addEventListener("click", () => {
+        optBtns.forEach((btn) => btn.classList.remove("is-correct", "is-wrong"));
+        statusEl.textContent = "Unanswered";
+        statusEl.className = "badge badge-planned quiz-status";
+        feedbackEl.classList.remove("is-open");
+        feedbackEl.innerHTML = "";
+        updateLessonState(cfg.lessonId, (ls) => {
+          delete ls.quizzes[cfg.id];
+        });
+        if (typeof cfg.onProgressChange === "function") cfg.onProgressChange();
+      });
     }
 
     optBtns.forEach((btn) => {

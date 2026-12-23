@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Capstone 01 — SyncForge: Offline-First Conflict-Resolving Sync &amp; Media Pipeline SDK</title>
+  <title>Project 3 — SyncForge: Offline-First Conflict-Resolving Sync &amp; Media Pipeline SDK</title>
   <link rel="stylesheet" href="../assets/concurrency-theme.css" />
 </head>
 <body>
@@ -11,7 +11,7 @@
     <div class="topbar-inner">
       <div class="top-left">
         <a class="back-link" href="../master_plan.html">← Master Plan Legend</a>
-        <strong style="font-size: 0.95rem;">Capstone 01 · SyncForge (Android-First)</strong>
+        <strong style="font-size: 0.95rem;">Project 3 · SyncForge</strong>
       </div>
       <div class="status-pills">
         <a class="pill" href="../reference/coroutines-flow-patterns.html">Kotlin &amp; Flow Reference</a>
@@ -24,12 +24,12 @@
 
   <main class="container">
     <section class="hero">
-      <div class="eyebrow">Capstone 01 · Android-First Production SDK · Resume Project</div>
+      <div class="eyebrow">Project 3 · Senior Android · Resume Project</div>
       <h1>SyncForge: Offline-First Conflict-Resolving Sync &amp; Media Pipeline SDK</h1>
       <p class="hero-sub">
         Combine every Android concurrency primitive you mastered across Lessons 01–18 into one cohesive, resume-grade SDK:
         MVI <code>StateFlow.update</code> CAS loops, Room SQLite WAL durability, Single-Flight deduplication, Semaphore-bounded chunked media uploads,
-        full-jitter retries, version-vector conflict resolution, and crash-safe WorkManager recovery.
+        full-jitter retries, optimistic-version (409) conflict resolution, and crash-safe WorkManager recovery.
       </p>
       <div class="toc-row">
         <a class="toc-chip" href="#architecture">1. Architecture &amp; Invariants</a>
@@ -60,7 +60,7 @@ SyncCoordinator (Single-Flight Deduplication + CoroutineScope)
    └──► Conflict Engine (Optimistic ETag/Version 409 Merge + Exponential Backoff w/ Full Jitter)
    │
    ▼
-WorkManager CoroutineWorker (ExistingWorkPolicy.KEEP · Survives Process Death &amp; Doze)</pre>
+WorkManager CoroutineWorker (ExistingWorkPolicy.APPEND_OR_REPLACE · Survives Process Death &amp; Doze)</pre>
       </div>
 
       <div class="table-wrap">
@@ -138,6 +138,7 @@ WorkManager CoroutineWorker (ExistingWorkPolicy.KEEP · Survives Process Death &
 )
 
 class SyncCoordinator(
+    private val syncScope: CoroutineScope, // app-lifetime scope, not a ViewModel's
     private val outboxDao: OutboxDao,
     private val api: SyncApi,
     private val ioDispatcher: CoroutineDispatcher,
@@ -147,13 +148,13 @@ class SyncCoordinator(
     private var activeSyncJob: Deferred&lt;SyncSummary&gt;? = null
 
     // Single-flight: concurrent UI pull-to-refresh + WorkManager share one run
-    suspend fun syncNow(): SyncSummary = coroutineScope {
+    // The drain runs in syncScope, so leaving the screen cannot cancel WorkManager's run
+    suspend fun syncNow(): SyncSummary {
         val deferred = inFlightSync.withLock {
-            activeSyncJob?.takeIf { it.isActive } ?: async(ioDispatcher) {
-                executeDrain()
-            }.also { activeSyncJob = it }
+            activeSyncJob?.takeIf { it.isActive }
+                ?: syncScope.async(ioDispatcher) { executeDrain() }.also { activeSyncJob = it }
         }
-        deferred.await()
+        return deferred.await()
     }
 
     private suspend fun executeDrain(): SyncSummary {
@@ -166,9 +167,11 @@ class SyncCoordinator(
                 is ApiResult.Ok -&gt; { outboxDao.markSent(entry.id); synced++ }
                 is ApiResult.Conflict409 -&gt; {
                     val merged = conflictResolver.merge(entry.payloadJson, res.serverSnapshot)
-                    outboxDao.requeueMerged(entry.id, merged, res.serverVersion)
+                    // Different payload = different request, so it needs a new idempotency key
+                    outboxDao.requeueMerged(entry.id, merged, res.serverVersion, newKey = UUID.randomUUID().toString())
                 }
                 is ApiResult.TransientError -&gt; outboxDao.releaseToPending(entry.id)
+                is ApiResult.PermanentError -&gt; outboxDao.markFailed(entry.id) // 4xx: do not retry forever
             }
         }
         return SyncSummary(syncedCount = synced)
@@ -178,7 +181,7 @@ class SyncCoordinator(
 
       <div class="card">
         <h3 style="margin-top:0;">2. <code>MediaUploadPipeline.kt</code> &amp; <code>SyncCoordinatorTest.kt</code></h3>
-<pre>class MediaUploadPipeline(private val api: MediaApi) {
+<pre>class MediaUploadPipeline(private val api: MediaApi, private val checkpoints: CheckpointDao) {
     private val fileSemaphore = Semaphore(permits = 2)
 
     suspend fun uploadAll(files: List&lt;MediaJob&gt;, onProgress: (String, Int) -&gt; Unit) = coroutineScope {
@@ -186,11 +189,13 @@ class SyncCoordinator(
             async {
                 fileSemaphore.withPermit {
                     val chunkSem = Semaphore(permits = 3)
-                    val remaining = file.chunks.drop(file.ackedOffset)
-                    remaining.map { chunk -&gt;
+                    // Chunks finish out of order: persist a SET of acked indices, not one offset.
+                    val acked = checkpoints.ackedChunks(file.id)
+                    (0 until file.totalChunks).filter { it !in acked }.map { index -&gt;
                         async {
                             chunkSem.withPermit {
-                                api.uploadChunk(file.id, chunk, file.idempotencyKey)
+                                api.uploadChunk(file.id, index, file.idempotencyKey)
+                                checkpoints.markAcked(file.id, index)
                             }
                         }
                     }.awaitAll()
@@ -205,12 +210,11 @@ class SyncCoordinator(
 @Test
 fun `single-flight shares one drain across concurrent callers`() = runTest {
     val scheduler = testScheduler
-    val coord = SyncCoordinator(fakeDao, slowApi, StandardTestDispatcher(scheduler), resolver)
+    val coord = SyncCoordinator(backgroundScope, fakeDao, slowApi, StandardTestDispatcher(scheduler), resolver)
     val a = async { coord.syncNow() }
     val b = async { coord.syncNow() }
-    advanceUntilIdle()
-    assertEquals(1, slowApi.batchCallCount)
     assertEquals(a.await(), b.await())
+    assertEquals(1, fakeDao.claimBatchCalls) // one drain, not two
 }</pre>
       </div>
     </section>
@@ -223,7 +227,7 @@ fun `single-flight shares one drain across concurrent callers`() = runTest {
       <article class="lab-card" id="lab-1">
         <div class="lab-header">
           <div>
-            <span class="lab-badge">CAPSTONE LAB 1.1 · DURABLE OUTBOX + 409 CONFLICT</span>
+            <span class="lab-badge">PROJECT LAB 3.1 · DURABLE OUTBOX + 409 CONFLICT</span>
             <h3 style="margin:8px 0 4px;">SyncForgeOutboxEngine</h3>
             <p style="margin:0; color:var(--text-muted); font-size:0.93rem;">Implement <code>SyncForgeOutboxEngine</code> supporting crash recovery of stale <code>IN_FLIGHT</code> entries, idempotency keys, and <code>409</code> version conflict merge &amp; retry.</p>
           </div>
@@ -255,7 +259,7 @@ fun `single-flight shares one drain across concurrent callers`() = runTest {
       <article class="lab-card" id="lab-2">
         <div class="lab-header">
           <div>
-            <span class="lab-badge">CAPSTONE LAB 1.2 · BOUNDED MEDIA PIPELINE</span>
+            <span class="lab-badge">PROJECT LAB 3.2 · BOUNDED MEDIA PIPELINE</span>
             <h3 style="margin:8px 0 4px;">uploadMediaResumable</h3>
             <p style="margin:0; color:var(--text-muted); font-size:0.93rem;">Implement bounded concurrent chunked upload with checkpoint resumption and cooperative cancellation.</p>
           </div>
@@ -287,7 +291,7 @@ fun `single-flight shares one drain across concurrent callers`() = runTest {
       <article class="lab-card" id="lab-3">
         <div class="lab-header">
           <div>
-            <span class="lab-badge">CAPSTONE LAB 1.3 · MVI STATEFLOW CAS STORE</span>
+            <span class="lab-badge">PROJECT LAB 3.3 · MVI STATEFLOW CAS STORE</span>
             <h3 style="margin:8px 0 4px;">SyncForgeUIStateStore</h3>
             <p style="margin:0; color:var(--text-muted); font-size:0.93rem;">Fix lost UI state fields when async media upload and outbox sync update state concurrently.</p>
           </div>
@@ -327,16 +331,64 @@ fun `single-flight shares one drain across concurrent callers`() = runTest {
       <div id="quiz-container" style="margin-top:20px;"></div>
     </section>
 
+    <section class="section" id="build-guide">
+      <div class="section-tag">Build Guide · Your Own Repository</div>
+      <h2>Build SyncForge for Real</h2>
+      <p class="section-lead">The labs above check your understanding with small JavaScript models. They are not the project. This section is the plan for the real one, and the resume bullets below apply only once it is finished.</p>
+      <div class="card">
+        <h3 style="margin-top:0;">Setup</h3>
+        <ul class="cite-list">
+          <li>New Android Studio project with two modules: <code>:syncforge</code> (library) and <code>:sample</code> (Compose app). Current stable Kotlin, coroutines, Lifecycle, Room and WorkManager.</li>
+          <li>A fake server you control: <a href="https://github.com/square/okhttp/tree/master/mockwebserver" target="_blank" rel="noopener">MockWebServer</a> returning 200, 409, 503 and dropped connections on demand.</li>
+          <li>CI that runs unit tests on every push.</li>
+          </ul>
+      </div>
+      <h3>Milestones</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:22%;">Milestone</th><th style="width:40%;">Build</th><th>Done when</th></tr></thead>
+          <tbody>
+            <tr><td><strong>1. Durable outbox</strong></td><td>Room <code>@Entity</code>, <code>@Dao</code> and <code>@Database</code>. Save the user's change and its outbox row in one transaction.</td><td>A test shows that a failed transaction leaves neither row behind.</td></tr>
+            <tr><td><strong>2. Sync engine</strong></td><td>Single-flight sync in an app-lifetime scope. Send rows with a stored idempotency key. Back off with full jitter on 503 and <code>IOException</code>.</td><td>Ten simultaneous <code>syncNow()</code> calls cause one sync, and cancelling the first caller does not break the others.</td></tr>
+            <tr><td><strong>3. Conflicts</strong></td><td>On a version conflict: fetch, merge, save the merged payload with a <strong>new</strong> key, then resend.</td><td>A test covers conflict, merge, and a second conflict during the resend.</td></tr>
+            <tr><td><strong>4. Background work</strong></td><td><code>CoroutineWorker</code> with a <code>WorkerFactory</code>, network constraint and unique work.</td><td><code>work-testing</code> tests pass, and rows left <code>IN_FLIGHT</code> by a killed process are sent later.</td></tr>
+            <tr><td><strong>5. Media uploads</strong></td><td>Chunked upload with at most N in flight. Save the set of acknowledged chunks.</td><td>After a kill mid-upload, only the missing chunks are sent.</td></tr>
+            <tr><td><strong>6. Sample app and README</strong></td><td>Compose screen backed by one <code>StateFlow</code>. README with a diagram, design decisions and a short recording.</td><td>Someone else can clone the repo and run it from the README.</td></tr>
+            </tbody>
+        </table>
+      </div>
+      <div class="two-col" style="margin-top:18px;">
+        <div class="card">
+          <h3 style="margin-top:0;">Acceptance tests</h3>
+          <ul class="cite-list">
+          <li>Kill the process mid-sync with <code>adb shell am kill &lt;package&gt;</code> while the app is in the background, reopen it, and confirm the server received each change once.</li>
+          <li>The response is lost after the server commits: the retry must not create a duplicate.</li>
+          <li>Rotate the screen during a sync: no second sync starts.</li>
+          <li>All tests use virtual time. None call <code>Thread.sleep</code>.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0;">Measure before you claim</h3>
+          <ul class="cite-list">
+          <li>Frame timing during uploads with <a href="https://developer.android.com/topic/performance/benchmarking/macrobenchmark-overview" target="_blank" rel="noopener">Macrobenchmark</a>, on a named physical device.</li>
+          <li>Number of forced kills you ran, and duplicates or losses you saw.</li>
+          <li>Record the date, device, build type and commit next to every number.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="callout mentor"><strong>Stuck on a milestone?</strong> Ask your AI teacher to review that one milestone in your repo. Write the code yourself first: defending it in an interview depends on it.</div>
+    </section>
+
     <section class="section" id="resume">
       <div class="section-tag">Part 06 · Resume Pack &amp; Primary Sources</div>
       <h2>Resume Bullets &amp; Interview Portfolio Checklist</h2>
       <div class="card">
-        <h3 style="margin-top:0;">Ready-to-Use 2027 Resume Bullets</h3>
+        <h3 style="margin-top:0;">Resume Bullet Templates (use only after you build the project and measure your own numbers)</h3>
         <div class="callout tip">
-          • Engineered <strong>SyncForge</strong>, an offline-first Kotlin/Android sync &amp; chunked media SDK utilizing Room SQLite WAL, transactional Outbox recovery, and bounded Semaphore pipelines—sustaining 120fps Compose UI responsiveness under 50 concurrent upload jobs with zero duplicate server mutations.
+          • Built <strong>SyncForge</strong> ([repo link]), an offline-first Kotlin/Android sync and chunked media library using Room, a transactional outbox, and WorkManager; [N] concurrent uploads with [your measured P95 frame time from Macrobenchmark on a named device], and no duplicate mutations across [N] forced process kills.
         </div>
         <div class="callout tip">
-          • Eliminated UI state races and duplicate sync triggers using <code>StateFlow.update</code> CAS loops, single-flight request coalescing, and deterministic <code>StandardTestDispatcher</code> + Turbine stress suites achieving 100% reproducible test runs.
+          • Prevented duplicate syncs and lost UI updates with single-flight coalescing and <code>StateFlow.update</code>, covered by [N] virtual-time tests in CI.
         </div>
         <p><strong>Recommended Primary Source:</strong> <a href="https://developer.android.com/topic/architecture/data-layer/offline-first" target="_blank" rel="noopener">Android Developers: Build an Offline-First App</a> &amp; <a href="../reference/coroutines-flow-patterns.html">Kotlin &amp; Flow Reference</a>.</p>
         <div class="callout mentor" style="margin-bottom:0;">
@@ -345,9 +397,9 @@ fun `single-flight shares one drain across concurrent callers`() = runTest {
       </div>
 
       <div class="footer-nav">
-        <a class="btn" href="0018-distributed-locks-fencing-crdts.html">← Lesson 18 (Distributed Locks &amp; CRDTs)</a>
-        <a class="btn" href="../master_plan.html">Master Plan Legend</a>
-        <a class="btn primary" href="0020-capstone-pulsequeue-fullstack.html">Next: Capstone 02 (PulseQueue Full-Stack) →</a>
+        <a class="btn" href="0010-channels-fanout-actors-shared-state.html">← Lesson 10: Channels</a>
+        <a class="btn" href="../master_plan.html">Master Plan (step 42 of 53)</a>
+        <a class="btn primary" href="0018-distributed-locks-fencing-crdts.html">Next: Lesson 18: Distributed Locks →</a>
       </div>
     </section>
   </main>
@@ -512,7 +564,7 @@ fun `single-flight shares one drain across concurrent callers`() = runTest {
     };
   }
 }`,
-        kotlinEquivalent: `suspend fun drainOutbox(): SyncSummary = coroutineScope {\n    outboxDao.recoverStaleInFlight()\n    for (entry in outboxDao.claimPending()) {\n        currentCoroutineContext().ensureActive()\n        when (val res = api.push(entry, entry.idempotencyKey)) {\n            is Ok -> outboxDao.markSent(entry.id)\n            is Conflict409 -> {\n                val merged = resolver.merge(entry.payload, res.serverSnapshot)\n                api.push(entry.copy(payload = merged, baseVersion = res.serverVersion), entry.idempotencyKey)\n                outboxDao.markSent(entry.id)\n            }\n        }\n    }\n    SyncSummary()\n}`,
+        kotlinEquivalent: `suspend fun drainOutbox(): SyncSummary = coroutineScope {\n    outboxDao.recoverStaleInFlight()\n    for (entry in outboxDao.claimPending()) {\n        currentCoroutineContext().ensureActive()\n        when (val res = api.push(entry, entry.idempotencyKey)) {\n            is Ok -> outboxDao.markSent(entry.id)\n            is Conflict409 -> {\n                val merged = resolver.merge(entry.payload, res.serverSnapshot)\n                // New payload = new request = new key. Persist both BEFORE sending;\n                // the next drain pushes it. Never mark SENT without checking the response.\n                outboxDao.requeueMerged(entry.id, merged, res.serverVersion, newKey = UUID.randomUUID().toString())\n            }\n            is TransientError -> outboxDao.releaseToPending(entry.id)\n            is PermanentError -> outboxDao.markFailed(entry.id)\n        }\n    }\n    SyncSummary()\n}`,
         tests: async (Engine) => runTestCases([
           {
             name: 'Idempotency key deduplicates duplicate enqueue calls',
@@ -535,6 +587,8 @@ fun `single-flight shares one drain across concurrent callers`() = runTest {
               const summary = await eng.drain(
                 async (e) => {
                   calls++;
+                  assertEq(eng.entries[0].status, 'IN_FLIGHT', 'Mark IN_FLIGHT before pushing');
+                  assertEq(e.idempotencyKey, 'k-1', 'Send the stored idempotencyKey');
                   if (e.baseVersion === 1) return { status: 'CONFLICT_409', serverVersion: 2, serverPayload: { remote: 'B' } };
                   return { status: 'OK' };
                 },
@@ -655,6 +709,7 @@ fun `single-flight shares one drain across concurrent callers`() = runTest {
                 let threw = false;
                 try {
                   await fn([{ id: 'vid', totalChunks: 5 }], 1, async (id, c) => {
+                    assertEq(cp.getOffset('vid'), c, 'Save the checkpoint only AFTER the chunk succeeds');
                     if (c === 1) sig.aborted = true;
                   }, cp, sig);
                 } catch (e) { threw = true; }
@@ -767,7 +822,7 @@ fun `single-flight shares one drain across concurrent callers`() = runTest {
         stem: '3. Why does SyncForge bound file and chunk concurrency using Semaphore(2) and Semaphore(3) instead of raw async{}.awaitAll()?',
         code: `files.map { async { fileSem.withPermit { upload(it) } } }.awaitAll()`,
         options: [
-          'Unbounded async over 50 large media files exhausts memory, sockets, and OS threads.',
+          'Unbounded async over 50 large files exhausts memory, sockets and threads.',
           'Kotlin async{} throws RejectedExecutionException whenever more than four coroutines launch.',
           'Semaphore automatically converts blocking InputStream reads into zero-copy Linux epoll calls.',
           'Using awaitAll() without Semaphore executes every file sequentially on Dispatchers.Main.'
@@ -786,8 +841,8 @@ fun `single-flight shares one drain across concurrent callers`() = runTest {
         options: [
           'MutableStateFlow.update locks the entire Android Main Looper until all coroutines finish.',
           'MutableStateFlow.update runs a CAS loop, retrying transform against the latest committed value.',
-          'MutableStateFlow.update suspends the calling thread on Dispatchers.IO for 16 milliseconds.',
-          'MutableStateFlow.update merges JSON diffs automatically across distinct ViewModel instances.'
+          'MutableStateFlow.update always suspends the calling thread on Dispatchers.IO for 16 milliseconds.',
+          'MutableStateFlow.update merges JSON diffs automatically across all of the distinct ViewModel instances.'
         ],
         correct: 1,
         why: [

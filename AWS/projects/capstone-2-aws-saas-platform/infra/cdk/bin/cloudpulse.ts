@@ -6,12 +6,13 @@ import { SaasPlatformStack } from '../lib/saas-platform-stack';
 const app = new cdk.App();
 
 const environmentName =
-  (app.node.tryGetContext('env') as 'staging' | 'production' | undefined) ?? 'production';
+  (app.node.tryGetContext('env') as 'staging' | 'production' | undefined) ?? 'staging';
 const imageTag = app.node.tryGetContext('imageTag') as string | undefined;
 
 const stack = new SaasPlatformStack(app, `CloudPulse-${environmentName}`, {
   environmentName,
   imageTag,
+  alertEmail: app.node.tryGetContext('alertEmail') as string | undefined,
   env: {
     account: process.env.CDK_DEFAULT_ACCOUNT,
     region: process.env.CDK_DEFAULT_REGION ?? 'us-east-1',
@@ -29,7 +30,31 @@ NagSuppressions.addStackSuppressions(stack, [
   },
   {
     id: 'AwsSolutions-EC23',
-    reason: 'Public ALB accepts 0.0.0.0/0 HTTP/HTTPS ingress and is fronted by AWS WAFv2 rate-limiting and managed rule sets.',
+    reason: 'Security group ingress uses the VPC CIDR token, which cdk-nag cannot resolve at synth time; no rule allows 0.0.0.0/0.',
+  },
+  {
+    id: 'AwsSolutions-COG8',
+    reason: 'Cognito Plus tier threat protection is a paid add-on; enable it before onboarding real tenants.',
+  },
+  {
+    id: 'AwsSolutions-SQS3',
+    reason: 'SagaEventDlq is itself the dead-letter queue of an EventBridge target, which cdk-nag does not detect.',
+  },
+  {
+    id: 'AwsSolutions-ECS2',
+    reason: 'Container environment variables hold only resource names and endpoints, never secrets.',
+  },
+  {
+    id: 'AwsSolutions-SMG4',
+    reason: 'Rotation is left as a follow-up exercise; applications authenticate to RDS Proxy with IAM tokens, not this password.',
+  },
+  {
+    id: 'AwsSolutions-APIG1',
+    reason: 'HTTP API access logging is left as a follow-up exercise.',
+  },
+  {
+    id: 'AwsSolutions-RDS10',
+    reason: 'Deletion protection is on in production and off in staging so the learner can tear staging down.',
   },
   {
     id: 'AwsSolutions-COG2',

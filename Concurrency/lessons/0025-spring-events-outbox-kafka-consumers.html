@@ -139,7 +139,7 @@
       <h1><code>@TransactionalEventListener</code>, Outbox Pattern &amp; Spring Kafka Concurrency</h1>
       <p class="hero-sub">
         Raw <code>@EventListener</code> executes synchronously <em>before</em> your JDBC transaction commits—emitting ghost events to downstream services whenever an exception rolls back the database.
-        Learn how <code>@TransactionalEventListener(AFTER_COMMIT)</code> fixes transaction visibility (and its <code>REQUIRES_NEW</code> write trap), why the Transactional Outbox closes the dual-write crash window, why Kafka consumer <code>concurrency</code> must never exceed partition count, and how idempotent consumers survive redeliveries.
+        Learn how <code>@TransactionalEventListener(AFTER_COMMIT)</code> fixes transaction visibility (and its <code>REQUIRES_NEW</code> write trap), why the Transactional Outbox closes the dual-write crash window, why Kafka consumer <code>concurrency</code> above the partition count is wasted in a classic consumer group, and how idempotent consumers survive redeliveries.
       </p>
       <div class="toc-row">
         <a class="toc-chip" href="#mental-model">1. Mental Model</a>
@@ -175,7 +175,7 @@
           <p style="color:var(--text-muted); margin-bottom:0;">
             Even with <code>AFTER_COMMIT</code>, calling <code>kafkaTemplate.send()</code> after DB commit is a <strong>dual write</strong>: a pod crash or broker outage between DB commit and Kafka ack silently loses the event.<br/><br/>
             The <a href="https://microservices.io/patterns/data/transactional-outbox.html" target="_blank" rel="noopener">Transactional Outbox Pattern</a> writes the domain row and <code>outbox_events</code> row in the <strong>same local ACID transaction</strong>, then relays asynchronously.<br/><br/>
-            On the consumer side, Kafka assigns <strong>at most one consumer thread per partition</strong> in a group. Setting <code>concurrency &gt; partitionCount</code> leaves extra threads idle, while keyed routing (<code>hash(key) % P</code>) preserves per-entity ordering.
+            On the consumer side, a classic Kafka consumer group assigns <strong>at most one consumer thread per partition</strong>. (Share groups, production-ready since Kafka 4.2, let many consumers share a partition but give up per-key ordering.) Setting <code>concurrency &gt; partitionCount</code> leaves extra threads idle, while keyed routing (<code>hash(key) % P</code>) preserves per-entity ordering.
           </p>
         </div>
       </div>
@@ -229,7 +229,7 @@
       </div>
 
       <div class="callout warn">
-        <strong>The <code>AFTER_COMMIT</code> + <code>REQUIRES_NEW</code> Trap:</strong> When an <code>AFTER_COMMIT</code> listener executes, the original JDBC transaction has already committed. Calling a repository method with default <code>Propagation.REQUIRED</code> joins a completed synchronization lifecycle and fails to commit new writes! You must annotate follow-up DB writes with <code>@Transactional(propagation = Propagation.REQUIRES_NEW)</code>—or write to an Outbox table <em>before</em> commit instead.
+        <strong>The <code>AFTER_COMMIT</code> + <code>REQUIRES_NEW</code> Trap:</strong> When an <code>AFTER_COMMIT</code> listener executes, the original JDBC transaction has already committed. Calling a repository method with default <code>Propagation.REQUIRED</code> joins a completed synchronization lifecycle and fails to commit new writes! (Since Spring 6.1, putting plain <code>@Transactional</code> on the listener itself fails at startup instead.) You must annotate follow-up DB writes with <code>@Transactional(propagation = Propagation.REQUIRES_NEW)</code>—or write to an Outbox table <em>before</em> commit instead.
       </div>
     </section>
 
@@ -328,10 +328,9 @@ public class OrderEventTrap {
         kafkaTemplate.send("orders", ev.orderId(), ev);
     }
 
-    // BUG 2: Writing to DB inside AFTER_COMMIT with default REQUIRED
+    // BUG 2: save() here uses the repository's default REQUIRED and
     // never commits because the outer TX already committed!
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-    @Transactional // Missing propagation = REQUIRES_NEW!
     public void saveAuditBroken(OrderCreatedEvent ev) {
         auditRepo.save(AuditLog.forOrder(ev.orderId()));
     }
@@ -421,6 +420,8 @@ public void onEvent(OrderEvent ev, Acknowledgment ack) {
         ledgerService.debit(ev.accountId(), ev.amountCents());
     });
     ack.acknowledge(); // AckMode.MANUAL_IMMEDIATE AFTER DB commit!
+    // On exception: DefaultErrorHandler tries 10 times, then LOGS AND SKIPS.
+    // Configure DeadLetterPublishingRecoverer (or @RetryableTopic, which gives up ordering).
 }</pre>
           </div>
         </div>
@@ -550,9 +551,9 @@ public void onEvent(OrderEvent ev, Acknowledgment ack) {
       </div>
 
       <div class="footer-nav">
-        <a class="btn" href="0024-hikaricp-jpa-transactions-locking.html">← Prev: Lesson 24</a>
-        <a class="btn" href="../master_plan.html">Master Plan Legend</a>
-        <a class="btn primary" href="0026-resilience4j-graceful-shutdown-observability.html">Next: Lesson 26 →</a>
+        <a class="btn" href="0023-spring-mvc-virtual-threads-vs-webflux.html">← Lesson 23: MVC vs WebFlux</a>
+        <a class="btn" href="../master_plan.html">Master Plan (step 45 of 53)</a>
+        <a class="btn primary" href="0026-resilience4j-graceful-shutdown-observability.html">Next: Lesson 26: Resilience4j →</a>
       </div>
     </section>
   </main>
@@ -1047,15 +1048,23 @@ public void onEvent(OrderEvent ev, Acknowledgment ack) {
   }
 }`,
         kotlinEquivalent: `@Service
-public class OrderService(
-    private val orderRepo: OrderRepository,
-    private val publisher: ApplicationEventPublisher
-) {
+public class OrderService {
+    private final OrderRepository orderRepo;
+    private final ApplicationEventPublisher publisher;
+    private final StockRepository stockRepo;
+
+    public OrderService(OrderRepository orderRepo, ApplicationEventPublisher publisher,
+                        StockRepository stockRepo) {
+        this.orderRepo = orderRepo;
+        this.publisher = publisher;
+        this.stockRepo = stockRepo;
+    }
+
     @Transactional
     public void placeOrder(Order order) {
         orderRepo.save(order);
         publisher.publishEvent(new OrderCreatedEvent(order.getId()));
-        inventoryClient.reserveOrThrow(order); // rollback suppresses AFTER_COMMIT!
+        stockRepo.reserveOrThrow(order); // local SQL; a rollback suppresses AFTER_COMMIT!
     }
 }
 
@@ -1513,7 +1522,7 @@ public void onPayment(PaymentEvent ev, Acknowledgment ack) {
       },
       {
         stem: '2. You switch the listener to @TransactionalEventListener(phase = AFTER_COMMIT) to update an audit table via auditRepo.save(...), but the new audit row never persists. Why?',
-        code: `@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)\n@Transactional // Default Propagation.REQUIRED!\npublic void recordAudit(OrderCreatedEvent ev) {\n    auditRepo.save(new AuditLog(ev.orderId())); // Never committed!\n}`,
+        code: `@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)\npublic void recordAudit(OrderCreatedEvent ev) {\n    auditRepo.save(new AuditLog(ev.orderId())); // Never committed!\n}`,
         options: [
           'AFTER_COMMIT skips execution whenever the originating transaction succeeds without throwing any exceptions.',
           'The outer transaction already committed; follow-up database writes need REQUIRES_NEW to commit cleanly.',

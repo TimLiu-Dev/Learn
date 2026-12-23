@@ -16,6 +16,8 @@
       <div class="nav-links">
         <a href="../master-plan.html">Master Plan Legend</a>
         <a href="./0049-capstone-2-compute-data-events.html" class="active">Lesson 0049</a>
+        <a href="../review.html">Review</a>
+        <a href="../reference/hands-on-labs.html">Hands-On Labs</a>
         <a href="../reference/glossary.html">Glossary</a>
       </div>
     </div>
@@ -45,7 +47,7 @@
         <!-- SECTION 1 -->
         <h2>1. End-to-End Application Flow Inside the Capstone 2 VPC</h2>
         <p>
-          Every component below runs inside the private subnets provisioned in <a href="./0048-capstone-2-iac-network-security-edge.html">Lesson 0048</a>, using VPC Interface/Gateway Endpoints instead of public internet hops:
+          The Fargate tasks, RDS Proxy and Aurora run inside the private subnets from <a href="./0048-capstone-2-iac-network-security-edge.html">Lesson 0048</a>. DynamoDB, EventBridge, Step Functions and SQS are regional AWS services outside your VPC; your tasks reach them through VPC Interface/Gateway Endpoints instead of the public internet:
         </p>
         <ol>
           <li><strong>ALB &rarr; ECS Fargate API:</strong> CloudFront + WAF forwards authenticated API calls to an <a href="../reference/glossary.html#alb">ALB</a> in front of stateless Fargate tasks spread across two Availability Zones. Containers run non-root, enforce <code>keepAliveTimeout = 65s</code> (&gt; ALB <code>60s</code>), and drain gracefully on <code>SIGTERM</code>.</li>
@@ -154,7 +156,7 @@
             <polygon points="623,264 627,271 631,264" fill="#991b1b" />
             <rect x="585" y="271" width="84" height="40" rx="4" fill="#fee2e2" stroke="#991b1b" />
             <text x="627" y="289" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#991b1b">SQS DLQ</text>
-            <text x="627" y="303" text-anchor="middle" font-family="monospace" font-size="9" fill="#991b1b">maxReceive=3</text>
+            <text x="627" y="303" text-anchor="middle" font-family="monospace" font-size="9" fill="#991b1b">maxReceive=5</text>
           </svg>
           <div class="diagram-caption">
             Figure 1: Capstone 2 runtime flow. Synchronous writes stay fast at the edge; DynamoDB Streams + EventBridge Pipes hand off asynchronously to a durable Step Functions Saga and fan-out queues.
@@ -177,7 +179,7 @@
           <tbody>
             <tr>
               <td><strong>Blue/Green or Rolling 502s</strong></td>
-              <td>ECS sends <code>SIGTERM</code> to an old task while the ALB still holds it in-service until deregistration finishes, or the app exits before closing keep-alive sockets.</td>
+              <td>ECS first deregisters the old task from the ALB, then sends <code>SIGTERM</code>. 502s appear when the app exits at once on <code>SIGTERM</code> with requests still in flight, or closes keep-alive sockets the ALB still wants to reuse.</td>
               <td>Set ALB <code>deregistration_delay = 30s</code>, ECS task <code>stopTimeout = 45s</code>, and stop accepting new requests only after ALB health checks or drain wait completes.</td>
             </tr>
             <tr>
@@ -201,8 +203,8 @@
         <ul>
           <li><strong>Pipe Filtering Cuts Cost &amp; Noise:</strong> DynamoDB Streams emit every <code>INSERT</code>, <code>MODIFY</code>, and <code>REMOVE</code>. Configuring an EventBridge Pipe filter (e.g., <code>eventName = INSERT/MODIFY</code> and <code>dynamodb.NewImage.status.S = "ORDER_PLACED"</code>) drops irrelevant heartbeats inside the managed Pipe service at zero Lambda/Step Functions invocation cost.</li>
           <li><strong>Standard vs. Express Choice:</strong> A Checkout Saga requires <strong>Standard Workflows</strong> because Standard guarantees <em>exactly-once workflow execution</em>, persists every state transition for 90 days of audit history, and supports up to 1 year of runtime (for 3DS or human approvals). Standard bills per state transition ($0.025 per 1,000 transitions), whereas Express bills per execution + duration and is <em>at-least-once</em> asynchronously.</li>
-          <li><strong>Idempotent Forward &amp; Compensating Steps:</strong> If <code>VoidPayment</code> times out after the payment processor already voided the charge, Step Functions retries <code>VoidPayment</code>. Every task handler MUST pass a deterministic idempotency token (such as <code>$$.Execution.Id + "-void"</code>) so retries return <code>200 OK</code> instead of failing compensation.</li>
-          <li><strong>SQS Visibility &amp; DLQ Quarantine:</strong> Downstream EventBridge targets write to SQS queues rather than invoking brittle Lambdas directly. Set <code>VisibilityTimeout &ge; 6 &times; LambdaTimeout</code> and attach a DLQ with <code>maxReceiveCount = 3</code> (14-day retention) so one malformed payload cannot stall healthy subscribers.</li>
+          <li><strong>Idempotent Forward &amp; Compensating Steps:</strong> If <code>VoidPayment</code> times out after the payment processor already voided the charge, Step Functions retries <code>VoidPayment</code>. Every task handler MUST pass a deterministic idempotency token (such as <code>orderId + "-void"</code>; <code>$$.Execution.Id</code> covers retries inside one execution, but a duplicate Pipe delivery starts a second execution with a new ID) so retries return <code>200 OK</code> instead of failing compensation.</li>
+          <li><strong>SQS Visibility &amp; DLQ Quarantine:</strong> Downstream EventBridge targets write to SQS queues rather than invoking brittle Lambdas directly. Set <code>VisibilityTimeout &ge; 6 &times; LambdaTimeout</code> and attach a DLQ with <code>maxReceiveCount = 5</code> (AWS recommends at least 5 with Lambda; 14-day retention) so one malformed payload cannot stall healthy subscribers.</li>
         </ul>
 
         <div class="callout warning">
@@ -231,8 +233,8 @@ const ordersPipe = new pipes.CfnPipe(this, "OrdersToSagaPipe", {
   source: ordersTable.tableStreamArn!,
   sourceParameters: {
     dynamoDbStreamParameters: {
-      startingPosition: "LATEST",
-      batchSize: 10,
+      startingPosition: "TRIM_HORIZON", // LATEST can miss events while the pipe is created or updated
+      batchSize: 1,                     // One order per saga execution
       maximumRetryAttempts: 3,
       deadLetterConfig: { arn: streamDlq.queueArn }, // Never block shard forever
     },
@@ -246,51 +248,104 @@ const ordersPipe = new pipes.CfnPipe(this, "OrdersToSagaPipe", {
     },
   },
   target: checkoutSaga.stateMachineArn,
-  targetParameters: { stepFunctionStateMachineParameters: { invocationType: "FIRE_AND_FORGET" } },
+  targetParameters: {
+    stepFunctionStateMachineParameters: { invocationType: "FIRE_AND_FORGET" },
+    // Turns the raw stream record into { "orderId": "..." }. The saga still receives a one-item array.
+    inputTemplate: '{ "orderId": &lt;$.dynamodb.NewImage.orderId.S&gt; }',
+  },
 });</code></pre>
 
 <pre><code>// 2. Step Functions ASL Excerpt — Retry + Reverse Saga Compensation + EventBridge Emit
 {
-  "StartAt": "ReserveInventory",
+  "StartAt": "UnwrapBatch",
   "States": {
+    "UnwrapBatch": { "Type": "Pass", "InputPath": "$[0]", "Next": "ReserveInventory" },
     "ReserveInventory": {
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
         "FunctionName": "${ReserveInventoryFn}",
-        "Payload": { "orderId.$": "$.orderId", "token.$": "States.Format('{}-inv', $$.Execution.Id)" }
+        "Payload": { "orderId.$": "$.orderId", "token.$": "States.Format('{}-inv', $.orderId)" }
       },
+      "ResultPath": "$.inventory",
+      "TimeoutSeconds": 30,
       "Retry": [{ "ErrorEquals": ["TransientError"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2.0 }],
-      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "EmitOrderFailed" }],
+      "Catch": [
+        { "ErrorEquals": ["OutOfStock"], "ResultPath": "$.error", "Next": "EmitOrderFailed" },
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ReleaseInventory" }
+      ],
       "Next": "AuthorizePayment"
     },
     "AuthorizePayment": {
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AuthorizePaymentFn}",
+        "Payload": { "orderId.$": "$.orderId", "token.$": "States.Format('{}-pay', $.orderId)" }
+      },
+      "ResultPath": "$.payment",
+      "TimeoutSeconds": 30,
       "Retry": [{ "ErrorEquals": ["TransientError"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2.0 }],
-      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ReleaseInventory" }],
+      "Catch": [
+        { "ErrorEquals": ["CardDeclined"], "ResultPath": "$.error", "Next": "ReleaseInventory" },
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "VoidPayment" }
+      ],
       "Next": "CommitLedger"
     },
     "CommitLedger": {
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${CommitLedgerFn}",
+        "Payload": { "orderId.$": "$.orderId", "token.$": "States.Format('{}-ledger', $.orderId)" }
+      },
+      "ResultPath": "$.ledger",
       "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "VoidPayment" }],
       "Next": "EmitOrderConfirmed"
     },
     "VoidPayment": {
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${VoidPaymentFn}",
+        "Payload": { "orderId.$": "$.orderId", "token.$": "States.Format('{}-void', $.orderId)" }
+      },
+      "ResultPath": "$.void",
       "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 5, "BackoffRate": 2.0 }],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "AlertOps" }],
       "Next": "ReleaseInventory"
     },
     "ReleaseInventory": {
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ReleaseInventoryFn}",
+        "Payload": { "orderId.$": "$.orderId", "token.$": "States.Format('{}-release', $.orderId)" }
+      },
+      "ResultPath": "$.release",
       "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 5, "BackoffRate": 2.0 }],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "AlertOps" }],
       "Next": "EmitOrderFailed"
     },
-    "EmitOrderConfirmed": { "Type": "Task", "Resource": "arn:aws:states:::events:putEvents", "End": true },
-    "EmitOrderFailed":    { "Type": "Task", "Resource": "arn:aws:states:::events:putEvents", "End": true }
+    "AlertOps": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage",
+      "Parameters": { "QueueUrl": "${OpsDlqUrl}", "MessageBody.$": "$" },
+      "Next": "CompensationFailed"
+    },
+    "CompensationFailed": { "Type": "Fail", "Error": "CompensationFailed" },
+    "EmitOrderConfirmed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::events:putEvents",
+      "Parameters": { "Entries": [{ "EventBusName": "${OrdersBus}", "Source": "orders.saga", "DetailType": "OrderConfirmed", "Detail": { "orderId.$": "$.orderId" } }] },
+      "End": true
+    },
+    "EmitOrderFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::events:putEvents",
+      "Parameters": { "Entries": [{ "EventBusName": "${OrdersBus}", "Source": "orders.saga", "DetailType": "OrderFailed", "Detail": { "orderId.$": "$.orderId" } }] },
+      "End": true
+    }
   }
 }</code></pre>
 
@@ -321,7 +376,7 @@ const ordersPipe = new pipes.CfnPipe(this, "OrdersToSagaPipe", {
             <strong>Step Functions Saga &amp; Workflow Types:</strong> <a href="https://docs.aws.amazon.com/step-functions/latest/dg/concepts-standard-vs-express.html" target="_blank" rel="noopener">AWS Step Functions &mdash; Standard vs. Express Workflows</a> and <a href="https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/saga-orchestration.html" target="_blank" rel="noopener">AWS Prescriptive Guidance &mdash; Saga Orchestration Pattern</a>.
           </li>
           <li>
-            <strong>ECS Graceful Shutdown:</strong> <a href="https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-stopping.html" target="_blank" rel="noopener">Amazon ECS Developer Guide &mdash; Task Stopping Sequence &amp; SIGTERM</a>.
+            <strong>ECS Graceful Shutdown:</strong> <a href="https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-lifecycle-explanation.html" target="_blank" rel="noopener">Amazon ECS Developer Guide &mdash; Task Stopping Sequence &amp; SIGTERM</a>.
           </li>
         </ul>
 
@@ -330,6 +385,11 @@ const ordersPipe = new pipes.CfnPipe(this, "OrdersToSagaPipe", {
           <p style="margin: 0;">
             Before moving to <strong>Lesson 0050 (OIDC CI/CD, SLO Dashboards, Chaos Drill &amp; Interview Defense)</strong>, ask me anything that still feels subtle&mdash;for example: <em>"How do we handle a DynamoDB Stream shard bisecting when a single poison record fails?"</em> or <em>"When should a Fargate service talk to Aurora directly instead of via Lambda?"</em>
           </p>
+        </div>
+
+        <div class="callout">
+          <div class="callout-title">Use It in Your Own Project</div>
+          <p style="margin: 0;">CloudPulse is the reference. You apply this lesson in <a href="../reference/projects.html#project-3">Project 3</a>, stage B (connect the two projects with events).</p>
         </div>
 
         <footer class="lesson-footer">
@@ -342,7 +402,7 @@ const ordersPipe = new pipes.CfnPipe(this, "OrdersToSagaPipe", {
       <aside class="sidenote-rail" aria-label="Margin notes">
         <div class="sidenote">
           <strong>RDS Proxy Pinning Gotcha</strong>
-          If your Fargate code runs session-level <code>SET TIME ZONE</code> or unnamed prepared statements over a connection, RDS Proxy <em>pins</em> that backend Aurora session until the client disconnects&mdash;reducing pooling efficiency. Keep transactions stateless and short.
+          If your Fargate code runs session-level <code>SET TIME ZONE</code> or SQL-level <code>PREPARE</code>/<code>EXECUTE</code> over a connection, RDS Proxy <em>pins</em> that backend Aurora session until the client disconnects&mdash;reducing pooling efficiency. Keep transactions stateless and short.
         </div>
         <div class="sidenote">
           <strong>Stream Shard Poison Pill</strong>
@@ -350,7 +410,7 @@ const ordersPipe = new pipes.CfnPipe(this, "OrdersToSagaPipe", {
         </div>
         <div class="sidenote">
           <strong>Saga Execution Naming</strong>
-          Pass <code>idempotencyKey</code> as the Step Functions Standard execution <code>name</code>. AWS rejects a second <code>StartExecution</code> with the same name within 90 days&mdash;giving you free, API-level deduplication.
+          If your own code calls <code>StartExecution</code>, pass <code>idempotencyKey</code> as the execution <code>name</code>: Standard workflows reject a reused name for 90 days. An EventBridge Pipe does not let you set the name, so here the first step must deduplicate with a DynamoDB conditional write on the order ID.
         </div>
       </aside>
     </div>
@@ -418,7 +478,7 @@ console.log(
   )
 );`,
       hints: [
-        "For step execution, write a small helper <code>runWithRetry(fn, arg, maxAttempts)</code> that loops <code>for (let attempt = 1; attempt &lt;= maxAttempts; attempt++)</code>, returns immediately on <code>res.ok</code> or <code>res.retryable === false</code>, and tracks <code>attempts</code>.",
+        "For step execution, write a small helper <code>runWithRetry(fn, arg, maxAttempts)</code> that loops <code>for (let attempt = 1; attempt &lt;= maxAttempts; attempt++)</code>, returns immediately on <code>res.ok</code> or when <code>res.retryable !== true</code>, and tracks <code>attempts</code>.",
         "Reverse compensation order matters: check <code>if (succeeded.includes('authorizePayment')) { handlers.voidPayment(ev); compensationsRun.push('voidPayment'); }</code> BEFORE checking <code>reserveInventory</code> for <code>releaseInventory</code>.",
         "For subscriber delivery, stop retrying early if <code>res.retryable === false</code>, and preserve <code>res.reason || 'DELIVERY_FAILED'</code> on the DLQ item."
       ],
@@ -463,7 +523,7 @@ console.log(
           stepOk = true;
           break;
         }
-        if (res && res.retryable === false) {
+        if (!res || res.retryable !== true) {
           break;
         }
       }

@@ -1,4 +1,4 @@
-// Minimal, dependency-free Node.js 20 ESM Saga step handlers for CloudPulse
+// Minimal, dependency-free Node.js 26 ESM Saga step handlers for CloudPulse
 // tenant onboarding orchestration. Each action is idempotent via tenantId + requestId.
 
 import { DynamoDBClient, UpdateItemCommand } from '@aws-sdk/client-dynamodb';
@@ -25,9 +25,10 @@ export const handler = async (event) => {
           UpdateExpression:
             'SET #status = :reserved, planTier = :tier, lastRequestId = :reqId',
           ConditionExpression:
-            'attribute_not_exists(lastRequestId) OR lastRequestId <> :reqId',
+            'attribute_not_exists(PK) OR lastRequestId = :reqId OR #status = :released',
           ExpressionAttributeNames: { '#status': 'status' },
           ExpressionAttributeValues: {
+            ':released': { S: 'QUOTA_RELEASED' },
             ':reserved': { S: 'QUOTA_RESERVED' },
             ':tier': { S: planTier ?? 'PRO' },
             ':reqId': { S: requestId },
@@ -38,26 +39,33 @@ export const handler = async (event) => {
     }
 
     case 'RELEASE_QUOTA': {
-      await ddb.send(
-        new UpdateItemCommand({
-          TableName: TABLE_NAME,
-          Key: {
-            PK: { S: `TENANT#${tenantId}` },
-            SK: { S: 'METADATA#QUOTA' },
-          },
-          UpdateExpression: 'SET #status = :released, releasedAt = :now',
-          ExpressionAttributeNames: { '#status': 'status' },
-          ExpressionAttributeValues: {
-            ':released': { S: 'QUOTA_RELEASED' },
-            ':now': { S: new Date().toISOString() },
-          },
-        }),
-      );
+      try {
+        await ddb.send(
+          new UpdateItemCommand({
+            TableName: TABLE_NAME,
+            Key: {
+              PK: { S: `TENANT#${tenantId}` },
+              SK: { S: 'METADATA#QUOTA' },
+            },
+            UpdateExpression: 'SET #status = :released, releasedAt = :now',
+            ConditionExpression: 'lastRequestId = :reqId',
+            ExpressionAttributeNames: { '#status': 'status' },
+            ExpressionAttributeValues: {
+              ':released': { S: 'QUOTA_RELEASED' },
+              ':now': { S: new Date().toISOString() },
+              ':reqId': { S: requestId },
+            },
+          }),
+        );
+      } catch (err) {
+        // Another request owns the reservation now, so there is nothing of ours to release.
+        if (err.name !== 'ConditionalCheckFailedException') throw err;
+      }
       return { ...event, quotaReleased: true };
     }
 
     case 'AUTHORIZE_BILLING': {
-      if (event.simulateBillingFailure) {
+      if (event.detail?.simulateBillingFailure) {
         throw new Error('BillingAuthorizationDeclined: card authorization failed');
       }
       return {
@@ -76,7 +84,7 @@ export const handler = async (event) => {
     }
 
     case 'PROVISION_SCHEMA': {
-      if (event.simulateDbFailure) {
+      if (event.detail?.simulateDbFailure) {
         throw new Error('SchemaProvisioningFailed: Aurora RDS Proxy timeout');
       }
       // In production, connects to Aurora via RDS Proxy using IAM auth token

@@ -7,7 +7,7 @@ This cost model quantifies the architectural FinOps decisions built into [saas-p
 - **Traffic:** 50M API requests/month (~19 req/sec avg, ~120 req/sec peak)
 - **Compute:** ECS Fargate ARM64 (`0.5 vCPU / 1 GB RAM`), average **4 tasks** running across 2 AZs
 - **Internal AWS Service Data Transfer:** **10 TB/month** total across S3 backups/exports, DynamoDB streams/queries, ECR image pulls, CloudWatch Logs, and Secrets Manager
-- **Databases:** Aurora PostgreSQL Serverless v2 (avg `1.5 ACU` writer + `0.5 ACU` reader, `100 GB` storage) + DynamoDB (`25M` writes, `50M` reads, `50 GB` storage)
+- **Databases:** Aurora PostgreSQL Serverless v2 (avg `1.5 ACU` writer + `1.5 ACU` reader, because `scaleWithWriter` keeps the reader at least as large as the writer; `100 GB` storage) + DynamoDB (`25M` writes, `50M` reads, `50 GB` storage)
 - **Audit & Telemetry Archive in S3:** `10 TB` accumulated across hot + cold compliance tiers
 
 ---
@@ -43,7 +43,7 @@ Assuming **6 TB/month** goes to S3/DynamoDB and **4 TB/month** goes to ECR/Logs/
 | Capacity Mode | Monthly Read/Write Cost | Storage (50 GB) | Monthly Total | When to Choose |
 | :--- | :--- | :--- | :--- | :--- |
 | **On-Demand (`PAY_PER_REQUEST`)** (implemented) | 25M × \$0.625/M + 50M × \$0.125/M = **\$21.88** | \$12.50 | **\$34.38** | Spiky B2B SaaS / early-to-mid scale; zero throttling surprises |
-| **Provisioned + Auto Scaling** (steady 70% util) | ~14 WCU + ~27 RCU avg ≈ **\$7.20** | \$12.50 | **\$19.70** | Predictable steady-state (>300 WCU/RCU sustained) |
+| **Provisioned + Auto Scaling** (steady 70% util) | ~14 WCU + ~27 RCU avg ≈ **\$9.20** | \$12.50 | **\$21.70** | Predictable steady-state (>300 WCU/RCU sustained) |
 
 *(Note: Using `us-east-1` On-Demand pricing post-Nov 2024 50% reduction: ~\$0.625/M WRU, ~\$0.125/M RRU.)*
 
@@ -51,12 +51,12 @@ Assuming **6 TB/month** goes to S3/DynamoDB and **4 TB/month** goes to ECR/Logs/
 
 | Deployment Model | Compute Cost/mo | Storage + I/O (100 GB) | Monthly Total | Tradeoff |
 | :--- | :--- | :--- | :--- | :--- |
-| **Serverless v2 (`0.5–8 ACU`, avg 2.0 ACU total)** (implemented) | 2.0 ACU × 730h × \$0.12 = **\$175.20** | ~\$12.00 | **\$187.20** | Scales sub-second for bursty onboarding/billing without over-provisioning |
+| **Serverless v2 (`0.5–8 ACU`, avg 3.0 ACU total)** (implemented) | 3.0 ACU × 730h × \$0.12 = **\$262.80** | ~\$12.00 | **\$274.80** | Scales sub-second for bursty onboarding/billing without over-provisioning |
 | **Provisioned 2 × `db.r6g.large` (Multi-AZ)** | 2 × 730h × \$0.26 = **\$379.60** | ~\$12.00 | **\$391.60** | Cheaper only if sustained utilization > 3.2 ACU 24/7 with 1-Yr RI |
 
 ---
 
-## 3. S3 Lifecycle Tiers (10 TB Telemetry & Compliance Archive)
+## 3. S3 Lifecycle Tiers (10 TB Telemetry & Compliance Archive) — design only, no bucket in the stack yet
 
 For immutable telemetry exports and VPC Flow/audit logs (`10 TB` = `10,240 GB` total):
 
@@ -75,7 +75,22 @@ For immutable telemetry exports and VPC Flow/audit logs (`10 TB` = `10,240 GB` t
 | :--- | :--- |
 | VPC Networking (2 NATs + Gateway & PrivateLink Endpoints) | \$179.66 |
 | Compute (ECS Fargate ARM64 + Lambda Saga) | \$59.50 |
-| Ingress & Security (ALB + API Gateway HTTP API + WAFv2 + KMS) | \$54.00 |
-| Data Tier (Aurora Serverless v2 + RDS Proxy + DynamoDB + SQS) | \$244.00 |
+| Ingress & Security (HTTP API \$50 + WAFv2 \$38 + ALB ~\$22 + KMS ~\$2) | \$112.00 |
+| Data Tier (Aurora Serverless v2 \$275 + RDS Proxy \$88, 8 ACU minimum + DynamoDB \$34 + SQS) | \$398.00 |
 | Storage & Observability (S3 Lifecycle + CloudWatch Logs/Alarms) | \$88.00 |
-| **Estimated Production Baseline** | **~\$625 / month** |
+| **Estimated Production Baseline** | **~\$837 / month** |
+
+### What it costs if you deploy it and forget it
+
+With zero traffic, the `production` CDK stack still bills roughly **\$385 / month** (about \$13 / day):
+
+| Always-on item | Idle cost / month |
+| :--- | :--- |
+| 2 NAT Gateways + 2 public IPv4 addresses | \$73.00 |
+| 5 Interface Endpoints × 2 AZs | \$73.00 |
+| Aurora writer + reader at 0.5 ACU each | \$87.60 |
+| RDS Proxy (8 ACU minimum) | \$87.60 |
+| 2 Fargate tasks (0.5 vCPU / 1 GB) | \$28.84 |
+| ALB, WAF, KMS, secrets, Container Insights, alarms | ~\$33.00 |
+
+The companion Terraform VPC would add another ~\$146 / month. Destroy both the same day.

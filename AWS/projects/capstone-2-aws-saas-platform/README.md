@@ -1,6 +1,8 @@
 # CloudPulse — Multi-Tenant Production AWS SaaS Platform
 
-**CloudPulse** is a resume-grade, production-architected multi-tenant B2B SaaS telemetry and billing platform on AWS. It demonstrates end-to-end Infrastructure as Code (AWS CDK v2 + Terraform), zero-trust networking, federated OIDC CI/CD with shift-left compliance (`cdk-nag`), polyglot persistence (DynamoDB + Aurora Serverless v2 via RDS Proxy), distributed Saga orchestration, and SLO-driven observability with automated canary rollback.
+**CloudPulse** is a resume-grade, production-architected multi-tenant B2B SaaS telemetry and billing platform on AWS. It demonstrates end-to-end Infrastructure as Code (AWS CDK v2 + Terraform), zero-trust networking, federated OIDC CI/CD with shift-left compliance (`cdk-nag`), polyglot persistence (DynamoDB + Aurora Serverless v2 via RDS Proxy), distributed Saga orchestration, and SLO-driven observability with an automated post-deploy rollback guard.
+
+> **How this course uses CloudPulse:** as a reference to study with Lessons 0048 to 0050. Your own senior project is [OrderFlow Platform](../../reference/projects.html#project-3). Deploying CloudPulse is optional.
 
 ---
 
@@ -83,14 +85,33 @@ flowchart TB
 | :--- | :--- |
 | [infra/cdk/lib/saas-platform-stack.ts](infra/cdk/lib/saas-platform-stack.ts) | Primary AWS CDK v2 TypeScript stack (VPC, PrivateLink, KMS, Cognito, WAFv2, API GW, ALB, ECS Fargate ARM64, Aurora/RDS Proxy, DynamoDB, SQS/DLQ, EventBridge, Step Functions Saga, CloudWatch SLOs) |
 | [infra/cdk/bin/cloudpulse.ts](infra/cdk/bin/cloudpulse.ts) | CDK app entrypoint with `cdk-nag` `AwsSolutionsChecks` enforcement |
-| [services/saga/index.mjs](services/saga/index.mjs) | Dependency-free Node.js 20 ARM64 Saga step & compensation handlers |
+| [services/saga/index.mjs](services/saga/index.mjs) | Dependency-free Node.js 26 ARM64 Saga step & compensation handlers |
 | [clients/android/CloudPulseApiClient.kt](clients/android/CloudPulseApiClient.kt) | Android Kotlin `OkHttp` client: Cognito JWT auth, `Idempotency-Key`, W3C `traceparent`, Full Jitter backoff, and two-step Pre-Signed S3 uploads |
-| [infra/terraform/main.tf](infra/terraform/main.tf) | Companion Terraform foundation: S3 remote state backend, Multi-AZ VPC + PrivateLink, and GitHub Actions OIDC IAM Role (zero static keys) |
+| [infra/terraform/main.tf](infra/terraform/main.tf) | Terraform bootstrap: S3 remote state and two GitHub Actions OIDC roles, one that deploys and a read-only one for pull requests (zero static keys) |
+| [infra/terraform-network-exercise/main.tf](infra/terraform-network-exercise/main.tf) | Study exercise: the CDK network rewritten in Terraform. Never run it beside the CDK stack |
 | [infra/terraform/variables.tf](infra/terraform/variables.tf) | Validated Terraform input variables |
-| [.github/workflows/deploy.yml](.github/workflows/deploy.yml) | GitHub Actions OIDC pipeline: `tsc`, `cdk synth` + `cdk-nag`, PR `cdk diff`, and canary deploy with 5-minute CloudWatch SLO rollback guard |
+| [.github/workflows/deploy.yml](.github/workflows/deploy.yml) | GitHub Actions OIDC pipeline: `tsc`, `cdk synth` + `cdk-nag`, PR `cdk diff`, and a rolling deploy followed by a 5-minute CloudWatch SLO rollback guard |
 | [docs/adr/0001-ecs-fargate-vs-eks.md](docs/adr/0001-ecs-fargate-vs-eks.md) | Architecture Decision Record justifying ECS Fargate Graviton over EKS |
 | [docs/runbooks/az-failover-and-dlq-redrive.md](docs/runbooks/az-failover-and-dlq-redrive.md) | Production incident runbook for Multi-AZ failover & safe SQS DLQ redrive |
 | [docs/finops-cost-model.md](docs/finops-cost-model.md) | Detailed FinOps monthly cost model (NAT vs. PrivateLink, Graviton/Savings Plans, S3 Lifecycle) |
+
+---
+
+### Not implemented yet (you build these)
+
+This repository is infrastructure plus a client. These parts are described below but have no code yet:
+
+- **API service:** no source, no Dockerfile. The ECS service needs an ARM64 image with `/health`, `/v1/telemetry` and `/v1/uploads/presign`.
+- **Queue and stream consumers:** nothing reads the SQS ingestion queue or the DynamoDB stream.
+- **S3:** no bucket, so pre-signed uploads and lifecycle tiering are design only.
+- **Saga side effects:** billing and Aurora schema steps are stubs that return success.
+- **Tests:** none for the stack, the saga handler or the client.
+- **Tenant isolation:** Cognito access tokens carry no `custom:tenant_id` by default. Add a pre token generation trigger that puts it there, and make the API read the tenant from the verified token, never from the request body.
+- **Alert inbox:** pass `--context alertEmail=you@example.com` and confirm the subscription email, or alarms reach nobody.
+
+Good starting points you already have: the Capstone 1 API and Dockerfile for the service, and `projects/hands-on-labs/lib/events-lab.ts` for the queue consumer.
+
+Do not claim any of these on a resume until you have built and run them.
 
 ---
 
@@ -100,7 +121,7 @@ flowchart TB
 | :--- | :--- |
 | **Operational Excellence** | 100% IaC (CDK v2 + Terraform), automated `cdk-nag` policy-as-code in CI, CloudWatch SLO dashboard, and versioned runbooks + ADRs. |
 | **Security** | Zero static CI/CD keys (GitHub OIDC), WAFv2 OWASP/SQLi + rate limiting, Cognito OIDC JWT validation, KMS CMK with annual rotation across all stores, distinct ECS Execution vs. Task IAM Roles, isolated DB subnets. |
-| **Reliability** | Multi-AZ VPC, Aurora Serverless v2 writer + reader behind RDS Proxy, ECS Deployment Circuit Breaker + automated 5-min CloudWatch canary rollback guard, SQS DLQ (`maxReceiveCount: 3`), Step Functions Saga compensations. |
+| **Reliability** | Multi-AZ VPC, Aurora Serverless v2 writer + reader behind RDS Proxy, ECS Deployment Circuit Breaker + automated 5-minute post-deploy rollback guard, SQS DLQ (`maxReceiveCount: 3`), Step Functions Saga compensations. |
 | **Performance Efficiency** | Graviton ARM64 compute (ECS Fargate + Lambda), DynamoDB single-table `PK/SK` + `GSI1` for single-digit-ms hot writes, RDS Proxy connection pooling, ALB + CPU target-tracking autoscaling. |
 | **Cost Optimization** | S3 & DynamoDB Gateway Endpoints (\$0/GB) + PrivateLink Interface Endpoints saving ~66% on VPC data processing, ARM64 Fargate (-20% vs. x86), Aurora Serverless v2 auto-scaling (`0.5–8 ACU`), S3 Lifecycle tiering (-75%). |
 | **Sustainability** | AWS Graviton ARM64 processors (higher perf/watt), serverless auto-scaling (`minCapacity: 0.5 ACU` off-peak), and S3 Lifecycle archiving to Glacier Deep Archive. |
@@ -111,28 +132,62 @@ flowchart TB
 
 ### Prerequisites
 - AWS Account bootstrapped for CDK (`npx cdk bootstrap aws://<ACCOUNT_ID>/us-east-1`)
-- Node.js 20+, Terraform >= 1.9, AWS CLI v2
+- Node.js 24, Terraform >= 1.10, AWS CLI v2, GitHub CLI
+
+### Step 0: Give it its own repository
+GitHub only runs workflows found in `.github/workflows` at the **root** of a repository. Copy this folder into a new GitHub repository first; inside the course folder the pipeline never runs.
 
 ### Step 1: Provision OIDC Role & Remote State Foundation (Terraform)
 ```bash
-# 1. Create the S3 state bucket & DynamoDB lock table once per account, then:
+# 1. Create a versioned state bucket once per account (names are global, so pick your own)
+aws s3api create-bucket --bucket <YOUR_STATE_BUCKET> --region us-east-1
+aws s3api put-bucket-versioning --bucket <YOUR_STATE_BUCKET> --versioning-configuration Status=Enabled
+
+# 2. Look up the GitHub IDs used in the OIDC subject
+gh api repos/<YOUR_GITHUB_ORG>/<YOUR_REPO> --jq '{owner: .owner.id, repo: .id}'
+
 cd infra/terraform
-terraform init
-terraform apply -var="github_org=<YOUR_GITHUB_ORG>"
+terraform init -backend-config="bucket=<YOUR_STATE_BUCKET>"
+terraform apply -var="github_org=<YOUR_GITHUB_ORG>" -var="github_repo=<YOUR_REPO>" \
+  -var="github_owner_id=<OWNER_ID>" -var="github_repo_id=<REPO_ID>"
 ```
-Copy the `github_deploy_role_arn` output into your GitHub repository variable `AWS_DEPLOY_ROLE_ARN`.
+Copy two outputs into GitHub repository variables: `github_deploy_role_arn` into `AWS_DEPLOY_ROLE_ARN`, and `github_preview_role_arn` into `AWS_PREVIEW_ROLE_ARN`. Pull requests only ever get the preview role.
 
 ### Step 2: Validate & Deploy Application Platform (AWS CDK v2)
 ```bash
 cd infra/cdk
-npm ci
+npm install   # first time only: commit the package-lock.json it creates, then use npm ci
 npm run typecheck
-npx cdk synth --context env=production --strict
-npx cdk deploy CloudPulse-production --context env=production
+npx cdk synth --context env=staging --strict
+npx cdk deploy CloudPulse-staging --context env=staging
 ```
+
+The first deploy has no image yet, so it creates the ECR repository and starts **zero tasks**. Then push your image and deploy again with its tag:
+
+```bash
+REPO=<EcrRepositoryUri output>
+aws ecr get-login-password | docker login --username AWS --password-stdin "${REPO%%/*}"
+docker buildx build --platform linux/arm64 --tag "$REPO:v1" --push ../../services/api
+npx cdk deploy CloudPulse-staging --context env=staging --context imageTag=v1
+```
+
+Set the GitHub variable `ECR_REPOSITORY_URI` to the production repository URI before using the pipeline.
 
 ### Step 3: Automated OIDC CI/CD
 Every pull request runs TypeScript checks, `cdk-nag` compliance validation, and `cdk diff`. Merging to `main` triggers an OIDC-authenticated deployment followed by a 5-minute CloudWatch SLO observation loop in [.github/workflows/deploy.yml](.github/workflows/deploy.yml) that automatically rolls back the ECS task definition if `5xx`, `p99 latency`, or `DLQ` alarms fire.
+
+---
+
+### Step 4: Tear it down the same day
+
+Idle, this stack costs roughly **$385 a month** (about $13 a day). Set an AWS Budgets alert before you deploy, and practise with staging:
+
+```bash
+npx cdk deploy CloudPulse-staging --context env=staging
+npx cdk destroy CloudPulse-staging --context env=staging
+```
+
+Avoid deploying `production` for practice. Aurora has deletion protection there, and Aurora, DynamoDB, KMS, ECR, Cognito and the log groups are kept after `cdk destroy`. You must delete them by hand or they keep billing and block the next deploy.
 
 ---
 
@@ -141,10 +196,10 @@ Every pull request runs TypeScript checks, `cdk-nag` compliance validation, and 
 Copy and tailor metrics to your measured benchmark results:
 
 - **Platform & IaC:** *"Architected and provisioned a Multi-AZ, multi-tenant SaaS platform (**CloudPulse**) using **AWS CDK v2 (TypeScript)** and **Terraform**, enforcing **cdk-nag** AWS Solutions security compliance and isolated 3-tier VPC networking."*
-- **FinOps & Networking:** *"Reduced VPC data-transfer costs by **~66% (\$347/mo at 10 TB/mo)** by routing S3/DynamoDB traffic through free **VPC Gateway Endpoints** and control-plane/ECR pulls through **AWS PrivateLink**, avoiding \$0.045/GB NAT Gateway processing fees."*
-- **Security & CI/CD:** *"Eliminated static AWS access keys across CI/CD by implementing **GitHub Actions OIDC federation** (`sts:AssumeRoleWithWebIdentity`) scoped to branch/environment claims, paired with **automated 5-minute CloudWatch SLO canary rollback guards**."*
+- **FinOps & Networking:** *"Modelled a **~66% cut in VPC data-transfer cost (\$347/mo at an assumed 10 TB/mo)** by routing S3/DynamoDB traffic through free **VPC Gateway Endpoints** and control-plane/ECR pulls through **AWS PrivateLink**, avoiding \$0.045/GB NAT Gateway processing fees."*
+- **Security & CI/CD:** *"Eliminated static AWS access keys across CI/CD by implementing **GitHub Actions OIDC federation** (`sts:AssumeRoleWithWebIdentity`) scoped to branch/environment claims, paired with **an automated 5-minute post-deploy CloudWatch SLO rollback guard**."*
 - **Data & Distributed Systems:** *"Engineered a polyglot persistence tier splitting high-throughput telemetry into **DynamoDB** (single-table `PK/SK` + `GSI` + Streams) and ACID billing ledgers into **Aurora PostgreSQL Serverless v2** behind **RDS Proxy** (IAM auth + connection multiplexing), orchestrated by an idempotent **Step Functions Saga** with compensating rollbacks."*
-- **Compute & Reliability:** *"Migrated containerized API workloads to **ECS Fargate on Graviton (ARM64)** with strict Execution vs. Task IAM Role separation, WAFv2 + Cognito JWT edge protection, and ECS Deployment Circuit Breakers achieving a **99.9% availability SLO**."*
+- **Compute & Reliability:** *"Deployed a containerized API on **ECS Fargate on Graviton (ARM64)** with strict Execution vs. Task IAM Role separation, WAFv2 + Cognito JWT edge protection, and ECS Deployment Circuit Breakers, with alarms for a **99.9% availability SLO target** (load-tested at <YOUR_RPS> req/s, p99 <YOUR_P99> ms)."*
 
 ---
 
@@ -190,6 +245,6 @@ Copy and tailor metrics to your measured benchmark results:
 See [clients/android/CloudPulseApiClient.kt](clients/android/CloudPulseApiClient.kt) for the reference Kotlin `OkHttpClient` client connecting a mobile app cleanly to CloudPulse:
 
 - **Singleton Connection Pool:** Reuses TCP + TLS 1.3 sockets across API Gateway / ALB (`ConnectionPool`) while bounding connect/read/write timeouts.
-- **Auth, Idempotency & Tracing Interceptors:** Attaches `Authorization: Bearer <Cognito-PKCE-JWT>`, generates a per-mutation `Idempotency-Key` UUID before retries, and propagates W3C `traceparent` into X-Ray/ADOT.
+- **Auth, Idempotency & Tracing Interceptors:** Attaches `Authorization: Bearer <Cognito-PKCE-JWT>`, generates a per-mutation `Idempotency-Key` UUID before retries, and sends a W3C `traceparent` header the API can log. (HTTP APIs do not emit X-Ray traces; add an ADOT collector sidecar to the ECS task to export spans.)
 - **Direct-to-S3 Pre-Signed PUT Upload:** Requests a short-lived pre-signed URL from the API, then streams large attachments directly from Android `ContentResolver` to S3 so binaries never transit API Gateway, ALB, or ECS Fargate.
 - **Resilient Backoff:** Honors `429 Retry-After` and retries `503` using bounded Full Jitter exponential backoff.

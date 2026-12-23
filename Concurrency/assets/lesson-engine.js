@@ -49,7 +49,8 @@
       labsPassed: [],
       quizAnswers: {},
       quizCorrect: 0,
-      completed: false
+      completed: false,
+      drafts: {}
     };
 
     function loadState() {
@@ -89,7 +90,8 @@
         return acc + (q && lessonState.quizAnswers[qIdx] === q.correct ? 1 : 0);
       }, 0);
       lessonState.quizCorrect = quizCorrect;
-      lessonState.completed = (labsCount === totalLabs && quizCorrect === QUIZZES.length);
+      // Stays true once earned, so retaking a quiz for review never erases progress.
+      lessonState.completed = lessonState.completed || (labsCount === totalLabs && quizCorrect === QUIZZES.length);
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(lessonState));
       } catch (e) {}
@@ -111,7 +113,12 @@
       labIds.forEach((id) => {
         const ta = document.getElementById(`code-lab-${id}`);
         if (!ta) return;
-        ta.value = LABS[id].starter;
+        const draft = lessonState.drafts[id];
+        ta.value = typeof draft === 'string' ? draft : LABS[id].starter;
+        ta.addEventListener('input', () => {
+          lessonState.drafts[id] = ta.value;
+          saveState();
+        });
         ta.addEventListener('keydown', (e) => {
           if (e.key === 'Tab') {
             e.preventDefault();
@@ -119,6 +126,7 @@
             const end = ta.selectionEnd;
             ta.value = ta.value.substring(0, start) + '  ' + ta.value.substring(end);
             ta.selectionStart = ta.selectionEnd = start + 2;
+            ta.dispatchEvent(new Event('input'));
           } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
             e.preventDefault();
             runLab(id);
@@ -139,12 +147,18 @@
       resultsEl.classList.add('visible');
       resultsEl.innerHTML = '<div style="color:var(--text-muted);">Running tests...</div>';
 
+      // Created before the tests run because some labs instrument setTimeout.
+      let watchdog;
+      const hung = new Promise((_, reject) => {
+        watchdog = setTimeout(() => reject(new Error('Tests did not finish in 15s. A promise in your code probably never resolves (deadlock or missing wake-up).')), 15000);
+      });
+
       try {
         const factory = new Function(
           `"use strict";\n${ta.value}\nif (typeof ${lab.fnName} !== 'function') { throw new Error('Symbol ${lab.fnName} is not defined.'); }\nreturn ${lab.fnName};`
         );
         const userSymbol = factory();
-        const outcomes = await lab.tests(userSymbol);
+        const outcomes = await Promise.race([lab.tests(userSymbol), hung]);
         const allPassed = outcomes.every((o) => o.passed);
 
         resultsEl.innerHTML = outcomes.map((o) => {
@@ -163,6 +177,8 @@
       } catch (err) {
         resultsEl.innerHTML = `<div class="test-case test-fail">✗ Syntax / Runtime Error: ${escapeHtml(err.message)}</div>`;
         markLabStatus(id, false, '✗ Error');
+      } finally {
+        clearTimeout(watchdog);
       }
     }
 
@@ -205,6 +221,8 @@
       const ta = document.getElementById(`code-lab-${id}`);
       const resultsEl = document.getElementById(`results-lab-${id}`);
       if (ta && lab) ta.value = lab.starter;
+      delete lessonState.drafts[id];
+      saveState();
       if (resultsEl) resultsEl.classList.remove('visible');
     }
 

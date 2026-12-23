@@ -24,7 +24,7 @@
 
   <main class="container">
     <section class="hero">
-      <div class="eyebrow">Phase 5 · Lesson 15 · Storage &amp; Network Resilience</div>
+      <div class="eyebrow">Lesson 15 · Storage &amp; Network Resilience</div>
       <h1>Room/SQLite WAL Contention, Single-Flight Caching &amp; Retries</h1>
       <p class="hero-sub">
         Local persistence and network retries fail in production for the same reason: uncoordinated concurrency around shared bottlenecks.
@@ -58,15 +58,15 @@
           <h3 style="margin-top:0; color:var(--accent);">1. SQLite WAL: N Readers + 1 Writer</h3>
           <p style="color:var(--text-muted); margin-bottom:0;">
             In legacy <strong>Rollback Journal</strong> mode, writers acquire an <code>EXCLUSIVE</code> lock on the database file and stall every reader; readers hold <code>SHARED</code> locks and stall writers.<br/><br/>
-            With <strong>Write-Ahead Logging (WAL)</strong> (Room's default on API 16+), writes append committed pages to <code>-wal</code> instead of mutating the main database file in place. Readers resolve a snapshot mark via the <code>-shm</code> index, so <strong>multiple readers run concurrently alongside one writer</strong>. However, SQLite still allows <strong>only one active writer at a time</strong>—a second concurrent writer hits <code>SQLITE_BUSY</code> once <code>busy_timeout</code> expires.
+            With <strong>Write-Ahead Logging (WAL)</strong> (Room's default, except on low-RAM devices), writes append committed pages to <code>-wal</code> instead of mutating the main database file in place. Readers resolve a snapshot mark via the <code>-shm</code> index, so <strong>multiple readers run concurrently alongside one writer</strong>. However, SQLite still allows <strong>only one active writer at a time</strong>—a second concurrent writer hits <code>SQLITE_BUSY</code> once <code>busy_timeout</code> expires.
           </p>
         </div>
 
         <div class="card">
           <h3 style="margin-top:0; color:var(--purple);">2. Room <code>withTransaction</code> &amp; Deadlock Hazards</h3>
           <p style="color:var(--text-muted); margin-bottom:0;">
-            Room's <code>withTransaction { ... }</code> acquires a dedicated transaction thread/connection and stores a <code>TransactionElement</code> in the coroutine's <code>CoroutineContext</code> (<a href="https://kotlinlang.org/docs/coroutines-guide.html" target="_blank" rel="noopener">Kotlin Coroutines Guide</a>).<br/><br/>
-            <strong>The trap:</strong> Switching to an unrelated dispatcher (<code>withContext(Dispatchers.IO)</code>) or launching a blocking <code>runBlocking</code> DAO query onto another thread while holding the single write connection causes self-deadlock: the inner query waits for the write connection already held by the outer transaction! Mixing a coroutine <code>Mutex</code> with <code>withTransaction</code> in inconsistent lock order produces classic AB-BA deadlocks.
+            Room's <code>withTransaction { ... }</code> acquires a dedicated transaction thread/connection and stores a <code>TransactionElement</code> in the coroutine's <code>CoroutineContext</code> (<a href="https://kotlinlang.org/docs/coroutines-guide.html" target="_blank" rel="noopener">Kotlin Coroutines Guide</a>). This is the Room 2.x API (<code>androidx.room</code>). Room 3 (<code>androidx.room3</code>, stable since July 2026) is coroutine-only, needs a <code>SQLiteDriver</code>, and uses <code>withWriteTransaction { ... }</code>.<br/><br/>
+            <strong>The trap:</strong> Calling a <em>blocking</em> DAO method on another thread, or wrapping a DAO call in <code>runBlocking</code>, while the transaction is open causes self-deadlock: the inner query waits for the write connection the outer transaction holds. A <code>suspend</code> DAO call inside <code>withContext(Dispatchers.IO)</code> is safe, because it inherits the <code>TransactionElement</code> and hops back to the transaction thread, but it gains you nothing. Mixing a coroutine <code>Mutex</code> with <code>withTransaction</code> in inconsistent lock order produces classic AB-BA deadlocks.
           </p>
         </div>
 
@@ -227,18 +227,22 @@ suspend fun getUser(id: String): User = coroutineScope {
           </div>
           <div>
             <div class="compare-head"><span class="tag-good">✓ SENIOR PATTERN: Atomic Map + <code>finally</code> Eviction</span></div>
-<pre>private val mutex = Mutex()
+<pre>// externalScope = app-lifetime CoroutineScope(SupervisorJob() + Dispatchers.Default)
+private val mutex = Mutex()
 private val inFlight = HashMap&lt;String, Deferred&lt;User&gt;&gt;()
 
-suspend fun getUser(id: String): User = coroutineScope {
-    val (deferred, isOwner) = mutex.withLock {
-        inFlight[id]?.let { it to false } ?: async {
-            try { api.fetchUser(id) } finally {
-                mutex.withLock { inFlight.remove(id) }
+suspend fun getUser(id: String): User {
+    val deferred = mutex.withLock {
+        inFlight.getOrPut(id) {
+            // NOT the caller's scope: cancelling caller 1 must not fail callers 2..N
+            externalScope.async {
+                try { api.fetchUser(id) } finally {
+                    withContext(NonCancellable) { mutex.withLock { inFlight.remove(id) } }
+                }
             }
-        }.let { inFlight[id] = it; it to true }
+        }
     }
-    deferred.await()
+    return deferred.await() // cancelling a caller cancels only its await()
 }</pre>
           </div>
         </div>
@@ -296,8 +300,8 @@ suspend fun getUser(id: String): User = coroutineScope {
           </div>
           <div>
             <div class="compare-head"><span class="tag-good">✓ SENIOR PATTERN: Full Jitter + One Key Per Operation</span></div>
-<pre>suspend fun submitPayment(req: PaymentReq): Receipt {
-    val idempotencyKey = UUID.randomUUID().toString()
+<pre>// Key is created once per user action and persisted with it (survives process death)
+suspend fun submitPayment(idempotencyKey: String, req: PaymentReq): Receipt {
     var attempt = 0
     while (true) {
         try {
@@ -305,9 +309,11 @@ suspend fun getUser(id: String): User = coroutineScope {
         } catch (e: HttpException) {
             if (e.code() in 400..499 &amp;&amp; e.code() != 429) throw e
             if (attempt &gt;= 3) throw e
-            val cap = minOf(4_000L, 200L * (1L shl attempt++))
-            delay(Random.nextLong(0L, cap + 1L)) // Full Jitter
+        } catch (e: IOException) { // timeout: the server may have charged already
+            if (attempt &gt;= 3) throw e
         }
+        val cap = minOf(4_000L, 200L * (1L shl attempt++))
+        delay(Random.nextLong(0L, cap + 1L)) // Full Jitter
     }
 }</pre>
           </div>
@@ -382,9 +388,9 @@ suspend fun getUser(id: String): User = coroutineScope {
       <article class="lab-card" id="lab-3">
         <div class="lab-header">
           <div>
-            <span class="lab-badge">LAB 15.3 · SQLITE WAL COORDINATOR</span>
-            <h3 style="margin:8px 0 4px;"><code>WalDbCoordinator</code> — Concurrent Readers, Exclusive Writer, Fair Wakeup</h3>
-            <p style="margin:0; color:var(--text-muted); font-size:0.93rem;">Implement <code>read(fn)</code> and <code>write(fn)</code> on <code>WalDbCoordinator</code> allowing N concurrent readers simultaneously while giving writers exclusive access without starving readers.</p>
+            <span class="lab-badge">LAB 15.3 · READERS-WRITER LOCK (ROLLBACK-JOURNAL MODEL)</span>
+            <h3 style="margin:8px 0 4px;"><code>RwDbCoordinator</code> — Concurrent Readers, Exclusive Writer, Fair Wakeup</h3>
+            <p style="margin:0; color:var(--text-muted); font-size:0.93rem;">Implement <code>read(fn)</code> and <code>write(fn)</code> on <code>RwDbCoordinator</code> allowing N concurrent readers while giving writers exclusive access without starving readers. <strong>This is how the old rollback journal behaves, not WAL:</strong> in WAL, readers keep running during a write and only writers wait for each other.</p>
           </div>
           <span class="lab-status" id="status-lab-3">Not Run</span>
         </div>
@@ -438,9 +444,9 @@ suspend fun getUser(id: String): User = coroutineScope {
       </div>
 
       <div class="footer-nav">
-        <a class="btn" href="0014-android-frame-budgets-compose-mvi.html">← Lesson 14</a>
-        <a class="btn" href="../master_plan.html">Master Plan Legend</a>
-        <a class="btn primary" href="0016-workmanager-foreground-process-death.html">Lesson 16 →</a>
+        <a class="btn" href="0036-binder-anr-strictmode-perfetto.html">← Lesson 36: Binder, ANRs &amp; Perfetto</a>
+        <a class="btn" href="../master_plan.html">Master Plan (step 21 of 53)</a>
+        <a class="btn primary" href="0016-workmanager-foreground-process-death.html">Next: Lesson 16: WorkManager →</a>
       </div>
     </section>
   </main>
@@ -662,7 +668,7 @@ suspend fun getUser(id: String): User = coroutineScope {
           'Wrap `return await promise;` in `try { ... } finally { if (this.inFlight.get(key) === promise) this.inFlight.delete(key); }` so errors also clear the key.'
         ],
         solution: `class SingleFlightCache {\n  constructor() {\n    this.inFlight = new Map();\n  }\n\n  async singleFlight(key, fetchFn) {\n    if (this.inFlight.has(key)) {\n      return await this.inFlight.get(key);\n    }\n    const promise = Promise.resolve().then(() => fetchFn());\n    this.inFlight.set(key, promise);\n    try {\n      return await promise;\n    } finally {\n      if (this.inFlight.get(key) === promise) {\n        this.inFlight.delete(key);\n      }\n    }\n  }\n}`,
-        kotlinEquivalent: `class SingleFlightCache<K, V> {\n    private val mutex = Mutex()\n    private val inFlight = HashMap<K, Deferred<V>>()\n\n    suspend fun singleFlight(key: K, fetch: suspend () -> V): V = coroutineScope {\n        val deferred = mutex.withLock {\n            inFlight[key] ?: async {\n                try { fetch() } finally { mutex.withLock { inFlight.remove(key) } }\n            }.also { inFlight[key] = it }\n        }\n        deferred.await()\n    }\n}`,
+        kotlinEquivalent: `class SingleFlightCache<K, V>(private val externalScope: CoroutineScope) {\n    private val mutex = Mutex()\n    private val inFlight = HashMap<K, Deferred<V>>()\n\n    suspend fun singleFlight(key: K, fetch: suspend () -> V): V {\n        val deferred = mutex.withLock {\n            inFlight.getOrPut(key) {\n                externalScope.async {\n                    try { fetch() } finally {\n                        withContext(NonCancellable) { mutex.withLock { inFlight.remove(key) } }\n                    }\n                }\n            }\n        }\n        return deferred.await()\n    }\n}`,
         tests: async (Cls) => runTestCases([
           {
             name: 'Coalesces 5 concurrent callers on same key into 1 fetchFn execution',
@@ -748,7 +754,7 @@ suspend fun getUser(id: String): User = coroutineScope {
           'Compute `const cap = Math.min(maxMs, baseMs * (2 ** attempt));` and `await sleep(rng() * cap);` for Full Jitter.'
         ],
         solution: `async function retryWithBackoff(fn, opts = {}) {\n  const {\n    maxRetries = 3,\n    baseMs = 100,\n    maxMs = 2000,\n    rng = Math.random,\n    sleep = (ms) => new Promise((r) => setTimeout(r, ms))\n  } = opts;\n\n  for (let attempt = 0; attempt <= maxRetries; attempt++) {\n    try {\n      return await fn(attempt);\n    } catch (err) {\n      if (err && err.retryable === false) throw err;\n      if (attempt >= maxRetries) throw err;\n      const cap = Math.min(maxMs, baseMs * (2 ** attempt));\n      const delayMs = rng() * cap;\n      await sleep(delayMs);\n    }\n  }\n}`,
-        kotlinEquivalent: `suspend fun <T> retryWithFullJitter(\n    maxRetries: Int = 3,\n    baseMs: Long = 100L,\n    maxMs: Long = 2_000L,\n    block: suspend (Int) -> T\n): T {\n    for (attempt in 0..maxRetries) {\n        try {\n            return block(attempt)\n        } catch (e: HttpException) {\n            if (e.code() in 400..499 && e.code() != 429) throw e\n            if (attempt >= maxRetries) throw e\n            val cap = minOf(maxMs, baseMs * (1L shl attempt))\n            delay(Random.nextLong(0L, cap + 1L))\n        }\n    }\n    error("Unreachable")\n}`,
+        kotlinEquivalent: `suspend fun <T> retryWithFullJitter(\n    maxRetries: Int = 3,\n    baseMs: Long = 100L,\n    maxMs: Long = 2_000L,\n    block: suspend (Int) -> T\n): T {\n    for (attempt in 0..maxRetries) {\n        try {\n            return block(attempt)\n        } catch (e: HttpException) {\n            if (e.code() in 400..499 && e.code() != 429) throw e\n            if (attempt >= maxRetries) throw e\n        } catch (e: IOException) { // timeout or dropped connection: the main case to retry\n            if (attempt >= maxRetries) throw e\n        }\n        val cap = minOf(maxMs, baseMs * (1L shl attempt))\n        delay(Random.nextLong(0L, cap + 1L))\n    }\n    error("Unreachable")\n}`,
         tests: async (fn) => runTestCases([
           {
             name: 'Returns immediately on first success with zero sleeps',
@@ -825,15 +831,15 @@ suspend fun getUser(id: String): User = coroutineScope {
         ])
       },
       3: {
-        fnName: 'WalDbCoordinator',
-        starter: `class WalDbCoordinator {\n  constructor() {\n    this.activeReaders = 0;\n    this.activeWriter = false;\n    this.waitingReaders = [];\n    this.waitingWriters = [];\n  }\n\n  async read(fn) {\n    // BUG: Does not wait for active writers or coordinate fairness\n    return await fn();\n  }\n\n  async write(fn) {\n    // BUG: Does not enforce exclusive write access\n    return await fn();\n  }\n}`,
+        fnName: 'RwDbCoordinator',
+        starter: `class RwDbCoordinator {\n  constructor() {\n    this.activeReaders = 0;\n    this.activeWriter = false;\n    this.waitingReaders = [];\n    this.waitingWriters = [];\n  }\n\n  async read(fn) {\n    // BUG: Does not wait for active writers or coordinate fairness\n    return await fn();\n  }\n\n  async write(fn) {\n    // BUG: Does not enforce exclusive write access\n    return await fn();\n  }\n}`,
         hints: [
           'In `read(fn)`, enter immediately only if `!this.activeWriter && this.waitingWriters.length === 0`; otherwise push a Promise resolver to `this.waitingReaders`.',
           'In `write(fn)`, enter immediately only if `!this.activeWriter && this.activeReaders === 0`; otherwise push a Promise resolver to `this.waitingWriters`.',
           'In `finally`: `_releaseRead()` wakes the next waiting writer when `activeReaders === 0`; `_releaseWrite()` wakes ALL `waitingReaders` as a batch first (preventing reader starvation!) before checking `waitingWriters`.'
         ],
-        solution: `class WalDbCoordinator {\n  constructor() {\n    this.activeReaders = 0;\n    this.activeWriter = false;\n    this.waitingReaders = [];\n    this.waitingWriters = [];\n  }\n\n  async _acquireRead() {\n    if (!this.activeWriter && this.waitingWriters.length === 0) {\n      this.activeReaders++;\n      return;\n    }\n    await new Promise((resolve) => this.waitingReaders.push(resolve));\n  }\n\n  _releaseRead() {\n    this.activeReaders--;\n    if (this.activeReaders === 0 && this.waitingWriters.length > 0) {\n      this.activeWriter = true;\n      const nextWriter = this.waitingWriters.shift();\n      nextWriter();\n    }\n  }\n\n  async _acquireWrite() {\n    if (!this.activeWriter && this.activeReaders === 0) {\n      this.activeWriter = true;\n      return;\n    }\n    await new Promise((resolve) => this.waitingWriters.push(resolve));\n  }\n\n  _releaseWrite() {\n    this.activeWriter = false;\n    if (this.waitingReaders.length > 0) {\n      const batch = this.waitingReaders.splice(0, this.waitingReaders.length);\n      this.activeReaders += batch.length;\n      for (const resolve of batch) resolve();\n    } else if (this.waitingWriters.length > 0) {\n      this.activeWriter = true;\n      const nextWriter = this.waitingWriters.shift();\n      nextWriter();\n    }\n  }\n\n  async read(fn) {\n    await this._acquireRead();\n    try {\n      return await fn();\n    } finally {\n      this._releaseRead();\n    }\n  }\n\n  async write(fn) {\n    await this._acquireWrite();\n    try {\n      return await fn();\n    } finally {\n      this._releaseWrite();\n    }\n  }\n}`,
-        kotlinEquivalent: `// Room uses a dedicated transaction thread + read connection pool in WAL mode;\n// in-process RW coordination uses a fair Readers-Writers lock:\nclass WalCoordinator {\n    private val sem = Semaphore(MAX_READERS)\n    suspend fun <T> read(block: suspend () -> T): T = sem.withPermit { block() }\n    suspend fun <T> write(block: suspend () -> T): T {\n        repeat(MAX_READERS) { sem.acquire() }\n        try { return block() } finally { repeat(MAX_READERS) { sem.release() } }\n    }\n}`,
+        solution: `class RwDbCoordinator {\n  constructor() {\n    this.activeReaders = 0;\n    this.activeWriter = false;\n    this.waitingReaders = [];\n    this.waitingWriters = [];\n  }\n\n  async _acquireRead() {\n    if (!this.activeWriter && this.waitingWriters.length === 0) {\n      this.activeReaders++;\n      return;\n    }\n    await new Promise((resolve) => this.waitingReaders.push(resolve));\n  }\n\n  _releaseRead() {\n    this.activeReaders--;\n    if (this.activeReaders === 0 && this.waitingWriters.length > 0) {\n      this.activeWriter = true;\n      const nextWriter = this.waitingWriters.shift();\n      nextWriter();\n    }\n  }\n\n  async _acquireWrite() {\n    if (!this.activeWriter && this.activeReaders === 0) {\n      this.activeWriter = true;\n      return;\n    }\n    await new Promise((resolve) => this.waitingWriters.push(resolve));\n  }\n\n  _releaseWrite() {\n    this.activeWriter = false;\n    if (this.waitingReaders.length > 0) {\n      const batch = this.waitingReaders.splice(0, this.waitingReaders.length);\n      this.activeReaders += batch.length;\n      for (const resolve of batch) resolve();\n    } else if (this.waitingWriters.length > 0) {\n      this.activeWriter = true;\n      const nextWriter = this.waitingWriters.shift();\n      nextWriter();\n    }\n  }\n\n  async read(fn) {\n    await this._acquireRead();\n    try {\n      return await fn();\n    } finally {\n      this._releaseRead();\n    }\n  }\n\n  async write(fn) {\n    await this._acquireWrite();\n    try {\n      return await fn();\n    } finally {\n      this._releaseWrite();\n    }\n  }\n}`,
+        kotlinEquivalent: `// Room uses a dedicated transaction thread + read connection pool in WAL mode;\n// in-process RW coordination uses a fair Readers-Writers lock:\nclass WalCoordinator {\n    private val sem = Semaphore(MAX_READERS)\n    private val writerGate = Mutex() // without it, two writers each grab some permits and deadlock\n    suspend fun <T> read(block: suspend () -> T): T = sem.withPermit { block() }\n    suspend fun <T> write(block: suspend () -> T): T = writerGate.withLock {\n        var held = 0\n        try {\n            repeat(MAX_READERS) { sem.acquire(); held++ }\n            block()\n        } finally { repeat(held) { sem.release() } }\n    }\n}`,
         tests: async (Cls) => runTestCases([
           {
             name: 'Allows N=4 concurrent readers simultaneously',
@@ -934,7 +940,7 @@ suspend fun getUser(id: String): User = coroutineScope {
         ]
       },
       {
-        stem: '2. Why can switching dispatchers or calling runBlocking inside Room withTransaction deadlock your database?',
+        stem: '2. Why can calling runBlocking inside Room withTransaction deadlock your database?',
         code: `database.withTransaction {\n    val items = fetchLocally()\n    runBlocking(Dispatchers.IO) { itemDao.upsertAll(items) }\n}`,
         options: [
           'The outer transaction holds the write slot while the inner query awaits it.',
@@ -947,7 +953,7 @@ suspend fun getUser(id: String): User = coroutineScope {
           'CORRECT (A): withTransaction occupies Room’s single write connection/transaction thread; an unattached runBlocking query tries to acquire that same occupied slot and deadlocks.',
           'WRONG (B): Suspend DAO methods run on Room’s query/transaction executors and work normally from Dispatchers.IO outside mismatched transaction contexts.',
           'WRONG (C): Read snapshots remain available in WAL mode regardless of coroutine nesting.',
-          'WRONG (D): runBlocking blocks whichever thread calls it (here Dispatchers.IO), rather than migrating onto the Main UI thread.'
+          'WRONG (D): runBlocking blocks whichever thread calls it (here, the Room transaction thread), rather than migrating onto the Main UI thread.'
         ]
       },
       {

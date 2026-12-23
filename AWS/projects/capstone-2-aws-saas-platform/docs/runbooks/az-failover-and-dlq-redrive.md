@@ -41,7 +41,11 @@ aws ecs list-tasks \
 # 3. Inspect Aurora Serverless v2 writer/reader AZ placement & status
 aws rds describe-db-clusters \
   --db-cluster-identifier cloudpulse-production-ledger \
-  --query "DBClusters[0].DBClusterMembers[].{Instance:DBInstanceIdentifier,IsWriter:IsClusterWriter,Status:DBClusterParameterGroupStatus}" \
+  --query "DBClusters[0].DBClusterMembers[].{Instance:DBInstanceIdentifier,IsWriter:IsClusterWriter}" \
+  --output table
+aws rds describe-db-instances \
+  --filters Name=db-cluster-id,Values=cloudpulse-production-ledger \
+  --query "DBInstances[].{Instance:DBInstanceIdentifier,AZ:AvailabilityZone,Status:DBInstanceStatus}" \
   --output table
 ```
 
@@ -50,12 +54,13 @@ aws rds describe-db-clusters \
 1. **ALB & ECS Fargate Layer (Automatic, ~30–45s):**
    - ALB health checks (`/health` every 15s, `unhealthyThresholdCount: 3`) automatically stop routing to tasks in an impaired AZ.
    - ECS Fargate service scheduler launches replacement tasks in the healthy AZ.
-   - **If an AZ is gray-failing** (packets dropping intermittently, passing TCP handshake but timing out DB calls), temporarily evacuate the bad AZ by verifying target health in the target group and adjusting task placement or forcing a fresh deployment:
+   - **If an AZ is gray-failing** (packets dropping intermittently, passing TCP handshake but timing out DB calls), move traffic out of the bad AZ with an ARC zonal shift on the ALB. (A forced ECS deployment does not help: it spreads tasks across both AZs again.) The ALB attribute `zonal_shift.config.enabled=true` must already be set:
      ```bash
-     aws ecs update-service \
-       --cluster cloudpulse-production-cluster \
-       --service cloudpulse-production-api \
-       --force-new-deployment
+     aws arc-zonal-shift start-zonal-shift \
+       --resource-identifier <ALB_ARN> \
+       --away-from <AZ_ID e.g. use1-az1> \
+       --expires-in 2h \
+       --comment "gray failure in one AZ"
      ```
 
 2. **Aurora PostgreSQL Serverless v2 + RDS Proxy Failover (~10–30s):**

@@ -29,12 +29,14 @@ import * as rds from 'aws-cdk-lib/aws-rds';
 import * as sfn from 'aws-cdk-lib/aws-stepfunctions';
 import * as tasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
 import * as sns from 'aws-cdk-lib/aws-sns';
+import * as snsSubscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import * as wafv2 from 'aws-cdk-lib/aws-wafv2';
 
 export interface SaasPlatformStackProps extends StackProps {
   readonly environmentName: 'staging' | 'production';
   readonly imageTag?: string;
+  readonly alertEmail?: string;
 }
 
 export class SaasPlatformStack extends Stack {
@@ -79,6 +81,19 @@ export class SaasPlatformStack extends Stack {
             'kms:EncryptionContext:aws:logs:arn': `arn:aws:logs:${this.region}:${this.account}:*`,
           },
         },
+      }),
+    );
+
+    // CloudWatch alarms -> encrypted SNS topic, EventBridge -> encrypted SQS DLQ
+    dataKey.addToResourcePolicy(
+      new iam.PolicyStatement({
+        sid: 'AllowAlarmAndEventDelivery',
+        principals: [
+          new iam.ServicePrincipal('cloudwatch.amazonaws.com'),
+          new iam.ServicePrincipal('events.amazonaws.com'),
+        ],
+        actions: ['kms:GenerateDataKey*', 'kms:Decrypt'],
+        resources: ['*'],
       }),
     );
 
@@ -192,8 +207,18 @@ export class SaasPlatformStack extends Stack {
       removalPolicy,
     });
 
+    // Hosts the OIDC /oauth2/authorize and /oauth2/token endpoints (required for PKCE sign-in)
+    userPool.addDomain('AuthDomain', {
+      cognitoDomain: { domainPrefix: `cloudpulse-${props.environmentName}-${this.account}` },
+    });
+
     const userPoolClient = userPool.addClient('WebSpaClient', {
       userPoolClientName: 'cloudpulse-web-oidc',
+      // Never let end users write custom:role / custom:tenant_id through this client
+      writeAttributes: new cognito.ClientAttributes().withStandardAttributes({
+        email: true,
+        fullname: true,
+      }),
       generateSecret: false,
       oAuth: {
         flows: { authorizationCodeGrant: true },
@@ -250,7 +275,7 @@ export class SaasPlatformStack extends Stack {
     const auroraCluster = new rds.DatabaseCluster(this, 'LedgerCluster', {
       clusterIdentifier: `cloudpulse-${props.environmentName}-ledger`,
       engine: rds.DatabaseClusterEngine.auroraPostgres({
-        version: rds.AuroraPostgresEngineVersion.of('16.4', '16'),
+        version: rds.AuroraPostgresEngineVersion.of('16.8', '16'), // 16.8 = Aurora LTS minor
       }),
       credentials: rds.Credentials.fromGeneratedSecret('cloudpulse_admin', {
         secretName: `cloudpulse/${props.environmentName}/aurora-admin`,
@@ -278,13 +303,20 @@ export class SaasPlatformStack extends Stack {
       removalPolicy,
     });
 
+    // RDS Proxy needs one secret per database user that connects through it.
+    // The matching role must also be created in PostgreSQL (one-time bootstrap SQL).
+    const appUserSecret = new rds.DatabaseSecret(this, 'AppUserSecret', {
+      username: 'cloudpulse_app',
+      encryptionKey: dataKey,
+    });
+
     const rdsProxy = auroraCluster.addProxy('LedgerProxy', {
-      secrets: [auroraCluster.secret!],
+      secrets: [auroraCluster.secret!, appUserSecret],
       vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
       securityGroups: [proxySecurityGroup],
       iamAuth: true,
-      requireTls: true,
+      requireTLS: true,
       idleClientTimeout: Duration.minutes(30),
       maxConnectionsPercent: 90,
     });
@@ -318,7 +350,7 @@ export class SaasPlatformStack extends Stack {
 
     const sagaHandlerFn = new lambda.Function(this, 'SagaStepHandler', {
       functionName: `cloudpulse-${props.environmentName}-saga-handler`,
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_26_X,
       architecture: lambda.Architecture.ARM_64,
       handler: 'index.handler',
       code: lambda.Code.fromAsset(path.join(__dirname, '../../../services/saga')),
@@ -390,7 +422,7 @@ export class SaasPlatformStack extends Stack {
         action: 'PROVISION_SCHEMA',
         'tenantId.$': '$.detail.tenantId',
         'requestId.$': '$.detail.requestId',
-        'simulateDbFailure.$': '$.detail.simulateDbFailure',
+        'detail.$': '$.detail',
       }),
       resultPath: '$.schemaResult',
     })
@@ -404,7 +436,7 @@ export class SaasPlatformStack extends Stack {
         'tenantId.$': '$.detail.tenantId',
         'planTier.$': '$.detail.planTier',
         'requestId.$': '$.detail.requestId',
-        'simulateBillingFailure.$': '$.detail.simulateBillingFailure',
+        'detail.$': '$.detail', // optional test flags live here; a missing JSONPath field would raise States.Runtime
       }),
       resultPath: '$.billingResult',
     })
@@ -436,7 +468,7 @@ export class SaasPlatformStack extends Stack {
       tracingEnabled: true,
       logs: {
         destination: sagaLogGroup,
-        level: sfn.LogLevel.ERROR,
+        level: sfn.LogLevel.ALL,
       },
     });
 
@@ -476,7 +508,7 @@ export class SaasPlatformStack extends Stack {
     const ecsCluster = new ecs.Cluster(this, 'CloudPulseCluster', {
       clusterName: `cloudpulse-${props.environmentName}-cluster`,
       vpc,
-      containerInsights: true,
+      containerInsightsV2: ecs.ContainerInsights.ENABLED,
     });
 
     const ecsLogGroup = new logs.LogGroup(this, 'ApiLogGroup', {
@@ -493,7 +525,6 @@ export class SaasPlatformStack extends Stack {
     });
     ecrRepository.grantPull(executionRole);
     ecsLogGroup.grantWrite(executionRole);
-    auroraCluster.secret!.grantRead(executionRole);
     dataKey.grantDecrypt(executionRole);
 
     // Task Role: used ONLY by application code at runtime (least-privilege)
@@ -555,11 +586,13 @@ export class SaasPlatformStack extends Stack {
       'PostgreSQL via RDS Proxy from ECS Fargate',
     );
 
+    const minTasks = isProd ? 2 : 1;
     const fargateService = new ecs.FargateService(this, 'ApiFargateService', {
       serviceName: `cloudpulse-${props.environmentName}-api`,
       cluster: ecsCluster,
       taskDefinition,
-      desiredCount: isProd ? 2 : 1,
+      // No imageTag means the first deploy: create the ECR repository but start no tasks yet.
+      desiredCount: props.imageTag ? minTasks : 0,
       minHealthyPercent: 100,
       maxHealthyPercent: 200,
       assignPublicIp: false,
@@ -577,14 +610,19 @@ export class SaasPlatformStack extends Stack {
       description: 'ALB security group allowing HTTP/HTTPS ingress',
       allowAllOutbound: true,
     });
-    albSg.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(80), 'HTTP ingress');
+    albSg.addIngressRule(
+      ec2.Peer.ipv4(vpc.vpcCidrBlock),
+      ec2.Port.tcp(80),
+      'HTTP from API Gateway VPC Link ENIs inside the VPC',
+    );
 
+    // Internal ALB: the only public entry point is API Gateway, so the JWT authorizer cannot be bypassed
     const alb = new elbv2.ApplicationLoadBalancer(this, 'PlatformAlb', {
       loadBalancerName: `cloudpulse-${props.environmentName}-alb`,
       vpc,
-      internetFacing: true,
-      vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
-      securityGroups: [albSg],
+      internetFacing: false,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      securityGroup: albSg,
       dropInvalidHeaderFields: true,
     });
 
@@ -664,7 +702,9 @@ export class SaasPlatformStack extends Stack {
           statement: {
             rateBasedStatement: {
               limit: 2000,
-              aggregateKeyType: 'IP',
+              // Behind a VPC Link the source IP is the link's ENI, so use the caller IP API Gateway injects
+              aggregateKeyType: 'FORWARDED_IP',
+              forwardedIpConfig: { headerName: 'x-client-ip', fallbackBehavior: 'NO_MATCH' },
             },
           },
           visibilityConfig: {
@@ -706,6 +746,10 @@ export class SaasPlatformStack extends Stack {
       methods: [apigwv2.HttpMethod.ANY],
       integration: new apigwv2Integrations.HttpAlbIntegration('AlbProxyIntegration', httpListener, {
         vpcLink,
+        parameterMapping: new apigwv2.ParameterMapping().overwriteHeader(
+          'x-client-ip',
+          apigwv2.MappingValue.contextVariable('identity.sourceIp'),
+        ),
       }),
     });
 
@@ -713,7 +757,7 @@ export class SaasPlatformStack extends Stack {
     // 8. ECS Auto Scaling (CPU + RequestCountPerTarget)
     // =========================================================================
     const scalableTarget = fargateService.autoScaleTaskCount({
-      minCapacity: isProd ? 2 : 1,
+      minCapacity: props.imageTag ? minTasks : 0,
       maxCapacity: isProd ? 10 : 4,
     });
 
@@ -737,6 +781,10 @@ export class SaasPlatformStack extends Stack {
       topicName: `cloudpulse-${props.environmentName}-slo-alerts`,
       masterKey: dataKey,
     });
+
+    if (props.alertEmail) {
+      sloAlertTopic.addSubscription(new snsSubscriptions.EmailSubscription(props.alertEmail));
+    }
 
     const alb5xxErrorRate = new cloudwatch.MathExpression({
       expression: 'IF(reqs > 0, (err5xx / reqs) * 100, 0)',

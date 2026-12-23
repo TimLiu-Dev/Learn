@@ -1,0 +1,18 @@
+# Shared changes from the Part 1 fix pass (review3)
+- [x] 0049 spaced keypoint (Step 28 QUIC per-stream loss recovery) — me
+- [x] glossary #hpack-qpack: add link to Step 28 (0028) — me
+- [x] 0073:65 HttpEngine: add "also via SDK Extensions 7 on Android 12+" — me (optional)
+- [x] 0029:31 QUIC wording — in 29–35 fixer's range (review3 F3)
+- [x] glossary: missing HSTS, Maglev, X-Forwarded-For, CLAT entries (review3 36-41 P3) — me
+- [x] reference/lan-protocols.html:137 ARP timeout wording (macOS ~20 min / Linux 15–45 s / IOS 4 h) — me
+- [x] 0013:368 spaced keypoint "about 20 minutes on macOS (other systems differ a lot)" — me, after 8–14 fixer
+- [x] 0012:357 q-explain "Over fiber, nothing beats that" — me, after 8–14 fixer
+- [x] CURRICULUM.md: CCNA § tags for Steps 2 (§2.4), 4 (§2.4), 5 (§2.4), 6 (§1.3, §1.6), 7 (§1.6) — me
+- [x] 0025:396 spaced keypoint stack size 1–2 MB — done
+- [x] 0034 spaced item 0034-spaced-0019: setSoTimeout ≠ slowloris defence — me, after 29–35 fixer
+- [x] 0069 Slowloris guard wording — sent to 36–41 fixer
+- [x] glossary MSS: add "(MTU − 60 on IPv6)" — me (optional)
+- [x] reference/tools.html netstat rule + Host is down; lan-protocols Host is down; 0007:75/382 Host is down; 0019:509 "a port" — done
+- [x] 0034 spaced slowloris; 0038 Android API 24 targeting; 0080 WireGuard auth — done
+- [x] glossary: +ACME, AEAD, CRLite, HKDF, HMAC, Idempotency key, STUN, TURN, Varint, WebRTC (458 terms); OCSP SC-063; SSE disambiguation — done
+- [x] NOTES: Steps 30/32/35 time exception — done

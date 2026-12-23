@@ -83,6 +83,9 @@ async function processNextOutboxEvent() {
       return true;
     }
 
+    // Any SQL error aborts the whole PostgreSQL transaction. The savepoint lets the
+    // catch block below still record the failed attempt (retry or DLQ) and commit it.
+    await client.query("SAVEPOINT delivery");
     try {
       await deliverDownstream(evt);
 
@@ -132,6 +135,7 @@ async function processNextOutboxEvent() {
         attempts: Number(evt.attempts) + 1
       });
     } catch (deliveryErr) {
+      await client.query("ROLLBACK TO SAVEPOINT delivery");
       const nextAttempts = Number(evt.attempts) + 1;
       const maxAttempts = Number(evt.max_attempts || 5);
       const failureAction = domain.decideWorkerFailureAction(

@@ -1,0 +1,692 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 41 — SQL Isolation Levels and Row Locks</title>
+  <link rel="stylesheet" href="../assets/concurrency-theme.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="top-left">
+        <a class="back-link" href="../master_plan.html">← Master Plan Legend</a>
+        <strong style="font-size: 0.95rem;">Lesson 41 · SQL Isolation</strong>
+      </div>
+      <div class="status-pills">
+        <a class="pill" href="../reference/concurrency-cheat-sheet.html">Cheat Sheet</a>
+        <span class="pill" id="pill-labs">Labs: 0 / 3</span>
+        <span class="pill" id="pill-quiz">Quiz: 0 / 5</span>
+        <span class="pill" id="pill-complete">In Progress</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="eyebrow">Mid-Level Backend · Lesson 41</div>
+      <h1>SQL Isolation Levels and Row Locks</h1>
+      <p class="hero-sub"><code>@Transactional</code> does not stop two requests from selling the same seat. By the end you know exactly what a transaction protects you from, what it does not, and the one-line fix for overselling.</p>
+      <div class="toc-row">
+        <a class="toc-chip" href="#mental-model">1. Mental Model</a>
+        <a class="toc-chip" href="#simulator">2. Simulator</a>
+        <a class="toc-chip" href="#kotlin-examples">3. Trap vs. Pattern</a>
+        <a class="toc-chip" href="#labs">4. Code Labs (3)</a>
+        <a class="toc-chip" href="#quizzes">5. Quizzes (5)</a>
+        <a class="toc-chip" href="#takeaways">6. Sources &amp; Follow-up</a>
+      </div>
+    </section>
+
+    <section class="section" id="mental-model">
+      <div class="section-tag">Part 01 · First Principles</div>
+      <h2>A Transaction Is Not a Lock</h2>
+      <p class="section-lead">A transaction promises all or nothing. How much it sees of <em>other</em> transactions is a separate setting, called the <strong>isolation level</strong>. Most teams never change the default.</p><div class="table-wrap"><table><thead><tr><th>Level in PostgreSQL</th><th>What you see</th><th>What can still go wrong</th></tr></thead><tbody><tr><td><code>READ COMMITTED</code> (default)</td><td>Each statement sees the newest committed data</td><td>Two reads can differ. Read, compute, write <strong>loses updates</strong>.</td></tr><tr><td><code>REPEATABLE READ</code></td><td>One snapshot for the whole transaction</td><td><strong>Write skew</strong>. A conflicting update fails with <code>40001</code>.</td></tr><tr><td><code>SERIALIZABLE</code></td><td>As if transactions ran one at a time</td><td>Nothing, but any of them may fail with <code>40001</code>. You must retry.</td></tr></tbody></table></div><div class="callout warn"><strong>Names differ between databases.</strong> MySQL starts at <code>REPEATABLE READ</code>, and its version does not stop this lost update for a plain <code>SELECT</code> followed by an <code>UPDATE</code>. Check your own database.</div>
+      <h3>Four ways to change a row safely</h3><div class="table-wrap"><table><thead><tr><th>Tool</th><th>SQL</th><th>Choose it when</th></tr></thead><tbody><tr><td>One atomic statement</td><td><code>UPDATE … SET seats = seats - 1 WHERE id = ? AND seats &gt; 0</code></td><td>The rule fits in one statement. <strong>Try this first.</strong></td></tr><tr><td>Pessimistic lock</td><td><code>SELECT … FOR UPDATE</code></td><td>You must compute in code, and conflicts are common</td></tr><tr><td>Optimistic lock</td><td><code>… WHERE id = ? AND version = ?</code></td><td>Conflicts are rare, or a person is editing for minutes</td></tr><tr><td><code>SERIALIZABLE</code> + retry</td><td></td><td>The rule covers several rows</td></tr></tbody></table></div><p>In JPA these are <code>@Modifying @Query</code>, <code>@Lock(PESSIMISTIC_WRITE)</code> and <code>@Version</code>. Lesson 24 uses them.</p>
+      <h3>Write skew: each is right, together they are wrong</h3>
+      <p>Rule: at least one doctor must be on call. Ada checks, sees two, and signs off. Bob does the same at the same moment. They changed <em>different</em> rows, so nothing conflicts, and nobody is on call. Only <code>SERIALIZABLE</code> or a lock on something they share prevents it.</p>
+      <div class="callout tip"><strong>A table as a job queue:</strong> <code>FOR UPDATE SKIP LOCKED</code> hands each worker different rows, without waiting. Many products run on this for years before they need Kafka.</div>
+    </section>
+
+    <section class="section" id="simulator">
+      <div class="section-tag">Part 02 · Simulator</div>
+      <h2>One Seat Left, Two Buyers</h2>
+      <p class="section-lead">Both requests use @Transactional. Predict how many tickets are sold.</p>
+      <div class="sim-shell">
+        <div class="sim-controls">
+          <div class="btn-group" id="sim-modes"></div>
+          <div class="btn-group">
+            <button class="btn primary" id="sim-step">Step →</button>
+            <button class="btn" id="sim-reset">↺ Reset</button>
+          </div>
+        </div>
+        <div class="sim-grid">
+          <div class="lane-box">
+            <div id="sim-lanes"></div>
+            <div class="callout tip" id="sim-verdict" style="margin:0; font-size:0.88rem;"></div>
+          </div>
+          <div class="trace-log" id="sim-log"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="kotlin-examples">
+      <div class="section-tag">Part 03 · Real Code</div>
+      <h2>Trap vs. Pattern</h2>
+
+      <div class="card">
+        <h3 style="margin-top:0;">Ticket: "We sold 103 tickets for 100 seats"</h3>
+        <div class="two-col">
+          <div>
+            <div class="compare-head"><span class="tag-bad">✗ TRAP: the check is in Kotlin</span></div>
+<pre>@Transactional
+fun buy(eventId: Long, user: String): Boolean {
+    val e = events.findById(eventId).get()
+    if (e.seats == 0) return false
+    e.seats -= 1 // writes an absolute number
+    orders.save(Order(eventId, user))
+    return true
+}</pre>
+          </div>
+          <div>
+            <div class="compare-head"><span class="tag-good">✓ PATTERN: the check is in the UPDATE</span></div>
+<pre>@Modifying
+@Query(&quot;&quot;&quot;update Event e set e.seats = e.seats - 1
+          where e.id = :id and e.seats &gt; 0&quot;&quot;&quot;)
+fun takeSeat(id: Long): Int
+
+@Transactional
+fun buy(eventId: Long, user: String): Boolean {
+    if (events.takeSeat(eventId) == 0) return false
+    orders.save(Order(eventId, user))
+    return true
+}</pre>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0;">Ticket: "Two workers sent the same email"</h3>
+        <div class="two-col">
+          <div>
+            <div class="compare-head"><span class="tag-bad">✗ TRAP: select, then mark</span></div>
+<pre>SELECT id FROM jobs
+WHERE worker IS NULL LIMIT 5;
+-- another worker reads the same five here
+UPDATE jobs SET worker = &#x27;w1&#x27; WHERE id IN (…);</pre>
+          </div>
+          <div>
+            <div class="compare-head"><span class="tag-good">✓ PATTERN: claim in one statement</span></div>
+<pre>UPDATE jobs SET worker = &#x27;w1&#x27;
+WHERE id IN (
+    SELECT id FROM jobs
+    WHERE worker IS NULL
+    ORDER BY id LIMIT 5
+    FOR UPDATE SKIP LOCKED
+)
+RETURNING id;</pre>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0;">Ticket: "Random 500 errors since we turned on SERIALIZABLE"</h3>
+        <div class="two-col">
+          <div>
+            <div class="compare-head"><span class="tag-bad">✗ TRAP: no retry</span></div>
+<pre>@Transactional(isolation = SERIALIZABLE)
+fun signOff(doctor: Long) { … }
+// 40001 is an expected answer at this level</pre>
+          </div>
+          <div>
+            <div class="compare-head"><span class="tag-good">✓ PATTERN: retry the whole transaction</span></div>
+<pre>fun signOff(doctor: Long) = retryOn(&quot;40001&quot;, &quot;40P01&quot;) {
+    tx.execute { signOffOnce(doctor) }
+}
+// The retry is OUTSIDE the transaction, so each
+// attempt reads fresh data.</pre>
+          </div>
+        </div>
+      </div>
+<div class="callout warn"><strong>Keep transactions short.</strong> A row lock is held until commit. An HTTP call inside a transaction holds its row locks and its pooled connection for as long as the other server takes.</div>
+    </section>
+
+
+    <section class="section" id="labs">
+      <div class="section-tag">Part 04 · Code Labs</div>
+      <h2>Practice (Runs in Your Browser)</h2>
+      <p class="section-lead">The labs use JavaScript so they run offline. They check the logic, not real thread timing.</p>
+      <article class="lab-card" id="lab-1">
+        <div class="lab-header">
+          <div>
+            <span class="lab-badge">LAB 41.1 · ATOMIC UPDATE</span>
+            <h3 style="margin:8px 0 4px;">Sell the Last Seat Once</h3>
+            <p style="margin:0; color:var(--text-muted); font-size:0.93rem;">Implement async <code>buy(db, eventId)</code>.</p>
+          </div>
+          <span class="lab-status" id="status-lab-1">Not Run</span>
+        </div>
+        <div class="callout" style="font-size:0.89rem;"><code>await db.seats(id)</code> reads a number that may be old by the time you use it. <code>await db.decrementIfPositive(id)</code> runs <code>UPDATE … AND seats &gt; 0</code> and returns the number of changed rows. <code>await db.addOrder(id)</code> records a sale. Return <code>true</code> if a ticket was sold.</div>
+        <div class="editor-wrap">
+          <div class="editor-toolbar"><span>lab_41_1_buy.js</span><span>Cmd/Ctrl + Enter to Run</span></div>
+          <textarea class="code-editor" id="code-lab-1" spellcheck="false"></textarea>
+        </div>
+        <div class="lab-actions">
+          <button class="btn primary" onclick="runLab(1)">▶ Run &amp; Check Tests</button>
+          <button class="btn" onclick="cycleHint(1)">💡 Next Hint (<span id="hint-count-1">0</span>/3)</button>
+          <button class="btn" onclick="toggleAnswer(1)">👁 Show Final Answer</button>
+          <button class="btn" onclick="resetLab(1)">↺ Reset Starter</button>
+        </div>
+        <div class="test-results" id="results-lab-1"></div>
+        <div class="drawer" id="hints-lab-1"></div>
+        <div class="drawer" id="answer-lab-1"></div>
+      </article>
+      <article class="lab-card" id="lab-2">
+        <div class="lab-header">
+          <div>
+            <span class="lab-badge">LAB 41.2 · OPTIMISTIC LOCK</span>
+            <h3 style="margin:8px 0 4px;">Update Only What You Read</h3>
+            <p style="margin:0; color:var(--text-muted); font-size:0.93rem;">Implement async <code>edit(db, id, change, maxTries)</code>.</p>
+          </div>
+          <span class="lab-status" id="status-lab-2">Not Run</span>
+        </div>
+        <div class="callout" style="font-size:0.89rem;"><code>await db.read(id)</code> returns <code>{ value, version }</code>. <code>await db.write(id, value, version)</code> returns 1 if the version still matches, and otherwise 0. On 0, read again and apply <code>change</code> to the <strong>new</strong> value. After <code>maxTries</code> failures, throw <code>new Error("conflict")</code>.</div>
+        <div class="editor-wrap">
+          <div class="editor-toolbar"><span>lab_41_2_version.js</span><span>Cmd/Ctrl + Enter to Run</span></div>
+          <textarea class="code-editor" id="code-lab-2" spellcheck="false"></textarea>
+        </div>
+        <div class="lab-actions">
+          <button class="btn primary" onclick="runLab(2)">▶ Run &amp; Check Tests</button>
+          <button class="btn" onclick="cycleHint(2)">💡 Next Hint (<span id="hint-count-2">0</span>/3)</button>
+          <button class="btn" onclick="toggleAnswer(2)">👁 Show Final Answer</button>
+          <button class="btn" onclick="resetLab(2)">↺ Reset Starter</button>
+        </div>
+        <div class="test-results" id="results-lab-2"></div>
+        <div class="drawer" id="hints-lab-2"></div>
+        <div class="drawer" id="answer-lab-2"></div>
+      </article>
+      <article class="lab-card" id="lab-3">
+        <div class="lab-header">
+          <div>
+            <span class="lab-badge">LAB 41.3 · SNAPSHOTS</span>
+            <h3 style="margin:8px 0 4px;">Build REPEATABLE READ</h3>
+            <p style="margin:0; color:var(--text-muted); font-size:0.93rem;">Implement <code>createDb(initial)</code>, which returns <code>{ begin() }</code>. <code>begin()</code> returns a transaction with <code>read(key)</code>, <code>write(key, value)</code> and <code>commit()</code>.</p>
+          </div>
+          <span class="lab-status" id="status-lab-3">Not Run</span>
+        </div>
+        <div class="callout" style="font-size:0.89rem;">A transaction reads from the state at the moment of <code>begin()</code>, plus its own writes. Others see its writes only after <code>commit()</code>. If a key you wrote was committed by someone else since your <code>begin()</code>, then <code>commit()</code> throws <code>new Error("40001")</code> and saves nothing.</div>
+        <div class="editor-wrap">
+          <div class="editor-toolbar"><span>lab_41_3_snapshot.js</span><span>Cmd/Ctrl + Enter to Run</span></div>
+          <textarea class="code-editor" id="code-lab-3" spellcheck="false"></textarea>
+        </div>
+        <div class="lab-actions">
+          <button class="btn primary" onclick="runLab(3)">▶ Run &amp; Check Tests</button>
+          <button class="btn" onclick="cycleHint(3)">💡 Next Hint (<span id="hint-count-3">0</span>/3)</button>
+          <button class="btn" onclick="toggleAnswer(3)">👁 Show Final Answer</button>
+          <button class="btn" onclick="resetLab(3)">↺ Reset Starter</button>
+        </div>
+        <div class="test-results" id="results-lab-3"></div>
+        <div class="drawer" id="hints-lab-3"></div>
+        <div class="drawer" id="answer-lab-3"></div>
+      </article>
+      <div class="callout mentor"><strong>Now do it with real threads:</strong> open <code>practice/</code>, fix <code>src/exercises/kotlin/backend/TicketShop.kt</code>, then run <code>./gradlew test --tests '*TicketShop*'</code>. The tests start a real PostgreSQL. Read <code>IsolationDemoTest.kt</code> beside this lesson: it produces every anomaly on this page.</div>
+    </section>
+
+    <section class="section" id="quizzes">
+      <div style="display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:12px;">
+        <div>
+          <div class="section-tag">Part 05 · Check Yourself</div>
+          <h2 style="margin-bottom:4px;">Quizzes</h2>
+        </div>
+        <button class="btn" onclick="resetQuizzes()">↺ Reset All Quizzes</button>
+      </div>
+      <div id="quiz-container" style="margin-top:20px;"></div>
+    </section>
+
+    <section class="section" id="takeaways">
+      <div class="section-tag">Part 06 · Sources &amp; Next Step</div>
+      <h2>Primary Sources</h2>
+      <div class="card">
+        <p style="margin-top:0;"><strong>Read this one:</strong> <a href="https://www.postgresql.org/docs/current/transaction-iso.html" target="_blank" rel="noopener">Transaction Isolation (PostgreSQL docs)</a>.</p><p>Then keep these as references: <a href="https://www.postgresql.org/docs/current/explicit-locking.html" target="_blank" rel="noopener">Explicit Locking</a>, <a href="https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE" target="_blank" rel="noopener"><code>FOR UPDATE</code> and <code>SKIP LOCKED</code></a> and <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html" target="_blank" rel="noopener">Isolation levels in MySQL</a> (its default is different).</p>
+        <div class="callout mentor" style="margin-bottom:0;">
+          <strong>Something unclear?</strong> Ask your AI teacher a follow-up question, for example <em>"Which isolation level does my query really need?"</em>.
+        </div>
+      </div>
+      <div class="footer-nav">
+        <a class="btn" href="0022-spring-boot-virtual-threads-async-taskdecorator.html">← Lesson 22: Spring @Async</a>
+        <a class="btn" href="../master_plan.html">Master Plan (step 28 of 53)</a>
+        <a class="btn primary" href="0024-hikaricp-jpa-transactions-locking.html">Next: Lesson 24: HikariCP &amp; JPA →</a>
+      </div>
+    </section>
+  </main>
+
+  <script src="../assets/lesson-engine.js"></script>
+  <script>
+    const SIM = {
+  "rmw": {
+    "label": "SELECT, then UPDATE",
+    "lanes": [
+      "Request A",
+      "Request B",
+      "seats"
+    ],
+    "verdict": "Two tickets for one seat. Both transactions committed without any error.",
+    "steps": [
+      {
+        "type": "",
+        "msg": "A reads one seat.",
+        "slots": [
+          [
+            "ta",
+            "SELECT → 1"
+          ],
+          [
+            "idle",
+            ""
+          ],
+          [
+            "idle",
+            "1"
+          ]
+        ]
+      },
+      {
+        "type": "warn",
+        "msg": "B reads one seat too. Reads do not block each other.",
+        "slots": [
+          [
+            "idle",
+            ""
+          ],
+          [
+            "tb",
+            "SELECT → 1"
+          ],
+          [
+            "idle",
+            "1"
+          ]
+        ]
+      },
+      {
+        "type": "",
+        "msg": "A writes 0 and commits.",
+        "slots": [
+          [
+            "ta",
+            "SET 0"
+          ],
+          [
+            "idle",
+            ""
+          ],
+          [
+            "ta",
+            "0"
+          ]
+        ]
+      },
+      {
+        "type": "bad",
+        "msg": "B also writes 0 and commits.",
+        "slots": [
+          [
+            "idle",
+            ""
+          ],
+          [
+            "bad",
+            "SET 0"
+          ],
+          [
+            "bad",
+            "0, sold 2"
+          ]
+        ]
+      }
+    ]
+  },
+  "atomic": {
+    "label": "UPDATE … AND seats > 0",
+    "lanes": [
+      "Request A",
+      "Request B",
+      "seats"
+    ],
+    "verdict": "One sold. The second UPDATE waited, checked again, and changed 0 rows.",
+    "steps": [
+      {
+        "type": "",
+        "msg": "A updates the row and holds its lock.",
+        "slots": [
+          [
+            "ta",
+            "UPDATE"
+          ],
+          [
+            "idle",
+            ""
+          ],
+          [
+            "sw",
+            "locked by A"
+          ]
+        ]
+      },
+      {
+        "type": "",
+        "msg": "B wants the same row and waits.",
+        "slots": [
+          [
+            "ta",
+            "INSERT order"
+          ],
+          [
+            "idle",
+            "waits"
+          ],
+          [
+            "sw",
+            "locked by A"
+          ]
+        ]
+      },
+      {
+        "type": "good",
+        "msg": "A commits. B checks seats > 0 again on the new row.",
+        "slots": [
+          [
+            "ta",
+            "COMMIT"
+          ],
+          [
+            "tb",
+            "0 > 0? no"
+          ],
+          [
+            "ta",
+            "0"
+          ]
+        ]
+      },
+      {
+        "type": "good",
+        "msg": "B changed 0 rows, so it tells the user \"sold out\".",
+        "slots": [
+          [
+            "idle",
+            "done"
+          ],
+          [
+            "tb",
+            "sold out"
+          ],
+          [
+            "idle",
+            "0"
+          ]
+        ]
+      }
+    ]
+  },
+  "skew": {
+    "label": "Write skew",
+    "lanes": [
+      "Ada",
+      "Bob",
+      "On call"
+    ],
+    "verdict": "Nobody is on call. REPEATABLE READ allowed it. SERIALIZABLE fails one of them with 40001.",
+    "steps": [
+      {
+        "type": "",
+        "msg": "Ada counts the doctors on call: 2.",
+        "slots": [
+          [
+            "ta",
+            "count = 2"
+          ],
+          [
+            "idle",
+            ""
+          ],
+          [
+            "idle",
+            "Ada, Bob"
+          ]
+        ]
+      },
+      {
+        "type": "",
+        "msg": "Bob counts too, in his own snapshot: 2.",
+        "slots": [
+          [
+            "idle",
+            ""
+          ],
+          [
+            "tb",
+            "count = 2"
+          ],
+          [
+            "idle",
+            "Ada, Bob"
+          ]
+        ]
+      },
+      {
+        "type": "warn",
+        "msg": "Each updates their own row. The rows differ, so nothing waits.",
+        "slots": [
+          [
+            "ta",
+            "Ada off"
+          ],
+          [
+            "tb",
+            "Bob off"
+          ],
+          [
+            "sw",
+            "…"
+          ]
+        ]
+      },
+      {
+        "type": "bad",
+        "msg": "Both commit.",
+        "slots": [
+          [
+            "ta",
+            "COMMIT"
+          ],
+          [
+            "bad",
+            "COMMIT"
+          ],
+          [
+            "bad",
+            "nobody"
+          ]
+        ]
+      }
+    ]
+  }
+};
+    let simMode = Object.keys(SIM)[0];
+    let simIdx = 0;
+
+    function resetSim() {
+      simIdx = 0;
+      document.getElementById('sim-lanes').innerHTML = SIM[simMode].lanes.map((name, i) =>
+        `<div class="lane-row"><div class="lane-label"><span>${escapeHtml(name)}</span></div><div class="timeline-track" id="lane-${i}"></div></div>`
+      ).join('');
+      document.getElementById('sim-log').innerHTML = '<div class="trace-line">Predict what happens, then click Step →</div>';
+      document.getElementById('sim-verdict').textContent = `Step 0 / ${SIM[simMode].steps.length}`;
+    }
+
+    function stepSim() {
+      const sc = SIM[simMode];
+      if (simIdx >= sc.steps.length) return;
+      const step = sc.steps[simIdx++];
+      step.slots.forEach((slot, i) => {
+        if (!slot) return;
+        const el = document.createElement('div');
+        el.className = `slot ${slot[0]}`;
+        el.textContent = slot[1];
+        document.getElementById(`lane-${i}`).appendChild(el);
+      });
+      const line = document.createElement('div');
+      line.className = `trace-line ${step.type || ''}`;
+      line.textContent = `[${simIdx}] ${step.msg}`;
+      document.getElementById('sim-log').appendChild(line);
+      document.getElementById('sim-verdict').textContent =
+        simIdx === sc.steps.length ? sc.verdict : `Step ${simIdx} / ${sc.steps.length}`;
+    }
+
+    document.getElementById('sim-modes').innerHTML = Object.keys(SIM).map((key) =>
+      `<button class="btn ${key === simMode ? 'active' : ''}" data-mode="${key}">${escapeHtml(SIM[key].label)}</button>`
+    ).join('');
+    document.querySelectorAll('#sim-modes button').forEach((btn) => btn.addEventListener('click', () => {
+      document.querySelectorAll('#sim-modes button').forEach((b) => b.classList.toggle('active', b === btn));
+      simMode = btn.dataset.mode;
+      resetSim();
+    }));
+    document.getElementById('sim-step').addEventListener('click', stepSim);
+    document.getElementById('sim-reset').addEventListener('click', resetSim);
+    resetSim();
+
+    const LABS = {
+      1: {
+        fnName: "buy",
+        starter: "async function buy(db, eventId) {\n  const left = await db.seats(eventId);\n  if (left === 0) return false;\n  await db.setSeats(eventId, left - 1); // BUG: someone else read the same number\n  await db.addOrder(eventId);\n  return true;\n}",
+        hints: ["You do not need to read the seats at all.", "The number of changed rows tells you whether you got a seat.", "const rows = await db.decrementIfPositive(eventId); if (rows === 0) return false;"],
+        solution: "async function buy(db, eventId) {\n  const rows = await db.decrementIfPositive(eventId);\n  if (rows === 0) return false;\n  await db.addOrder(eventId);\n  return true;\n}",
+        kotlinEquivalent: "fun buy(event: Int, user: String): Boolean = db.tx { c ->\n    val sold = c.update(\n        \"UPDATE events SET seats = seats - 1 WHERE id = ? AND seats > 0\", event) == 1\n    if (sold) c.update(\"INSERT INTO orders(event_id, buyer) VALUES (?, ?)\", event, user)\n    sold\n}",
+        tests: async (fn) => {
+          const tick = () => new Promise((r) => setTimeout(r, 1));
+          const mk = (n) => { const s = { seats: n, orders: 0 }; return { s, async seats() { const v = s.seats; await tick(); return v; }, async setSeats(_, v) { await tick(); s.seats = v; }, async decrementIfPositive() { await tick(); if (s.seats > 0) { s.seats--; return 1; } return 0; }, async addOrder() { await tick(); s.orders++; } }; };
+          return runTestCases([
+            { name: 'Two buyers, one seat', run: async () => { const db = mk(1); const r = await Promise.all([fn(db, 1), fn(db, 1)]); assertDeepEq(r.sort(), [false, true]); assertDeepEq(db.s, { seats: 0, orders: 1 }); } },
+            { name: '50 buyers, 20 seats', run: async () => { const db = mk(20); const r = await Promise.all(Array.from({ length: 50 }, () => fn(db, 1))); assertEq(r.filter(Boolean).length, 20); assertDeepEq(db.s, { seats: 0, orders: 20 }); } }
+          ]);
+        }
+      },
+      2: {
+        fnName: "edit",
+        starter: "async function edit(db, id, change, maxTries) {\n  const row = await db.read(id);\n  await db.write(id, change(row.value), row.version); // BUG: ignores the answer\n}",
+        hints: ["Put the read inside the loop. Trying again with old data can never succeed.", "for (let i = 0; i < maxTries; i++) { read, change, write; if (rows === 1) return; }", "After the loop: throw new Error(\"conflict\")."],
+        solution: "async function edit(db, id, change, maxTries) {\n  for (let i = 0; i < maxTries; i++) {\n    const row = await db.read(id);\n    if (await db.write(id, change(row.value), row.version) === 1) return;\n  }\n  throw new Error(\"conflict\");\n}",
+        kotlinEquivalent: "@Entity\nclass Document(@Id val id: Long, var text: String, @Version var version: Long = 0)\n// Hibernate adds \"AND version = ?\" and throws an optimistic lock exception on 0 rows.\n// If a PERSON made the edit, do not retry: show both versions and let them choose.",
+        tests: async (fn) => {
+          const mk = (v) => { const s = { value: v, version: 1, reads: 0 }; return { s, async read() { s.reads++; return { value: s.value, version: s.version }; }, async write(_, value, version) { if (version !== s.version) return 0; s.value = value; s.version++; return 1; } }; };
+          return runTestCases([
+            { name: 'Simple edit', run: async () => { const db = mk(1); await fn(db, 1, (v) => v + 1, 3); assertEq(db.s.value, 2); } },
+            { name: 'Three editors at once lose nothing', run: async () => { const db = mk(0); await Promise.all([1, 10, 100].map((n) => fn(db, 1, (v) => v + n, 5))); assertEq(db.s.value, 111); } },
+            { name: 'Gives up with "conflict"', run: async () => { let n = 0; const db = { read: async () => { n++; return { value: 0, version: 1 }; }, write: async () => 0 }; let msg = ''; try { await fn(db, 1, (v) => v, 3); } catch (err) { msg = err.message; } assertEq(msg, 'conflict'); assertEq(n, 3); } }
+          ]);
+        }
+      },
+      3: {
+        fnName: "createDb",
+        starter: "function createDb(initial) {\n  const data = { ...initial };\n  return {\n    begin() {\n      // BUG: everybody works directly on the shared data\n      return {\n        read: (k) => data[k],\n        write: (k, v) => { data[k] = v; },\n        commit() {}\n      };\n    }\n  };\n}",
+        hints: ["In begin(), copy the data: const snapshot = { ...data }. Keep your writes in a separate object.", "read returns your own write if there is one, and otherwise the snapshot value.", "Keep a version number per key, and copy those in begin() too. In commit, compare the versions of the keys you wrote before you save anything."],
+        solution: "function createDb(initial) {\n  const data = { ...initial };\n  const version = {};\n  return {\n    begin() {\n      const snapshot = { ...data };\n      const seen = { ...version };\n      const writes = {};\n      return {\n        read: (k) => (k in writes ? writes[k] : snapshot[k]),\n        write: (k, v) => { writes[k] = v; },\n        commit() {\n          const keys = Object.keys(writes);\n          if (keys.some((k) => version[k] !== seen[k])) throw new Error(\"40001\");\n          for (const k of keys) {\n            data[k] = writes[k];\n            version[k] = (version[k] || 0) + 1;\n          }\n        }\n      };\n    }\n  };\n}",
+        kotlinEquivalent: "BEGIN ISOLATION LEVEL REPEATABLE READ;\nSELECT balance FROM accounts WHERE id = 1;   -- 100, for the whole transaction\nUPDATE accounts SET balance = 50 WHERE id = 1;\n-- ERROR: could not serialize access due to concurrent update (SQLSTATE 40001)\n-- PostgreSQL reports it at the UPDATE. This lab reports it at commit.",
+        tests: async (fn) => runTestCases([
+          { name: 'Reads do not change during a transaction', run: () => { const db = fn({ x: 1 }); const a = db.begin(); const b = db.begin(); b.write('x', 2); b.commit(); assertEq(a.read('x'), 1); assertEq(db.begin().read('x'), 2); } },
+          { name: 'You see your own writes, others do not', run: () => { const db = fn({ x: 1 }); const a = db.begin(); a.write('x', 5); assertEq(a.read('x'), 5); assertEq(db.begin().read('x'), 1); } },
+          { name: 'The lost update is refused', run: () => { const db = fn({ x: 100, y: 0 }); const a = db.begin(); const b = db.begin(); a.write('x', a.read('x') - 50); a.write('y', 1); b.write('x', b.read('x') - 30); b.commit(); let msg = ''; try { a.commit(); } catch (err) { msg = err.message; } assertEq(msg, '40001'); const c = db.begin(); assertDeepEq([c.read('x'), c.read('y')], [70, 0]); } },
+          { name: 'Write skew gets through', run: () => { const db = fn({ ada: true, bob: true }); const a = db.begin(); const b = db.begin(); if (a.read('bob')) a.write('ada', false); if (b.read('ada')) b.write('bob', false); a.commit(); b.commit(); const c = db.begin(); assertDeepEq([c.read('ada'), c.read('bob')], [false, false]); } }
+        ])
+      }
+    };
+
+    const QUIZZES = [
+  {
+    "stem": "1. Two <code>@Transactional</code> requests read <code>seats = 1</code> and both write 0. PostgreSQL uses its default level. What happens?",
+    "code": "",
+    "options": [
+      "The second one fails with a serialization error",
+      "The second one waits, then commits its own zero",
+      "Both of them are rolled back by the database",
+      "The first one blocks the read of the second one"
+    ],
+    "correct": 1,
+    "why": [
+      "WRONG (A): REPEATABLE READ would do that. The default does not.",
+      "CORRECT (B): Its UPDATE waits for the row lock and then overwrites. Two orders exist for one seat.",
+      "WRONG (C): Nothing tells the database that there is a problem.",
+      "WRONG (D): In PostgreSQL, plain reads never wait for writes."
+    ]
+  },
+  {
+    "stem": "2. What is the simplest safe way to take one item from stock?",
+    "code": "",
+    "options": [
+      "UPDATE stock SET n = n - 1 WHERE id = 7 AND n > 0",
+      "SELECT n FROM stock WHERE id = 7, then UPDATE it",
+      "UPDATE stock SET n = :newCount WHERE id = 7",
+      "INSERT INTO stock (id, n) VALUES (7, -1)"
+    ],
+    "correct": 0,
+    "why": [
+      "CORRECT (A): The check and the change happen under one row lock. Zero changed rows means sold out.",
+      "WRONG (B): Another request can change n between the two.",
+      "WRONG (C): An absolute value overwrites what others did.",
+      "WRONG (D): That adds a row and does not check anything."
+    ]
+  },
+  {
+    "stem": "3. What does <code>SKIP LOCKED</code> do?",
+    "code": "",
+    "options": [
+      "It reads the rows without taking any locks",
+      "It releases the locks that other workers hold",
+      "It ignores rows that someone else has locked",
+      "It waits for a short time and then gives up"
+    ],
+    "correct": 2,
+    "why": [
+      "WRONG (A): It is used with FOR UPDATE, which does lock.",
+      "WRONG (B): Nobody can release somebody else's lock.",
+      "CORRECT (C): Each worker moves on to free rows, which is ideal for a job queue.",
+      "WRONG (D): That is closer to lock_timeout."
+    ]
+  },
+  {
+    "stem": "4. At <code>REPEATABLE READ</code>, two doctors sign off together and nobody is on call. Why was there no error?",
+    "code": "",
+    "options": [
+      "The two transactions ran one after the other",
+      "The level protects reads only, and never writes",
+      "The error was hidden by the connection pool",
+      "The two transactions changed different rows"
+    ],
+    "correct": 3,
+    "why": [
+      "WRONG (A): They overlapped. That is the point.",
+      "WRONG (B): It does refuse two updates to the same row.",
+      "WRONG (C): Pools do not hide SQL errors.",
+      "CORRECT (D): This is write skew. Use SERIALIZABLE, or lock a row that both must touch."
+    ]
+  },
+  {
+    "stem": "5. Your service gets SQLSTATE <code>40001</code> twice a minute at <code>SERIALIZABLE</code>. What should you do?",
+    "code": "",
+    "options": [
+      "Retry the whole transaction, as this is expected",
+      "Lower the pool size until the errors disappear",
+      "Report a bug, as the database has lost some data",
+      "Repeat only the failed statement in the same tx"
+    ],
+    "correct": 0,
+    "why": [
+      "CORRECT (A): The database chose correctness over success. Retry with a short random wait.",
+      "WRONG (B): That hides it by lowering concurrency.",
+      "WRONG (C): Nothing was lost. The transaction was rolled back.",
+      "WRONG (D): The transaction is already aborted."
+    ]
+  }
+];
+
+    ConcurrencyEngine.initLessonPage({ storageKey: 'cm2027_lesson_41', labs: LABS, quizzes: QUIZZES });
+  </script>
+</body>
+</html>

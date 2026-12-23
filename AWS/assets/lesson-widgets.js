@@ -8,13 +8,18 @@
 
   const STORAGE_KEY = "aws_2027_curriculum_progress_v1";
 
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const REVIEW_INTERVAL_DAYS = [1, 3, 7, 21, 60];
+  const lessonsWithLab = new Set();
+
   function loadProgress() {
+    let saved = {};
     try {
-      const raw = global.localStorage.getItem(STORAGE_KEY);
-      return raw ? JSON.parse(raw) : { completedLessons: {}, quizScores: {}, codePassed: {} };
+      saved = JSON.parse(global.localStorage.getItem(STORAGE_KEY)) || {};
     } catch (_) {
-      return { completedLessons: {}, quizScores: {}, codePassed: {} };
+      // Missing or unreadable storage: start empty
     }
+    return Object.assign({ completedLessons: {}, quizScores: {}, codePassed: {}, review: {} }, saved);
   }
 
   function saveProgress(data) {
@@ -23,6 +28,41 @@
     } catch (_) {
       // Ignore storage errors in restricted contexts
     }
+  }
+
+  // A lesson is complete only when its quiz is perfect AND its lab (if any) is passed.
+  function markCompleteIfDone(progress, lessonId) {
+    const score = progress.quizScores[lessonId];
+    const quizDone = Boolean(score) && score.correct === score.total;
+    const labDone = !lessonsWithLab.has(lessonId) || Boolean(progress.codePassed[lessonId]);
+    if (quizDone && labDone) progress.completedLessons[lessonId] = true;
+  }
+
+  // Leitner schedule: a right answer moves the question to a longer interval, a wrong one resets it.
+  function scheduleReview(progress, key, question, isCorrect) {
+    const previous = progress.review[key];
+    const box = isCorrect ? Math.min((previous ? previous.box : 0) + 1, REVIEW_INTERVAL_DAYS.length - 1) : 0;
+    progress.review[key] = { box: box, due: Date.now() + REVIEW_INTERVAL_DAYS[box] * DAY_MS, question: question };
+  }
+
+  function shuffled(items) {
+    const out = items.slice();
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [out[i], out[j]] = [out[j], out[i]];
+    }
+    return out;
+  }
+
+  // Randomizes option order so the position of the right answer never gives it away.
+  function shuffleOptions(q) {
+    const order = shuffled(q.options.map((_, i) => i));
+    return {
+      prompt: q.prompt,
+      options: order.map((i) => q.options[i]),
+      explanations: order.map((i) => q.explanations[i]),
+      correctIndex: order.indexOf(q.correctIndex)
+    };
   }
 
   function escapeHtml(str) {
@@ -42,6 +82,7 @@
     if (!root) return;
 
     let hintIndex = 0;
+    if (config.lessonId) lessonsWithLab.add(config.lessonId);
 
     root.innerHTML = `
       <div class="widget-box">
@@ -156,9 +197,14 @@
       statusPill.textContent = allPassed ? `Passed (${passedCount}/${total})` : `${passedCount}/${total} Checks`;
       statusPill.className = allPassed ? "pill verified" : "pill part2";
 
-      if (allPassed && config.lessonId) {
+      const isReferenceSolution = userCode.trim() === config.solutionCode.trim();
+      if (allPassed && isReferenceSolution) {
+        statusPill.textContent = "Reference solution (write your own to get credit)";
+        statusPill.className = "pill part2";
+      } else if (allPassed && config.lessonId) {
         const progress = loadProgress();
         progress.codePassed[config.lessonId] = true;
+        markCompleteIfDone(progress, config.lessonId);
         saveProgress(progress);
       }
 
@@ -225,7 +271,8 @@
     const root = document.getElementById(containerId);
     if (!root) return;
 
-    const questions = config.questions || [];
+    const sourceQuestions = config.questions || [];
+    let questions = sourceQuestions.map(shuffleOptions);
     const answersState = new Array(questions.length).fill(null);
 
     function render() {
@@ -288,9 +335,7 @@
       if (allDone && config.lessonId) {
         const progress = loadProgress();
         progress.quizScores[config.lessonId] = { correct: correctCount, total: questions.length };
-        if (correctCount === questions.length) {
-          progress.completedLessons[config.lessonId] = true;
-        }
+        markCompleteIfDone(progress, config.lessonId);
         saveProgress(progress);
       }
 
@@ -303,9 +348,9 @@
             </span>
           </div>
           ${questionsHtml}
-          <div class="btn-row" style="margin-top: 1.25rem;">
+          ${config.reviewKeys ? "" : `<div class="btn-row" style="margin-top: 1.25rem;">
             <button type="button" class="btn subtle" data-action="reset-quiz">Reset Quiz for Retrieval Practice</button>
-          </div>
+          </div>`}
         </div>
       `;
 
@@ -314,6 +359,10 @@
           const qIdx = Number(this.getAttribute("data-q"));
           const oIdx = Number(this.getAttribute("data-o"));
           answersState[qIdx] = oIdx;
+          const progress = loadProgress();
+          const key = config.reviewKeys ? config.reviewKeys[qIdx] : `${config.lessonId}-${qIdx + 1}`;
+          scheduleReview(progress, key, sourceQuestions[qIdx], oIdx === questions[qIdx].correctIndex);
+          saveProgress(progress);
           render();
         });
       });
@@ -322,12 +371,53 @@
       if (resetBtn) {
         resetBtn.addEventListener("click", function () {
           answersState.fill(null);
+          questions = sourceQuestions.map(shuffleOptions);
           render();
         });
       }
     }
 
     render();
+  }
+
+  /**
+   * Spaced review: mixes due questions from every lesson quiz answered so far.
+   */
+  function initReview(containerId, config) {
+    const root = document.getElementById(containerId);
+    if (!root) return;
+    const limit = (config && config.limit) || 10;
+    const entries = Object.entries(loadProgress().review);
+    const due = shuffled(entries.filter(([, item]) => item.due <= Date.now())).slice(0, limit);
+
+    if (due.length === 0) {
+      const next = Math.min(...entries.map(([, item]) => item.due));
+      root.innerHTML = entries.length
+        ? `<div class="callout">Nothing is due. Next review: <strong>${new Date(next).toLocaleDateString()}</strong>.</div>`
+        : `<div class="callout">No questions yet. Answer a lesson quiz and its questions will come back here on a schedule.</div>`;
+      return;
+    }
+    initQuiz(containerId, {
+      title: `Spaced Review: ${due.length} due`,
+      reviewKeys: due.map(([key]) => key),
+      questions: due.map(([key, item]) =>
+        Object.assign({}, item.question, { prompt: `<span class="pill">Lesson ${escapeHtml(key.slice(0, 4))}</span> ${item.question.prompt}` })
+      )
+    });
+  }
+
+  function countDueReviews() {
+    return Object.values(loadProgress().review).filter((item) => item.due <= Date.now()).length;
+  }
+
+  function exportProgress() {
+    return JSON.stringify(loadProgress());
+  }
+
+  function importProgress(json) {
+    const data = JSON.parse(json);
+    if (!data || typeof data.completedLessons !== "object") throw new Error("This is not a course progress backup.");
+    saveProgress(data);
   }
 
   /**
@@ -343,21 +433,29 @@
       const badge = row.querySelector("[data-role='lesson-badge']");
       const check = row.querySelector("input[type='checkbox']");
       const isDone = Boolean(progress.completedLessons[id]);
+      const score = progress.quizScores[id];
+      const quizDone = Boolean(score) && score.correct === score.total;
 
       if (isDone) doneCount++;
       if (check) {
         check.checked = isDone;
-        check.addEventListener("change", function () {
+        // Assigned (not addEventListener) because this function re-runs after every change
+        check.onchange = function () {
           const updated = loadProgress();
           if (this.checked) updated.completedLessons[id] = true;
           else delete updated.completedLessons[id];
           saveProgress(updated);
           initMasterPlan();
-        });
+        };
       }
-      if (badge && isDone) {
-        badge.textContent = "Completed";
-        badge.className = "lesson-status-tag ready";
+      if (badge) {
+        let label = "Not started";
+        if (isDone) label = "Completed";
+        else if (quizDone) label = "Lab left";
+        else if (progress.codePassed[id]) label = "Quiz left";
+        else if (score) label = `Quiz ${score.correct}/${score.total}`;
+        badge.textContent = label;
+        badge.className = isDone ? "lesson-status-tag ready" : "lesson-status-tag";
       }
     });
 
@@ -367,11 +465,17 @@
     const pct = Math.round((doneCount / total) * 100);
     if (bar) bar.style.width = `${pct}%`;
     if (label) label.textContent = `${doneCount} of ${total} lessons completed (${pct}%)`;
+
+    const dueLabel = document.getElementById("review-due-label");
+    if (dueLabel) dueLabel.textContent = `${countDueReviews()} due today`;
   }
 
   global.LessonWidgets = {
     initCodePractice: initCodePractice,
     initQuiz: initQuiz,
+    initReview: initReview,
+    exportProgress: exportProgress,
+    importProgress: importProgress,
     initMasterPlan: initMasterPlan
   };
 })(window);

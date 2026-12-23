@@ -11,24 +11,24 @@
 
 <header>
   <p class="crumbs"><a href="../index.html">Networking</a> · Part 1 — Senior Software Developer · Step 37</p>
-  <h1>Reverse Proxies, Request Smuggling &amp; Graceful Draining</h1>
-  <p class="subtitle">Step 37 · How Nginx, Envoy, and API Gateways terminate TLS, rewrite hop-by-hop headers, stop CL.TE request smuggling, enforce rate limits, and drain connections cleanly on SIGTERM.</p>
+  <h1>Reverse Proxies, L7 Routing &amp; Graceful Draining</h1>
+  <p class="subtitle">Step 37 · How Nginx, Envoy, and API Gateways terminate TLS, route by host and path, rewrite hop-by-hop headers, stop CL.TE request smuggling, enforce rate limits, and drain connections cleanly on SIGTERM.</p>
   <div class="meta"><span>~60–90 min</span><span>Tools: Java 25, curl, kill -TERM</span><span class="badge interview">★ Senior Dev Core</span><span class="badge prod">⚡ Zero-Downtime</span></div>
 </header>
 
 <section>
   <div class="win">
     <span class="box-label">Your win today</span>
-    <p>Trace exact L7 proxy header transforms (X-Forwarded-For, X-Forwarded-Proto, Connection/TE removal), prevent HTTP/1.1 CL.TE smuggling, distinguish token-bucket from sliding-window rate limits, and implement zero-502 SIGTERM graceful shutdown.</p>
+    <p>Trace exact L7 proxy header transforms (X-Forwarded-For, X-Forwarded-Proto, Connection/TE removal), prevent HTTP/1.1 CL.TE smuggling, distinguish token-bucket from sliding-window rate limits, and design a zero-502 SIGTERM graceful shutdown (you build it in Step 41).</p>
   </div>
 
   <div class="warmup">
     <span class="box-label">Warm-up · from earlier sessions</span>
     <p>Two minutes, from memory, before you read on:</p>
     <div class="recall" data-key="0074-warmup">
-      <p class="r-prompt">Your API server sits behind an ALB/Nginx reverse proxy. During a rolling deploy you stop the old backend container and see a spike of <code>502 Bad Gateway</code> errors even though Kubernetes already marked the pod <code>Terminating</code>. Why did in-flight or queued requests still hit the dead container?</p>
+      <p class="r-prompt">A server is about to restart for a deploy. (1) On an HTTP/2 connection, which frame tells clients it's shutting down, and what may they do with the requests it didn't process (Step 27)? (2) A client gets <code>503</code> with <code>Retry-After: 5</code> on a <code>POST /payments</code>. What must be true before it retries, and when should it retry (Step 34)?</p>
       <div class="keypoints">
-        Two race windows overlap. (1) Kubernetes marks the terminating pod's endpoint not-ready at once, but kube-proxy, ingress controllers and cloud load balancers learn that asynchronously, so new connections and pooled keep-alive requests keep arriving for a few seconds after <code>SIGTERM</code>. (2) Exiting immediately cuts in-flight requests off mid-response. The fix: keep serving for a propagation delay (a <code>preStop</code> sleep, or a short wait in the app) with <code>Connection: close</code> and <code>/healthz</code> answering 503, then close the listener and wait for in-flight requests before exiting.
+        (1) <code>GOAWAY</code>: "I'm shutting down; streams above ID <var>N</var> were not processed." Clients retry those unprocessed requests on a new connection. It's the HTTP/2 half of graceful draining, which today's lesson completes. (2) Retry only what is safe to repeat: <code>POST</code> isn't idempotent, so retry only with the same idempotency key (or not at all). <code>503</code> is a retryable failure; honour <code>Retry-After</code> and wait at least 5 s, with backoff and jitter.
       </div>
     </div>
   </div>
@@ -42,6 +42,7 @@
     <li><code>X-Forwarded-Proto: https</code> and <code>X-Forwarded-Host</code> — Essential so your app generates <code>https://</code> redirects and validates OAuth callback URLs rather than seeing plain backend HTTP.</li>
     <li><strong>Hop-by-hop header stripping (RFC 9110 §7.6.1):</strong> A proxy <strong>MUST</strong> remove <code>Connection</code> and every field that Connection names. It <strong>SHOULD</strong> also remove <code>Proxy-Connection</code>, <code>Keep-Alive</code>, <code>TE</code>, <code>Transfer-Encoding</code> and <code>Upgrade</code> (except when deliberately proxying a WebSocket upgrade). These fields describe one connection, so passing them on lets the client's framing and connection options leak into the backend connection.</li>
   </ul>
+  <p>Because an L7 proxy terminates TLS and parses each HTTP request, it can <strong>route</strong> on what's inside: by host (<code>api.example.com</code> to the API pool, <code>www</code> to the web pool), by path (<code>/static/</code> to a file server), or by header (a canary header to the new version), and it can split traffic by weight. An L4 load balancer forwards whole TCP connections by IP and port and never sees the HTTP request, so it can do none of this.</p>
 </section>
 
 <section>
@@ -69,6 +70,7 @@
 
 <section>
   <h2>4 &middot; Zero-Downtime Graceful Draining Lifecycle</h2>
+  <p>Kubernetes terms used below, one line each (Step 79, Kubernetes Network Model, and Step 81, Services &amp; kube-proxy, cover them properly). A <strong>pod</strong> is one running instance of your app: one or more containers sharing an IP. A Service's <strong>EndpointSlices</strong> list the IPs of its ready pods. <strong>kube-proxy</strong> runs on every node and programs the kernel to send Service traffic to those IPs. A <strong>preStop</strong> hook is a command or sleep that the kubelet runs before it sends SIGTERM, and <code>terminationGracePeriodSeconds</code> is how long it waits before SIGKILL.</p>
   <p>Never treat <code>SIGTERM</code> as "exit immediately". Follow this 4-step drain state machine (you'll implement it in Step 41 · Capstone 1 Part B):</p>
   <ol>
     <li><strong>Enter Draining State:</strong> Flip an atomic <code>draining = true</code> flag immediately upon receiving <code>SIGTERM</code>.</li>
@@ -133,22 +135,30 @@ Runtime.getRuntime().addShutdownHook(new Thread(() -&gt; {
         <button type="button" class="btn-copy" title="Copy code">Copy</button>
       </div>
       <pre><code>// Ktor 3 graceful drain: fail readiness, keep serving, then stop
-val draining = AtomicBoolean(false)
+fun main() {
+    // Ktor's start() registers its OWN JVM shutdown hook that calls stop() at once.
+    // The JVM runs all shutdown hooks concurrently, so that hook would close the server
+    // while ours is still sleeping. Turn it off first (or run with
+    // -Dio.ktor.server.engine.ShutdownHook=false) so our hook decides the order.
+    System.setProperty(&quot;io.ktor.server.engine.ShutdownHook&quot;, &quot;false&quot;)
 
-val server = embeddedServer(Netty, port = 8080) {
-    routing {
-        get(&quot;/healthz&quot;) {
-            if (draining.get()) call.respond(HttpStatusCode.ServiceUnavailable, &quot;draining&quot;)
-            else call.respondText(&quot;ok&quot;)
+    val draining = AtomicBoolean(false)
+    val server = embeddedServer(Netty, port = 8080) {
+        routing {
+            get(&quot;/healthz&quot;) {
+                if (draining.get()) call.respond(HttpStatusCode.ServiceUnavailable, &quot;draining&quot;)
+                else call.respondText(&quot;ok&quot;)
+            }
         }
     }
-}
-Runtime.getRuntime().addShutdownHook(Thread {
-    draining.set(true)        // /healthz now answers 503
-    Thread.sleep(5_000)       // keep serving while load balancers notice (or use a preStop sleep)
-    server.stop(gracePeriodMillis = 3000, timeoutMillis = 15000)
-})
-server.start(wait = true)</code></pre>
+    Runtime.getRuntime().addShutdownHook(Thread {
+        draining.set(true)        // /healthz now answers 503
+        Thread.sleep(5_000)       // keep serving while load balancers notice (or use a preStop sleep)
+        server.stop(gracePeriodMillis = 3000, timeoutMillis = 15000)
+    })
+    server.start(wait = true)
+}</code></pre>
+      <p>Why the property: Ktor 3's <code>EmbeddedServer.start()</code> calls <code>addShutdownHook { stop() }</code>, and that hook is skipped only when the system property <code>io.ktor.server.engine.ShutdownHook</code> is <code>"false"</code> (Ktor source, <code>ShutdownHookJvm.kt</code>). If you'd rather keep Ktor's hook, drop your own hook, let a Kubernetes <code>preStop</code> sleep cover propagation (preStop runs before SIGTERM reaches the JVM), and size the drain with the engine settings <code>shutdownGracePeriod</code> and <code>shutdownTimeout</code> (defaults 1 s and 5 s), which Ktor's <code>stop()</code> uses.</p>
     </div>
   </div>
 
@@ -373,6 +383,30 @@ public class Solution {
     </div>
   </div>
 </section>
+
+<!-- spaced-review:start -->
+<section id="spaced-review">
+  <div class="spaced">
+    <span class="box-label">Spaced review · from older steps</span>
+    <p>Answer each from memory before you reveal the key points. Coming back to an idea after weeks, just as it starts to fade, is what moves it into long-term memory (<a href="https://doi.org/10.1111/j.1467-9280.2008.02209.x">Cepeda et al., 2008</a>). If one is blank, reread that step's section and bring it to chat.</p>
+    <div class="recall" data-key="0074-spaced-0031">
+      <p class="sr-from">From <a href="0031-pki-and-certificates.html">Step 31 (PKI, Certificates, and Chains of Trust)</a> · 6 steps back</p>
+      <p class="r-prompt">Diffie-Hellman gives you an encrypted channel, yet an attacker on café Wi-Fi can still read your traffic. Why, and how does a digital signature prove who is on the other end?</p>
+      <div class="keypoints">Diffie-Hellman cannot tell you who is on the other end: the attacker runs one handshake with you and another with the real server. A signer hashes the message (SHA-256) and signs the hash with their <strong>private key</strong>. Anyone with the matching <strong>public key</strong> verifies it, proving the message was not modified (integrity) and came from the key's owner (authenticity), unless the private key leaked.</div>
+    </div>
+    <div class="recall" data-key="0074-spaced-0022">
+      <p class="sr-from">From <a href="0022-dns-in-practice.html">Step 22 (DNS in Practice: Records, Caching and Security)</a> · 15 steps back</p>
+      <p class="r-prompt">A teammate wants <code>example.com</code> (not <code>www</code>) to point at a cloud load balancer, so they add a CNAME on the bare domain, and DNS and email start breaking. Why, and what should they use instead?</p>
+      <div class="keypoints">If a CNAME exists for a name, no other record may exist for that name. A zone apex needs SOA and NS records, and email needs MX. So a CNAME there invalidates the zone. Use the provider's ALIAS/ANAME or CNAME flattening, which serves ordinary A/AAAA records. The standards-track option is an HTTPS record in AliasMode, which only supporting clients follow.</div>
+    </div>
+    <div class="recall" data-key="0074-spaced-0002">
+      <p class="sr-from">From <a href="0002-layers-and-encapsulation.html">Step 2 (Layers and Encapsulation)</a> · 35 steps back</p>
+      <p class="r-prompt">Interview question: walk me through the OSI model, and tell me how it relates to the stack the Internet actually runs on.</p>
+      <div class="keypoints">OSI has seven layers: physical, data link, network, transport, session, presentation, application. TCP/IP won, and no OSI-based network runs today, but its terminology survived. The real Internet runs a five-layer stack: physical, link, network, transport, application. It has no dedicated session or presentation layers; applications and their libraries do those jobs, such as encoding data, themselves.</div>
+    </div>
+  </div>
+</section>
+<!-- spaced-review:end -->
 
 <section>
   <div class="source">

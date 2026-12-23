@@ -15,6 +15,15 @@
 - [MDN Web Docs — HTTP & TLS](https://developer.mozilla.org/en-US/docs/Web/HTTP)
   Clear specification-aligned reference on HTTP/1.1, HTTP/2, headers, caching, and TLS handshakes. Use for: Part 1 networking and protocol fundamentals.
 
+- [AWS Certification exam guides](https://docs.aws.amazon.com/aws-certification/latest/examguides/aws-certification-exam-guides.html)
+  Official and current exam versions (SAA-C03, DVA-C03, SAP-C03, DOP-C02). Use for: gap checks before Gate 1, and to avoid outdated prep material.
+- [AWS What's New](https://aws.amazon.com/new/)
+  Official change feed. Use for: a monthly check that lessons are still current.
+- [Boto3 developer guide](https://docs.aws.amazon.com/boto3/latest/guide/paginators.html)
+  Paginators, error handling, retries. Use for: Python automation (Lesson 0054).
+- [Google SRE Book](https://sre.google/sre-book/table-of-contents/) and [Workbook](https://sre.google/workbook/table-of-contents/)
+  Free online. Use for: SLOs, burn-rate alerting, incidents and postmortems (Lessons 0013, 0046, 0055).
+
 ## Wisdom (Communities)
 
 - [AWS re:Post](https://repost.aws/)
@@ -26,4 +35,4 @@
 
 ## Gaps
 
-- Verify exact local Docker/Node/Python/Terraform CLI availability in later hands-on Part 1 & Part 2 capstone lessons when we reach them.
+- On 2026-12-22 this Mac had Node 22 and Python 3, but no Docker, AWS CLI or Terraform. Docker is needed from Lesson 0012; the other two from Lessons 0053 and 0042.

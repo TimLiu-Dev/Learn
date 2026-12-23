@@ -31,7 +31,7 @@ import kotlin.random.Random
  * Aligns mobile networking with CloudPulse's AWS ingress stack:
  * - Cognito OIDC PKCE JWT (`Authorization: Bearer <jwt>`) validated by API Gateway HTTP API.
  * - `Idempotency-Key` UUIDs for safe WorkManager / mobile retries across ECS & Step Functions.
- * - W3C `traceparent` propagation for end-to-end distributed traces (Android -> API GW -> ALB -> ECS -> X-Ray/ADOT).
+ * - W3C `traceparent` propagation so ECS can continue the client's trace (HTTP APIs emit no X-Ray data; add an ADOT sidecar to export).
  * - Two-step direct-to-S3 Pre-Signed PUT upload so large binaries never traverse API GW, ALB, or ECS Fargate.
  * - Bounded Full Jitter exponential backoff for `429 Retry-After` and `503` responses.
  */

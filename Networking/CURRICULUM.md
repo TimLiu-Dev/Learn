@@ -25,15 +25,15 @@ Two parts take a **Junior Android Developer** to senior-level knowledge: **Part 
 ### Module 1A · Foundations (Steps 1–3)
 
 - **Step 1 · [Packets and Delay](lessons/0001-packets-and-delay.html)** — Packet switching, the four delays (transmission, propagation, queuing, processing), latency vs bandwidth vs throughput, and the bandwidth-delay product.
-- **Step 2 · [Layers and Encapsulation](lessons/0002-layers-and-encapsulation.html)** — Why layers exist, the 5-, 7- and 4-layer models, encapsulation and its overhead, and your first packet capture.
+- **Step 2 · [Layers and Encapsulation](lessons/0002-layers-and-encapsulation.html)** — Why layers exist, the 5-, 7- and 4-layer models, encapsulation and its overhead, and your first packet capture. (CCNA v2.0 §2.4)
 - **Step 3 · [Review: Foundations](lessons/0003-review-foundations.html)** — Retrieval practice on Steps 1–2: explain from memory, mixed questions, a slow-page bottleneck classifier and interview phrasing.
 
 ### Module 1B · Link & Internet Layers (Steps 4–12)
 
-- **Step 4 · [MAC Addresses and Frames](lessons/0004-mac-addresses-and-frames.html)** — MAC addresses and OUIs, the Ethernet II frame, how switches learn and flood, and why a MAC address only lasts one hop.
-- **Step 5 · [IPv4 and ICMP](lessons/0005-ipv4-and-icmp.html)** — IPv4 addresses, IP's best-effort promise, the header, TTL, ICMP errors, and MTU, DF and fragmentation.
-- **Step 6 · [Subnets and CIDR](lessons/0006-subnets-and-cidr.html)** — Prefixes and masks in three spellings, the AND method, same subnet or via the gateway, and where "class C" comes from.
-- **Step 7 · [ARP](lessons/0007-arp.html)** — ARP request and reply, the cache, why ARP stays inside your subnet, ARP's lack of authentication and NDP; catch an exchange.
+- **Step 4 · [MAC Addresses and Frames](lessons/0004-mac-addresses-and-frames.html)** — MAC addresses and OUIs, the Ethernet II frame, how switches learn and flood, and why a MAC address only lasts one hop. (CCNA v2.0 §2.4)
+- **Step 5 · [IPv4 and ICMP](lessons/0005-ipv4-and-icmp.html)** — IPv4 addresses, IP's best-effort promise, the header, TTL, ICMP errors, and MTU, DF and fragmentation. (CCNA v2.0 §2.4)
+- **Step 6 · [Subnets and CIDR](lessons/0006-subnets-and-cidr.html)** — Prefixes and masks in three spellings, the AND method, same subnet or via the gateway, and where "class C" comes from. (CCNA v2.0 §1.3, §1.6)
+- **Step 7 · [ARP](lessons/0007-arp.html)** — ARP request and reply, the cache, why ARP stays inside your subnet, ARP's lack of authentication and NDP; catch an exchange. (CCNA v2.0 §1.6)
 - **Step 8 · [DHCP](lessons/0008-dhcp.html)** — Talking without an address: Discover, Offer, Request, Ack, lease timers and renewal, relay agents, and the tell-tale 169.254.
 - **Step 9 · [Routing](lessons/0009-routing.html)** — Forwarding vs routing, the routing table, longest-prefix match and default routes, and how traceroute makes each router identify itself.
 - **Step 10 · [NAT](lessons/0010-nat.html)** — Private addresses, NAT/PAT translation state, what NAT breaks, NAT on top of NAT (CGNAT); find your own NATs.

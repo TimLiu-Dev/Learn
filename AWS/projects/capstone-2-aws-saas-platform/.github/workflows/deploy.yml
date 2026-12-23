@@ -1,4 +1,4 @@
-name: CloudPulse CI/CD (OIDC + cdk-nag + Canary Rollback Guard)
+name: CloudPulse CI/CD (OIDC + cdk-nag + Post-Deploy SLO Guard)
 
 on:
   pull_request:
@@ -21,12 +21,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Setup Node.js 20
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "24"
           cache: npm
           cache-dependency-path: infra/cdk/package-lock.json
 
@@ -39,10 +39,10 @@ jobs:
         run: npm run typecheck
 
       - name: Authenticate to AWS via OIDC (Zero static keys)
-        if: vars.AWS_DEPLOY_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@v4
+        if: github.event_name == 'pull_request' && vars.AWS_PREVIEW_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_PREVIEW_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: cloudpulse-ci-synth-${{ github.run_id }}
 
@@ -50,44 +50,44 @@ jobs:
         working-directory: ${{ env.CDK_DIR }}
         run: |
           npx cdk synth --context env=production --strict
-          if grep -rn "AwsSolutions-" cdk.out/ | grep -i "Error"; then
+          if grep -h '"Non-Compliant"' cdk.out/*NagReport.csv; then
             echo "::error::cdk-nag detected unsuppressed AwsSolutions errors"
             exit 1
           fi
 
       - name: Preview infrastructure diff on Pull Request
-        if: github.event_name == 'pull_request' && vars.AWS_DEPLOY_ROLE_ARN != ''
+        if: github.event_name == 'pull_request' && vars.AWS_PREVIEW_ROLE_ARN != ''
         working-directory: ${{ env.CDK_DIR }}
         run: npx cdk diff ${{ env.STACK_NAME }} --context env=production
 
       - name: Upload synthesized CloudFormation template
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cdk-out
           path: ${{ env.CDK_DIR }}/cdk.out
           retention-days: 7
 
-  deploy-canary:
-    name: Canary Deploy & SLO Rollback Guard
+  deploy:
+    name: Deploy & SLO Rollback Guard
     needs: validate-and-synth
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: production
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Setup Node.js 20
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "24"
 
       - name: Install CDK dependencies
         working-directory: ${{ env.CDK_DIR }}
         run: npm ci
 
       - name: Authenticate to AWS via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -118,7 +118,18 @@ jobs:
             echo "first_deploy=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Deploy CDK Stack (Canary rolling update with ECS Circuit Breaker)
+      # Fails until you have written services/api and its Dockerfile (see "You build these" in the README)
+      - name: Set up QEMU for the ARM64 build
+        uses: docker/setup-qemu-action@v4
+
+      - name: Build & push the API image
+        env:
+          REPOSITORY: ${{ vars.ECR_REPOSITORY_URI }}
+        run: |
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${REPOSITORY%%/*}"
+          docker buildx build --platform linux/arm64 --tag "$REPOSITORY:${{ github.sha }}" --push services/api
+
+      - name: Deploy CDK Stack (rolling update with ECS Circuit Breaker)
         working-directory: ${{ env.CDK_DIR }}
         run: |
           npx cdk deploy ${{ env.STACK_NAME }} \
@@ -126,7 +137,7 @@ jobs:
             --context imageTag=${{ github.sha }} \
             --require-approval never
 
-      - name: SLO Rollback Guard (5-minute CloudWatch Canary Observation)
+      - name: SLO Rollback Guard (5-minute CloudWatch observation)
         if: steps.preflight.outputs.first_deploy != 'true'
         run: |
           ALARMS="cloudpulse-production-slo-5xx-rate cloudpulse-production-slo-p99-latency cloudpulse-production-dlq-nonempty"
@@ -140,7 +151,7 @@ jobs:
               --output text)
 
             if [ -n "$BREACHED" ]; then
-              echo "::error::SLO breach detected during canary window: $BREACHED"
+              echo "::error::SLO breach detected after deploy: $BREACHED"
               echo "Initiating automatic rollback to ${{ steps.preflight.outputs.prev_task_def }}..."
               aws ecs update-service \
                 --cluster "${{ steps.preflight.outputs.cluster }}" \
@@ -157,4 +168,4 @@ jobs:
             sleep 30
           done
 
-          echo "Canary observation window succeeded with zero SLO breaches."
+          echo "Observation window succeeded with zero SLO breaches."

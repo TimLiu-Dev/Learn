@@ -126,3 +126,64 @@ Seven fresh reviewers read Steps 42–94 without seeing the earlier audit. Repor
   - 0 broken links or anchors; navigation is in order;
   - every lab `.sh` passes `bash -n`, and every lab `.py`/`.yml` parses.
 - **Still open:** the items marked "uncertain" in each fix report can only be settled by a real run. The lessons now give the expected alternative output for each.
+
+## Spaced review + independent review of Part 1 (2026-12-22)
+
+### Spaced review
+- **Coverage:** 82 lessons now end with a *Spaced review* box. Each box asks one question from N−6, N−15 and N−35 steps back, 212 questions in total.
+- **Exclusions:** review sessions (Steps 3, 12, 20, 35, 69, 85) and Step 94 have no box.
+- **How the questions were checked:**
+  - Each question was written from its source lesson's text.
+  - A script confirmed that every key point is backed by a verbatim quote from that lesson.
+  - Part 1 reviewers then checked the questions that land in Steps 7–41.
+- **Format:** each box uses the existing `.recall` widget. The convention is in `NOTES.md` item 7.
+
+### Independent review of Part 1
+Six fresh reviewers read Steps 1–41 without the earlier audit files. Reports are `audit/review3-steps-*.md`, and the briefs are `REVIEW3-BRIEF.md` and `FIX3-BRIEF.md`.
+
+| Range | P1 | P2 | P3 |
+|---|---|---|---|
+| 1–7 | 0 | 2 | 12 |
+| 8–14 | 0 | 8 | 14 |
+| 15–21 | 0 | 7 | 12 |
+| 22–28 | 1 | 3 | 12 |
+| 29–35 | 2 | 7 | 17 |
+| 36–41 | 0 | 6 | 14 |
+| **Total** | **3** | **33** | **81** |
+
+**Outcome:** all 117 findings were fixed, partly fixed or mitigated. A few were partly fixed by design: fill-in variants where numeric answers need none, warm-up links, a different fix for Step 37's title, and a 45-day date the sources don't support. One sub-claim was rejected: Step 10 already teaches STUN and TURN.
+
+**P1s:**
+- Step 22's `dig` NXDOMAIN demo now returns NOERROR (example.com is on Cloudflare).
+- Step 30's HMAC lab never checked the HMAC value.
+- Step 32's SNI lab failed a correct ClientHello parser. It now uses a real captured ClientHello.
+
+**Main fault class: permissive graded labs.** About 25 labs gained tests. Each was mutation-checked: plausible wrong solutions now fail, real solutions pass and starters fail.
+
+**Other notable fixes:**
+- MSS is now taught in Step 15.
+- QUIC loss recovery is per connection.
+- `setSoTimeout` is not a slowloris defence.
+- The Ktor shutdown-hook race is handled in Step 37.
+- The JDK `ConnectException: Operation timed out` case is in Step 39.
+- RFC 9112's chunked/411 rule is in Step 41.
+- Pinning advice is consistent across Steps 31 and 36.
+- ARP timeouts are given per OS.
+- The macOS `netstat` shorthand rule and the `lsof` sudo caveat are corrected.
+- "Host is down" and "No route to host" are both accepted.
+- CCNA v2.0 badges were added to Steps 2 and 4–7.
+
+**Shared changes:** applied by the coordinator and logged in `audit/PENDING-SHARED-3.md`. The glossary now has 459 terms.
+
+**Final checks:**
+- `validate_labs`: 94/94.
+- `check_starters`: clean.
+- `audit_course`: clean; 518 questions, positions {0:130, 1:138, 2:136, 3:114}.
+- `build_nav`: in order.
+- Links and anchors: 0 broken.
+- No quiz clusters.
+
+**Still unverified:**
+- Kotlin snippets, which are read carefully but not compiled (no `kotlinc`, by learner choice).
+- A few platform-dependent outputs, which now carry "you may see X or Y" notes.
+- Third-party endpoints used in Try-its (echo.websocket.org, university mirrors), which may change.
