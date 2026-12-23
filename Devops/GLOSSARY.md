@@ -29,7 +29,8 @@ Canonical vocabulary for this workspace. Every lesson adheres to these exact def
 - **SLI / SLO / Error Budget**: An SLI measures user-facing reliability (e.g., good requests / valid requests); an SLO sets the reliability target (e.g., `99.9%`); the Error Budget (`1 - SLO`) quantifies allowable unreliability before freezing risky releases.
 - **Multi-Window Burn-Rate Alert**: Alerting strategy checking both a long and short window (e.g., `1h` and `5m` at `14.4x` burn) to page fast on real incidents while ignoring brief blips.
 - **SBOM (Software Bill of Materials)**: Machine-readable dependency inventory (CycloneDX/SPDX via Syft) enabling instant CVE impact audits across built artifacts.
-- **Admission Control (`verifyImages`)**: Cluster gate (Kyverno/OPA) rejecting unsigned, root-privileged, or policy-violating Pods before they schedule.
+- **Admission Control (Kyverno `ImageValidatingPolicy` / `ValidatingPolicy`)**: Cluster gate (Kyverno/OPA) rejecting unsigned, root-privileged, or policy-violating Pods before they schedule.
 - **Internal Developer Platform (IDP) & Golden Path**: Self-service reusable workflows, ephemeral PR environments, and paved templates that make the secure, observable path the easiest path for product teams.
 - **RPO vs RTO**: **RPO** (Recovery Point Objective) is max acceptable data loss measured backward in time; **RTO** (Recovery Time Objective) is max acceptable downtime to restore service.
 - **Expand-Contract Migration**: Zero-downtime database schema evolution pattern (add nullable column -> dual-write -> backfill -> drop old column) so old and new application replicas run safely together.
+- **Prompt Injection**: Text from an untrusted source (a log line, ticket, or web page) that an AI agent follows as if it were an instruction. Limiting what the agent can access protects you even when it is fooled.

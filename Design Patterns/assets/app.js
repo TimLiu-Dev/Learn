@@ -65,6 +65,8 @@
   function initCopyButtons() {
     var buttons = document.querySelectorAll("[data-copy-btn]");
     buttons.forEach(function (btn) {
+      if (btn.hasAttribute("data-copy-bound")) return; // called again after mountLabs()
+      btn.setAttribute("data-copy-bound", "");
       btn.addEventListener("click", function () {
         var wrap = btn.closest(".code-wrap");
         if (!wrap) return;
@@ -112,6 +114,9 @@
           el.classList.add("online");
           el.classList.remove("offline");
         });
+        document.querySelectorAll(".kotlin-offline-note").forEach(function (note) {
+          note.classList.add("hidden");
+        });
       } catch (err) {
         markOffline(statusBadges);
       }
@@ -139,6 +144,27 @@
       .replace(/"/g, "&quot;");
   }
 
+  // Escapes HTML, then renders `code` spans
+  function richText(str) {
+    return escapeHtml(str).replace(/`([^`]+)`/g, "<code>$1</code>");
+  }
+
+  // Stable per-question display order, so the answer's position gives nothing away
+  function displayOrder(seedText, count) {
+    var seed = 2166136261;
+    for (var i = 0; i < seedText.length; i++) {
+      seed = Math.imul(seed ^ seedText.charCodeAt(i), 16777619) >>> 0;
+    }
+    var order = [];
+    for (var n = 0; n < count; n++) order.push(n);
+    for (var j = count - 1; j > 0; j--) {
+      seed = (Math.imul(seed ^ (seed >>> 15), 2246822507) + 0x9e3779b9) >>> 0;
+      var k = Math.floor((seed / 4294967296) * (j + 1));
+      var tmp = order[j]; order[j] = order[k]; order[k] = tmp;
+    }
+    return order;
+  }
+
   // Interactive Lab Engine
   function initLabs(lessonId, labConfigs, onProgressChange) {
     var progress = loadProgress();
@@ -159,6 +185,10 @@
           btn.classList.add("active");
           var targetPane = container.querySelector('[data-pane="' + target + '"]');
           if (targetPane) targetPane.classList.add("active");
+          // An editor created inside a hidden tab stays blank until it is refreshed
+          container.querySelectorAll(".CodeMirror").forEach(function (el) {
+            if (el.CodeMirror) el.CodeMirror.refresh();
+          });
         });
       });
 
@@ -176,6 +206,7 @@
 
       if (!editor) return;
       editor.value = cfg.starterJs;
+      var answerLoaded = false; // running the supplied answer earns no credit
 
       // Update saved pass badge
       if (lessonRec.labs[cfg.id]) {
@@ -242,7 +273,9 @@
             (r.detail ? " — " + escapeHtml(r.detail) : "") + "</li>";
         }).join("");
 
-        if (allPassed) {
+        if (allPassed && answerLoaded) {
+          checkList.innerHTML += '<li class="check-item">This run used the supplied answer, so it is not counted. Press Reset Code and write it from memory to earn the pass.</li>';
+        } else if (allPassed) {
           var latest = loadProgress();
           var rec = ensureLessonRecord(latest, lessonId);
           rec.labs[cfg.id] = true;
@@ -257,6 +290,7 @@
 
       resetBtn.addEventListener("click", function () {
         editor.value = cfg.starterJs;
+        answerLoaded = false;
         consolePre.textContent = "Editor reset to starter code. Click 'Run & Check Tests' to execute.";
         checkList.innerHTML = '<li class="check-item">Waiting for test run...</li>';
       });
@@ -270,7 +304,7 @@
           hintDrawer.classList.remove("hidden");
           var item = document.createElement("div");
           item.className = "hint-item";
-          item.innerHTML = "<strong>Hint " + (hintIndex + 1) + ":</strong> " + escapeHtml(cfg.hints[hintIndex]);
+          item.innerHTML = "<strong>Hint " + (hintIndex + 1) + ":</strong> " + richText(cfg.hints[hintIndex]);
           hintDrawer.appendChild(item);
           hintIndex++;
           if (hintIndex >= cfg.hints.length) {
@@ -293,6 +327,7 @@
       if (loadSolBtn) {
         loadSolBtn.addEventListener("click", function () {
           editor.value = cfg.solutionJs;
+          answerLoaded = true;
           runTests();
         });
       }
@@ -331,8 +366,10 @@
           ? '<div class="code-wrap"><div class="code-head"><span>' + escapeHtml(q.lang || "Kotlin") + '</span></div><pre><code>' + escapeHtml(q.code) + "</code></pre></div>"
           : "";
 
-        var optionsHtml = q.options.map(function (opt, oIdx) {
-          var key = String.fromCharCode(65 + oIdx);
+        var order = displayOrder(lessonId + ":" + q.id, q.options.length);
+        var optionsHtml = order.map(function (oIdx, pos) {
+          var opt = q.options[oIdx];
+          var key = String.fromCharCode(65 + pos);
           var cls = "quiz-opt";
           if (answered) {
             if (opt.isCorrect) cls += " reveal-correct";
@@ -342,7 +379,7 @@
           return '<button type="button" class="' + cls + '" data-qid="' + escapeHtml(q.id) + '" data-oidx="' + oIdx + '"' +
             (answered ? " disabled" : "") + '>' +
             '<span class="quiz-opt-key">' + key + "</span>" +
-            "<span>" + escapeHtml(opt.text) + "</span></button>";
+            "<span>" + richText(opt.text) + "</span></button>";
         }).join("");
 
         var breakdownHtml = "";
@@ -352,17 +389,18 @@
             '<div style="font-weight:700;margin-bottom:0.25rem;color:' + (userGotIt ? "var(--accent-emerald)" : "var(--accent-rose)") + ';">' +
             (userGotIt ? "✅ Correct! Here is the full breakdown:" : "❌ Not quite — here is why each choice works or fails:") +
             "</div>" +
-            q.options.map(function (opt, oIdx) {
-              var key = String.fromCharCode(65 + oIdx);
+            order.map(function (oIdx, pos) {
+              var opt = q.options[oIdx];
+              var key = String.fromCharCode(65 + pos);
               var cls = opt.isCorrect ? "rationale-item is-right" : "rationale-item is-wrong";
               var tag = opt.isCorrect ? "✓ Correct" : "✗ Incorrect";
-              return '<div class="' + cls + '"><strong>' + key + " (" + tag + "):</strong> " + escapeHtml(opt.why) + "</div>";
+              return '<div class="' + cls + '"><strong>' + key + " (" + tag + "):</strong> " + richText(opt.why) + "</div>";
             }).join("") +
             "</div>";
         }
 
         return '<article class="quiz-card" id="quiz-' + escapeHtml(q.id) + '">' +
-          '<p class="quiz-q">Q' + (qIdx + 1) + ". " + escapeHtml(q.question) + "</p>" +
+          '<p class="quiz-q">Q' + (qIdx + 1) + ". " + richText(q.question) + "</p>" +
           codeHtml +
           '<div class="quiz-options">' + optionsHtml + "</div>" +
           breakdownHtml +
@@ -393,6 +431,7 @@
         var latest = loadProgress();
         var rec = ensureLessonRecord(latest, lessonId);
         rec.quizzes = {};
+        rec.lastReviewed = Date.now(); // retaking the quiz restarts the review clock
         saveProgress(latest);
         render();
         if (typeof onProgressChange === "function") onProgressChange();
@@ -420,7 +459,7 @@
     scoreEl.textContent = correct + " / " + quizzes.length + " correct (" + answered + " answered)";
   }
 
-  // Declarative Lab Renderer (reusable component for Lessons 0002–0039)
+  // Declarative Lab Renderer (reusable component for Lessons 0002–0040)
   function mountLabs(lessonId, labConfigs, onProgressChange) {
     labConfigs.forEach(function (cfg) {
       var host = document.getElementById("lab-" + cfg.id);
@@ -434,25 +473,25 @@
 
       if (hasBoth) {
         tabButtonsHtml +=
-          '<button type="button" class="tab-btn" data-tab="java">☕ Java 21+ Spring Boot</button>' +
-          '<button type="button" class="tab-btn" data-tab="kotlin">🟣 Kotlin Spring Boot</button>';
+          '<button type="button" class="tab-btn" data-tab="java">☕ Java Answer</button>' +
+          '<button type="button" class="tab-btn" data-tab="kotlin">🟣 Kotlin Answer</button>';
         badgeHtml = '<span class="runtime-status online">Side-by-Side: Java + Kotlin Spring Boot</span>';
         extraPanesHtml =
           '<div class="tab-pane" data-pane="java">' +
-            '<div class="code-wrap" style="margin-top:0;"><div class="code-head"><span>Java 21+ / Spring Boot Implementation (Copy to IDE)</span><button class="btn btn-sm" data-copy-btn type="button">Copy</button></div><pre><code>' + escapeHtml(cfg.javaCode) + "</code></pre></div>" +
+            '<div class="code-wrap" style="margin-top:0;"><div class="code-head"><span>Java 25 / Spring Boot 4.x Implementation (Copy to IDE)</span><button class="btn btn-sm" data-copy-btn type="button">Copy</button></div><pre><code>' + escapeHtml(cfg.javaCode) + "</code></pre></div>" +
           "</div>" +
           '<div class="tab-pane" data-pane="kotlin">' +
-            '<div class="code-wrap" style="margin-top:0;"><div class="code-head"><span>Kotlin / Spring Boot Implementation (Copy to IDE)</span><button class="btn btn-sm" data-copy-btn type="button">Copy</button></div><pre><code>' + escapeHtml(cfg.kotlinCode) + "</code></pre></div>" +
+            '<div class="code-wrap" style="margin-top:0;"><div class="code-head"><span>Kotlin / Spring Boot 4.x Implementation (Copy to IDE)</span><button class="btn btn-sm" data-copy-btn type="button">Copy</button></div><pre><code>' + escapeHtml(cfg.kotlinCode) + "</code></pre></div>" +
           "</div>";
       } else if (isJavaOnly) {
-        tabButtonsHtml += '<button type="button" class="tab-btn" data-tab="kotlin">☕ Java 21+ / Spring Boot Reference</button>';
-        badgeHtml = '<span class="runtime-status online">Java 21+ / Spring Boot Reference</span>';
+        tabButtonsHtml += '<button type="button" class="tab-btn" data-tab="kotlin">☕ Java Answer (open after you pass)</button>';
+        badgeHtml = '<span class="runtime-status online">Java 25 / Spring Boot 4.x Reference</span>';
         extraPanesHtml =
           '<div class="tab-pane" data-pane="kotlin">' +
-            '<div class="code-wrap" style="margin-top:0;"><div class="code-head"><span>Java 21+ / Spring Boot 3.x–4.x Reference (Copy to IntelliJ)</span><button class="btn btn-sm" data-copy-btn type="button">Copy</button></div><pre><code>' + escapeHtml(cfg.javaCode) + "</code></pre></div>" +
+            '<div class="code-wrap" style="margin-top:0;"><div class="code-head"><span>Java 25 / Spring Boot 4.x Reference (Copy to IntelliJ)</span><button class="btn btn-sm" data-copy-btn type="button">Copy</button></div><pre><code>' + escapeHtml(cfg.javaCode) + "</code></pre></div>" +
           "</div>";
       } else {
-        tabButtonsHtml += '<button type="button" class="tab-btn" data-tab="kotlin">🟣 Kotlin Playground (Online Compiler)</button>';
+        tabButtonsHtml += '<button type="button" class="tab-btn" data-tab="kotlin">🟣 Kotlin Answer (open after you pass)</button>';
         badgeHtml = '<span class="runtime-status kotlin-runtime-badge">Checking Kotlin compiler...</span>';
         extraPanesHtml =
           '<div class="tab-pane" data-pane="kotlin">' +
@@ -468,8 +507,8 @@
       host.innerHTML =
         '<div class="lab-header">' +
           '<div class="lab-title-group">' +
-            "<h3>" + escapeHtml(cfg.title) + "</h3>" +
-            "<p>" + escapeHtml(cfg.subtitle) + "</p>" +
+            "<h3>" + richText(cfg.title) + "</h3>" +
+            "<p>" + richText(cfg.subtitle) + "</p>" +
           "</div>" +
           '<span class="badge status-planned lab-pass-badge">Not Passed Yet</span>' +
         "</div>" +
@@ -497,7 +536,7 @@
                 "<strong>Final Senior Answer</strong>" +
                 '<button type="button" class="btn btn-sm btn-primary btn-load-solution">Load Answer into Editor &amp; Run</button>' +
               "</div>" +
-              '<p style="font-size:0.86rem;color:var(--text-muted);margin:0;">' + escapeHtml(cfg.solutionNote || "Review how the pattern decouples responsibilities cleanly.") + "</p>" +
+              '<p style="font-size:0.86rem;color:var(--text-muted);margin:0;">' + richText(cfg.solutionNote || "Review how the pattern decouples responsibilities cleanly.") + "</p>" +
             "</div>" +
           "</div>" +
           extraPanesHtml +
@@ -541,6 +580,7 @@
         var progress = loadProgress();
         var rec = ensureLessonRecord(progress, lessonId);
         rec.completed = !rec.completed;
+        if (rec.completed) rec.lastReviewed = Date.now();
         saveProgress(progress);
         update();
       });

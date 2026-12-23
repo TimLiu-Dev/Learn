@@ -3,25 +3,74 @@
 
   const STORAGE_KEY = "fe2027_progress_v1";
 
-  function loadProgress() {
+  let liveState = null;
+
+  function readProgress() {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      const parsed = raw ? JSON.parse(raw) : {};
+      const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY)) || {};
       return {
         completed: parsed.completed || {},
-        lessons: parsed.lessons || {}
+        lessons: parsed.lessons || {},
+        completedAt: parsed.completedAt || {},
+        reviews: parsed.reviews || {}
       };
     } catch {
-      return { completed: {}, lessons: {} };
+      return { completed: {}, lessons: {}, completedAt: {}, reviews: {} };
     }
   }
 
+  // Returns one shared object per page, kept in sync with other tabs (see syncProgress).
+  function loadProgress() {
+    if (!liveState) liveState = readProgress();
+    return liveState;
+  }
+
   function saveProgress(state) {
+    // Completion timestamps drive the spaced-review queue on the master plan.
+    for (const [id, done] of Object.entries(state.completed)) {
+      if (done && !state.completedAt[id]) state.completedAt[id] = Date.now();
+      if (!done) {
+        delete state.completedAt[id];
+        delete state.reviews[id];
+      }
+    }
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
       // Ignore storage errors in restricted environments
     }
+  }
+
+  // Without this, a stale tab (or a Back-button page restore) overwrites newer progress on its next save.
+  function syncProgress() {
+    if (!liveState) return;
+    const fresh = readProgress();
+    fresh.lessons = { ...fresh.lessons };
+    for (const id of Object.keys(liveState.lessons)) {
+      if (!fresh.lessons[id]) fresh.lessons[id] = { labsPassed: {}, quizAnswers: {} };
+    }
+    Object.assign(liveState, fresh);
+    window.dispatchEvent(new Event("fe2027:progress"));
+  }
+  window.addEventListener("storage", (e) => {
+    if (e.key === STORAGE_KEY || e.key === null) syncProgress();
+  });
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted) syncProgress();
+  });
+
+  // Lesson copy may use <code>/<strong>/<em>/<br>; any other tag is sample text and must stay visible.
+  function richText(val) {
+    return String(val ?? "").replace(/<(?!\/?(?:code|strong|em|br)\b[^<>]*>)/g, "&lt;");
+  }
+
+  function shuffled(items) {
+    const arr = [...items];
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
   }
 
   function initThemeToggle(btnId) {
@@ -70,14 +119,14 @@
         <div class="lab-header">
           <div>
             <span class="tag tag-core">Live Example</span>
-            <span class="lab-title" style="margin-left:0.45rem;">${cfg.title}</span>
+            <span class="lab-title" style="margin-left:0.45rem;">${richText(cfg.title)}</span>
           </div>
           <div class="lab-btn-group">
             <button type="button" class="btn btn-primary" data-act="run">Run Example</button>
             <button type="button" class="btn btn-ghost" data-act="reset">Reset</button>
           </div>
         </div>
-        ${cfg.description ? `<div class="lab-prompt">${cfg.description}</div>` : ""}
+        ${cfg.description ? `<div class="lab-prompt">${richText(cfg.description)}</div>` : ""}
         <div class="lab-body">
           <div class="lab-editor-pane">
             <div class="pane-bar"><span>Editable Code (${mode === "iframe" ? "HTML/CSS/JS" : "JavaScript"})</span><span>Tab = 2 spaces</span></div>
@@ -86,7 +135,7 @@
           <div class="lab-output-pane">
             <div class="pane-bar"><span>${mode === "iframe" ? "Sandboxed Browser Preview" : "Console Output"}</span><span data-act="status">Ready</span></div>
             ${mode === "iframe"
-              ? `<iframe class="lab-iframe" sandbox="allow-scripts"></iframe>`
+              ? `<iframe class="lab-iframe" sandbox="allow-scripts allow-forms"></iframe>`
               : `<div class="lab-console">Click "Run Example" to execute.</div>`
             }
           </div>
@@ -154,11 +203,11 @@
         <div class="lab-header">
           <div>
             <span class="tag tag-senior">Practice Lab</span>
-            <span class="lab-title" style="margin-left:0.45rem;">${cfg.title}</span>
+            <span class="lab-title" style="margin-left:0.45rem;">${richText(cfg.title)}</span>
           </div>
           <span class="tag tag-core" data-act="badge">Not checked</span>
         </div>
-        <div class="lab-prompt">${cfg.prompt}</div>
+        <div class="lab-prompt">${richText(cfg.prompt)}</div>
         <div class="lab-body">
           <div class="lab-editor-pane">
             <div class="pane-bar"><span>Your Solution (${cfg.languageLabel || "JavaScript"})</span><span>Cmd/Ctrl + Enter to check</span></div>
@@ -265,8 +314,8 @@
         <div class="test-row">
           <span class="test-badge ${r.pass ? "test-pass" : "test-fail"}">${r.pass ? "PASS" : "FAIL"}</span>
           <div>
-            <strong>${r.name}</strong>
-            ${r.detail ? `<div style="color:var(--text-muted); font-size:0.82rem;">${r.detail}</div>` : ""}
+            <strong>${richText(r.name)}</strong>
+            ${r.detail ? `<div style="color:var(--text-muted); font-size:0.82rem;">${richText(r.detail)}</div>` : ""}
           </div>
         </div>
       `).join("");
@@ -306,7 +355,7 @@
       if (hintIdx < hints.length) hintIdx += 1;
       hintsEl.classList.add("visible");
       hintsEl.innerHTML = `<strong>Hints (${hintIdx}/${hints.length}):</strong>` +
-        hints.slice(0, hintIdx).map((h, i) => `<div class="hint-item">${i + 1}. ${h}</div>`).join("");
+        hints.slice(0, hintIdx).map((h, i) => `<div class="hint-item">${i + 1}. ${richText(h)}</div>`).join("");
       hintBtn.textContent = hintIdx < hints.length ? `Hint (${hintIdx}/${hints.length})` : `All Hints Shown`;
     });
 
@@ -321,7 +370,7 @@
             <strong>Final Answer &amp; Senior Explanation</strong>
             <button type="button" class="btn" data-act="loadAnswer" style="padding:0.25rem 0.6rem; font-size:0.78rem;">Load into Editor</button>
           </div>
-          <p style="margin:0 0 0.55rem; color:var(--text);">${cfg.answerExplanation}</p>
+          <p style="margin:0 0 0.55rem; color:var(--text);">${richText(cfg.answerExplanation)}</p>
           <pre style="margin:0;"><code></code></pre>
         `;
         answerEl.querySelector("code").textContent = cfg.solutionCode;
@@ -344,6 +393,10 @@
     mount.innerHTML = "";
 
     questions.forEach((q, qIndex) => {
+      // Shuffle per visit so answer position never becomes a clue, including on spaced reviews.
+      const correctOption = q.options[q.correctIndex];
+      const options = shuffled(q.options);
+      const correctIndex = options.indexOf(correctOption);
       const card = document.createElement("div");
       card.className = "quiz-card";
       card.innerHTML = `
@@ -351,7 +404,7 @@
           <span class="tag tag-interview">Question ${qIndex + 1} of ${questions.length}</span>
           <span class="tag tag-core" data-q-status>Unanswered</span>
         </div>
-        <p class="quiz-q">${q.question}</p>
+        <p class="quiz-q">${richText(q.question)}</p>
         ${q.code ? `<pre><code></code></pre>` : ""}
         <div class="quiz-options"></div>
         <div class="quiz-feedback" data-q-feedback></div>
@@ -365,38 +418,38 @@
       const statusEl = card.querySelector("[data-q-status]");
       const feedbackEl = card.querySelector("[data-q-feedback]");
 
-      q.options.forEach((opt, optIdx) => {
+      options.forEach((opt, optIdx) => {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "quiz-opt";
-        btn.innerHTML = `<span class="quiz-opt-letter">${LETTERS[optIdx]}.</span><span>${opt.text}</span>`;
+        btn.innerHTML = `<span class="quiz-opt-letter">${LETTERS[optIdx]}.</span><span>${richText(opt.text)}</span>`;
         btn.addEventListener("click", () => {
           const allBtns = optsWrap.querySelectorAll(".quiz-opt");
           allBtns.forEach((b, idx) => {
             b.disabled = true;
             b.classList.remove("is-selected");
-            if (idx === q.correctIndex) b.classList.add("is-correct");
-            else if (idx === optIdx && optIdx !== q.correctIndex) b.classList.add("is-wrong");
+            if (idx === correctIndex) b.classList.add("is-correct");
+            else if (idx === optIdx && optIdx !== correctIndex) b.classList.add("is-wrong");
           });
 
-          const isCorrect = optIdx === q.correctIndex;
+          const isCorrect = optIdx === correctIndex;
           statusEl.className = `tag ${isCorrect ? "tag-ready" : "tag-interview"}`;
           statusEl.textContent = isCorrect ? "Correct" : "Review Explanation";
 
           feedbackEl.classList.add("visible");
           feedbackEl.innerHTML = `
             <div style="font-weight:700; margin-bottom:0.5rem; color:${isCorrect ? "var(--green)" : "var(--rose)"};">
-              ${isCorrect ? "Correct!" : `Not quite — you picked ${LETTERS[optIdx]}, correct answer is ${LETTERS[q.correctIndex]}.`}
+              ${isCorrect ? "Correct!" : `Not quite — you picked ${LETTERS[optIdx]}, correct answer is ${LETTERS[correctIndex]}.`}
             </div>
-            ${q.options.map((o, idx) => `
+            ${options.map((o, idx) => `
               <div class="quiz-why-row">
-                <strong style="color:${idx === q.correctIndex ? "var(--green)" : "var(--rose)"};">
-                  ${LETTERS[idx]} (${idx === q.correctIndex ? "Why this is RIGHT" : "Why this is WRONG"}):
+                <strong style="color:${idx === correctIndex ? "var(--green)" : "var(--rose)"};">
+                  ${LETTERS[idx]} (${idx === correctIndex ? "Why this is RIGHT" : "Why this is WRONG"}):
                 </strong>
-                <span>${o.why}</span>
+                <span>${richText(o.why)}</span>
               </div>
             `).join("")}
-            ${q.source ? `<div style="margin-top:0.55rem; font-size:0.8rem; color:var(--text-dim);">Reference: <a href="${q.source.url}" target="_blank" rel="noopener">${q.source.label}</a></div>` : ""}
+            ${q.source ? `<div style="margin-top:0.55rem; font-size:0.8rem; color:var(--text-dim);">Reference: <a href="${q.source.url}" target="_blank" rel="noopener">${richText(q.source.label)}</a></div>` : ""}
           `;
 
           if (typeof onAnswerCallback === "function") {

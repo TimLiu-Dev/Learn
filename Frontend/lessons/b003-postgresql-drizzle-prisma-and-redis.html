@@ -143,9 +143,9 @@
       <p class="prose">
         In <strong>Spring Boot</strong>, Hibernate wraps JDBC with an <code>EntityManager</code> first-level cache, runtime bytecode proxies,
         automatic dirty-checking, <code>@Transactional</code> thread-local connection binding, and <strong>HikariCP</strong> pooling inside a long-lived JVM.
-        In <strong>Node.js / TypeScript</strong>, there is no thread-local context and heavy runtime proxies hurt cold starts and predictability.
+        In <strong>Node.js / TypeScript</strong>, there is no thread per request, so there is no <code>ThreadLocal</code> to bind a transaction to (<code>AsyncLocalStorage</code> is the closest equivalent), and implicit lazy loading is rare.
         Modern TypeScript backends favor explicit, SQL-transparent data layers—<strong>Drizzle ORM</strong> (SQL-first query builder) or <strong>Prisma</strong>
-        (schema-first codegen)—paired with <strong>PgBouncer</strong> for connection multiplexing and <strong>Redis</strong> for sub-millisecond cache-aside reads.
+        (schema-first, generated types)—paired with <strong>PgBouncer</strong> for connection multiplexing and <strong>Redis</strong> for sub-millisecond cache-aside reads.
       </p>
 
       <div class="table-wrap">
@@ -162,20 +162,20 @@
             <tr>
               <td>Schema &amp; ORM</td>
               <td><code>@Entity</code>, Hibernate JPA, JPQL / Criteria API</td>
-              <td><strong>Drizzle ORM</strong> (<code>pgTable</code>, SQL-like TS) or <strong>Prisma</strong> (<code>schema.prisma</code>)</td>
+              <td><strong>Drizzle ORM</strong> (<code>pgTable</code>, SQL-like TS) or <strong>Prisma</strong> (<code>contract.prisma</code> in v8, <code>schema.prisma</code> up to v7)</td>
               <td>No magic dirty-checking or lazy proxies in Drizzle; you explicitly write <code>.update().set().where()</code>.</td>
             </tr>
             <tr>
               <td>Schema Migrations</td>
               <td><strong>Flyway</strong> / Liquibase (<code>V1__init.sql</code>)</td>
-              <td><code>drizzle-kit generate</code> + <code>migrate()</code> or <code>prisma migrate deploy</code></td>
-              <td>Never run <code>db push</code> or <code>ddl-auto=update</code> in prod; always generate reviewed SQL migrations.</td>
+              <td><code>drizzle-kit generate</code> + <code>migrate()</code> or <code>prisma db migrate</code> (v8; <code>prisma migrate deploy</code> up to v7)</td>
+              <td>Never run <code>drizzle-kit push</code>, <code>prisma db update</code> or <code>ddl-auto=update</code> in prod; always generate reviewed SQL migrations.</td>
             </tr>
             <tr>
               <td>Transactions &amp; Locking</td>
               <td><code>@Transactional</code> + <code>@Version</code> (<code>OptimisticLockException</code>)</td>
               <td><code>db.transaction(async (tx) =&gt; ...)</code> + <code>WHERE id = $1 AND version = $2</code></td>
-              <td>Node async callbacks cannot use thread-local sessions; pass <code>tx</code> explicitly to every query inside the transaction!</td>
+              <td>There is no thread-bound session: pass <code>tx</code> explicitly to every query inside the transaction!</td>
             </tr>
             <tr>
               <td>N+1 &amp; Relations</td>
@@ -223,6 +223,54 @@
         under concurrency and how a <code>version</code> column prevents lost updates.
       </p>
 
+      <h3 style="margin-top:1.5rem; font-size:1.15rem;">What the Real Code Looks Like (Drizzle)</h3>
+      <p class="prose">
+        Schema, indexes, a JOIN instead of N+1, and a transaction with an optimistic lock. This is the <code>drizzle-orm</code> 0.45 stable API; the core
+        query builder shown here carries over to 1.0, while the <em>relational</em> query API (<code>db.query.*</code>) and how you declare relations change.
+      </p>
+      <pre><code>import { and, desc, eq, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { index, integer, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { Pool } from "pg";
+
+export const customers = pgTable("customers", {
+  id: uuid("id").primaryKey().default(sql`uuidv7()`), // built into PostgreSQL 18+
+  name: text("name").notNull(),
+});
+export const orders = pgTable("orders", {
+  id: uuid("id").primaryKey().default(sql`uuidv7()`),
+  tenantId: uuid("tenant_id").notNull(),
+  customerId: uuid("customer_id").notNull().references(() =&gt; customers.id),
+  status: text("status", { enum: ["open", "paid"] }).notNull(),
+  version: integer("version").notNull().default(1),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) =&gt; [
+  index("orders_tenant_status_created_idx").on(t.tenantId, t.status, t.createdAt.desc()),
+  index("orders_customer_idx").on(t.customerId), // Postgres does not index foreign keys for you
+]);
+
+const db = drizzle({ client: new Pool({ connectionString: process.env.DATABASE_URL, max: 10 }) });
+
+// One JOIN instead of N+1
+export const listPaid = (tenantId: string) =&gt;
+  db.select({ id: orders.id, customer: customers.name })
+    .from(orders)
+    .innerJoin(customers, eq(orders.customerId, customers.id))
+    .where(and(eq(orders.tenantId, tenantId), eq(orders.status, "paid")))
+    .orderBy(desc(orders.createdAt))
+    .limit(20);
+
+// Transaction + optimistic lock: 0 rows back means someone else changed the row first
+export const markPaid = (tenantId: string, id: string, version: number) =&gt;
+  db.transaction(async (tx) =&gt; {
+    const [row] = await tx.update(orders)
+      .set({ status: "paid", version: sql`${orders.version} + 1` })
+      .where(and(eq(orders.id, id), eq(orders.tenantId, tenantId), eq(orders.version, version)))
+      .returning();
+    if (!row) throw new Error("CONFLICT"); // throwing rolls back; map it to HTTP 409
+    return row;
+  });</code></pre>
+
       <div id="example-explain"></div>
       <div id="example-optimistic"></div>
     </section>
@@ -261,8 +309,8 @@
 
       <ul class="checklist">
         <li><strong>EXPLAIN (ANALYZE, BUFFERS) Check:</strong> Before shipping any new list/search endpoint, run <code>EXPLAIN (ANALYZE, BUFFERS)</code> on realistic row counts. Watch for <code>Seq Scan</code> on large tables, <code>Sort Method: external merge Disk</code>, or high <code>Rows Removed by Filter</code>—these signal a missing composite index.</li>
-        <li><strong>Connection Budget Math:</strong> Audit <code>(replica_count * pg_pool_max) + migration_runners &lt; postgres_max_connections</code>. In serverless or multi-pod Node deployments, place <strong>PgBouncer</strong> in <code>transaction</code> pooling mode in front of Postgres and disable incompatible session-level prepared statements when required.</li>
-        <li><strong>Migration &amp; Lock Safety:</strong> Inspect generated SQL from <code>drizzle-kit generate</code> or <code>prisma migrate dev --create-only</code> before applying. Add large indexes with <code>CREATE INDEX CONCURRENTLY</code> (outside a transaction block) so production writes are not blocked by an <code>ACCESS EXCLUSIVE</code> or <code>SHARE</code> table lock.</li>
+        <li><strong>Connection Budget Math:</strong> Audit <code>(replica_count * pg_pool_max) + migration_runners &lt; postgres_max_connections</code>. In serverless or multi-pod Node deployments, place <strong>PgBouncer</strong> in <code>transaction</code> pooling mode in front of Postgres; protocol-level prepared statements work there only when PgBouncer 1.21+ has a non-zero <code>max_prepared_statements</code>.</li>
+        <li><strong>Migration &amp; Lock Safety:</strong> Inspect what <code>drizzle-kit generate</code> or Prisma's <code>migration plan</code> (v7: <code>migrate dev --create-only</code>) produced before applying it. Add large indexes with <code>CREATE INDEX CONCURRENTLY</code> (outside a transaction block) so production writes are not blocked by the <code>SHARE</code> table lock a plain <code>CREATE INDEX</code> takes. Change columns in steps: add, backfill, switch reads, then drop.</li>
         <li><strong>Cache Hit Ratio &amp; Stampede Guard:</strong> Monitor Redis <code>keyspace_hits / (keyspace_hits + keyspace_misses)</code>, ensure every cached key has an explicit TTL (plus small random jitter to prevent synchronized expiry), and verify mutations explicitly delete/invalidate affected cache keys after DB commit.</li>
       </ul>
 
@@ -330,7 +378,7 @@
       {
         label: "1. Schema & FKs",
         title: "Stage 1 · Relational Modeling, Normalization & Foreign Keys",
-        what: "Relational tables store structured entities in rows and enforce invariants in the engine: <code>NOT NULL</code>, <code>CHECK</code> constraints, <code>UNIQUE</code> constraints, and <code>FOREIGN KEY</code> references (<code>ON DELETE RESTRICT</code> vs <code>CASCADE</code>). Prefer monotonic primary keys (<code>GENERATED ALWAYS AS IDENTITY</code> or time-ordered UUIDv7) so inserts append cleanly to the right edge of B-tree index pages rather than fragmenting random pages like UUIDv4.",
+        what: "Relational tables store structured entities in rows and enforce invariants in the engine: <code>NOT NULL</code>, <code>CHECK</code> constraints, <code>UNIQUE</code> constraints, and <code>FOREIGN KEY</code> references (<code>ON DELETE RESTRICT</code> vs <code>CASCADE</code>). Prefer monotonic primary keys (<code>GENERATED ALWAYS AS IDENTITY</code> or time-ordered UUIDv7, built in as <code>uuidv7()</code> since PostgreSQL 18) so inserts append cleanly to the right edge of B-tree index pages rather than fragmenting random pages like UUIDv4.",
         bridge: "Directly mirrors JPA <code>@Entity</code>, <code>@ManyToOne</code>, <code>@JoinColumn</code>, and Bean Validation, except PostgreSQL enforces constraints regardless of which service, script, or migration touches the table.",
         senior: "PostgreSQL does NOT automatically create an index on a foreign-key column! Always index child FK columns (e.g. <code>orders.user_id</code>) manually—otherwise deleting a parent row triggers a full Sequential Scan on the child table."
       },
@@ -339,26 +387,26 @@
         title: "Stage 2 · B-Tree Indexes, Composite Prefix Rule & EXPLAIN ANALYZE",
         what: "A B-tree index maintains sorted pointers to heap pages, turning <code>O(N)</code> table scans into <code>O(log N)</code> lookups. For a composite index <code>(tenant_id, status, created_at DESC)</code>, PostgreSQL can satisfy queries filtering on <code>tenant_id</code> alone, <code>(tenant_id, status)</code>, or all three—because keys are sorted hierarchically left-to-right. An <strong>Index Only Scan</strong> avoids touching the main table heap entirely when all selected columns live in the index (covering index with <code>INCLUDE</code>).",
         bridge: "Just like <code>@Table(indexes = @Index(columnList = \"tenant_id,status,created_at\"))</code> in JPA, except you verify real query plans directly with <code>EXPLAIN (ANALYZE, BUFFERS)</code> rather than guessing from ORM logs.",
-        senior: "Filtering on a trailing column without its leading column (e.g. <code>WHERE status = 'paid'</code> on <code>(tenant_id, status)</code>) cannot use the leading B-tree prefix efficiently and falls back to a Sequential Scan. Also watch equality before range: put equality columns first, range/<code>ORDER BY</code> columns last."
+        senior: "Filtering on a trailing column without its leading column (e.g. <code>WHERE status = 'paid'</code> on <code>(tenant_id, status)</code>) cannot use the leading B-tree prefix, so with many tenants the planner usually picks a Sequential Scan. (PostgreSQL 18+ can <em>skip scan</em> such an index, but that only pays off when the leading column has few distinct values.) Also watch equality before range: put equality columns first, range/<code>ORDER BY</code> columns last."
       },
       {
         label: "3. ACID & Optimistic",
         title: "Stage 3 · ACID Transactions, MVCC & Optimistic Locking",
-        what: "PostgreSQL implements <strong>MVCC (Multi-Version Concurrency Control)</strong>: readers never block writers and writers never block readers. Inside <code>BEGIN ... COMMIT</code>, either every statement succeeds atomically or <code>ROLLBACK</code> undoes all partial writes. At the default <code>READ COMMITTED</code> isolation level, read-then-write flows can suffer <em>lost updates</em>. Adding an integer <code>version</code> column and executing <code>UPDATE ... SET stock = stock - 1, version = version + 1 WHERE id = $1 AND version = $2</code> lets Postgres's row-level write lock detect stale reads atomically via <code>rowCount === 0</code>.",
+        what: "PostgreSQL implements <strong>MVCC (Multi-Version Concurrency Control)</strong>: readers never block writers and writers never block readers. Inside <code>BEGIN ... COMMIT</code>, either every statement succeeds atomically or <code>ROLLBACK</code> undoes all partial writes. At the default <code>READ COMMITTED</code> isolation level, read-then-write flows can suffer <em>lost updates</em>. Adding an integer <code>version</code> column and executing <code>UPDATE ... SET stock = stock - 1, version = version + 1 WHERE id = $1 AND version = $2</code> lets Postgres's row-level write lock detect stale reads atomically via <code>rowCount === 0</code>. The pessimistic alternative is <code>SELECT ... FOR UPDATE</code>, which makes the second transaction wait; use it when conflicts are frequent.",
         bridge: "Replaces Spring's <code>@Transactional</code> proxy and JPA's <code>@Version</code> field. Because Node.js runs interleaved async callbacks on one thread, you pass an explicit <code>tx</code> handle (<code>db.transaction(async (tx) =&gt; ...)</code>) instead of relying on ThreadLocal.",
-        senior: "Never call slow external HTTP APIs (Stripe, email, LLM endpoints) inside an open SQL transaction! Holding a transaction open pins an idle-in-transaction connection, retains dead tuple snapshots (blocking <code>VACUUM</code>), and stalls concurrent row locks."
+        senior: "Never call slow external HTTP APIs (Stripe, email, LLM endpoints) inside an open SQL transaction! Holding a transaction open pins an idle-in-transaction connection, retains dead tuple snapshots (blocking <code>VACUUM</code>), and stalls concurrent row locks. If you raise isolation to <code>REPEATABLE READ</code> or <code>SERIALIZABLE</code>, be ready to retry on SQLSTATE <code>40001</code>."
       },
       {
         label: "4. Drizzle vs Prisma",
         title: "Stage 4 · Drizzle ORM (SQL-First) vs Prisma & Safe Migrations",
-        what: "<strong>Drizzle ORM</strong> treats TypeScript as a thin, zero-overhead layer over real SQL: schemas use <code>pgTable(...)</code>, queries read like SQL (<code>db.select().from(users).where(eq(users.id, id))</code>), and you have 100% control over joins and subqueries. <strong>Prisma</strong> uses a declarative <code>schema.prisma</code> DSL, generates a fully typed client, and includes a declarative migration engine. Both ship migration CLIs (<code>drizzle-kit generate</code> / <code>migrate</code> and <code>prisma migrate dev</code> / <code>deploy</code>) that track applied SQL files in a metadata table.",
+        what: "<strong>Drizzle ORM</strong> treats TypeScript as a thin, zero-overhead layer over real SQL: schemas use <code>pgTable(...)</code>, queries read like SQL (<code>db.select().from(users).where(eq(users.id, id))</code>), and you have 100% control over joins and subqueries. <strong>Prisma</strong> describes models in a declarative file and derives typed queries and migrations from it. Prisma 8 (December 2026) is a break: the file becomes a <em>contract</em> (<code>prisma contract emit</code>), queries are chained (<code>.where(...).all()</code>), and migrations run with <code>prisma migration plan</code> + <code>prisma db migrate</code>. Most existing codebases still use v7 or older: <code>schema.prisma</code>, <code>prisma generate</code>, <code>findMany({ where })</code> and <code>prisma migrate dev</code> / <code>deploy</code>. Both ORMs record which migrations were applied.",
         bridge: "Prisma feels closer to Spring Data JPA + Flyway's batteries-included developer experience; Drizzle feels like type-safe jOOQ or Spring <code>JdbcClient</code> with zero hidden query generation.",
-        senior: "Never use <code>drizzle-kit push</code> or <code>prisma db push</code> in production CI/CD (equivalent to Hibernate <code>ddl-auto: update</code>)—they can drop columns or fail unpredictably. Always commit versioned SQL migration files and inspect table locks before running."
+        senior: "Never use <code>drizzle-kit push</code> or <code>prisma db update</code> (v7: <code>db push</code>) in production CI/CD (equivalent to Hibernate <code>ddl-auto: update</code>)—they can drop columns or fail unpredictably. Always commit versioned SQL migration files and inspect table locks before running."
       },
       {
         label: "5. N+1 & DataLoader",
         title: "Stage 5 · Eliminating N+1 Queries via SQL JOINs & DataLoader",
-        what: "The <strong>N+1 problem</strong> occurs when fetching 1 list of 50 orders triggers 50 separate <code>SELECT * FROM users WHERE id = $1</code> queries inside a loop—adding 50× network RTTs and saturating connection pools. Fix it in REST endpoints with an explicit SQL <code>JOIN</code> or <code>WHERE id = ANY($1)</code>. When independent components or GraphQL resolvers request keys in the same event-loop tick, use the <strong>DataLoader pattern</strong>: queue keys per tick, deduplicate them, fire <strong>one</strong> batched <code>WHERE id IN (...)</code> query, and fan results back out.",
+        what: "The <strong>N+1 problem</strong> occurs when fetching 1 list of 50 orders triggers 50 separate <code>SELECT * FROM users WHERE id = $1</code> queries inside a loop—adding 50× network RTTs and saturating connection pools. Fix it in REST endpoints with an explicit SQL <code>JOIN</code> or <code>WHERE id = ANY($1)</code>. When independent components or GraphQL resolvers request keys in the same event-loop tick, use the <strong>DataLoader pattern</strong>: queue keys per tick, deduplicate them, fire <strong>one</strong> batched <code>WHERE id IN (...)</code> query, and fan results back out (the real <code>dataloader</code> package expects an <em>array</em> in the same order as the keys).",
         bridge: "Equivalent to Hibernate's <code>FetchType.LAZY</code> inside a serializer loop fixed by <code>JOIN FETCH</code> or <code>@BatchSize</code>. In GraphQL/modular Node services, request-scoped DataLoaders prevent cross-request data leaks while coalescing per-tick lookups.",
         senior: "Create a fresh DataLoader instance <strong>per incoming HTTP request</strong>, never as a global singleton! A global DataLoader memoizes rows across users forever, leaking stale or unauthorized tenant data."
       },
@@ -366,7 +414,7 @@
         label: "6. Connection Pooling",
         title: "Stage 6 · Connection Pooling & PgBouncer for Node / Serverless",
         what: "Each PostgreSQL connection spawns an OS backend process (~5–10MB RAM plus context-switch overhead). Postgres performs best with a modest number of active connections (often 20–100, tuned to CPU cores and IOPS). A single Node.js process uses <code>pg.Pool({ max: 10 })</code>, but autoscaling 40 pods or 200 serverless functions opens 400–2,000 sockets and triggers <code>FATAL: sorry, too many clients already</code>. <strong>PgBouncer</strong> in <code>transaction</code> pooling mode multiplexes thousands of short client requests onto a small, steady pool of real Postgres server connections.",
-        bridge: "In Spring Boot, one JVM holds one bounded <strong>HikariCP</strong> pool. In Node.js clusters or AWS Lambda/Vercel Functions, horizontal scaling multiplies pools—making an external pooler (PgBouncer / RDS Proxy / Prisma Accelerate) mandatory.",
+        bridge: "In Spring Boot, one JVM holds one bounded <strong>HikariCP</strong> pool. In Node.js clusters or AWS Lambda/Vercel Functions, horizontal scaling multiplies pools—making an external pooler (PgBouncer, RDS Proxy, or your host's built-in pooler) close to mandatory.",
         senior: "Always set <code>connectionTimeoutMillis</code>, <code>idleTimeoutMillis</code>, and Postgres <code>statement_timeout</code> so a runaway query cannot hang all pooled connections indefinitely. Under PgBouncer transaction mode, avoid session-scoped state (<code>SET LOCAL</code> only, never bare <code>SET</code>)."
       },
       {
@@ -374,7 +422,7 @@
         title: "Stage 7 · Redis Cache-Aside, TTL Jitter, Stampede Guard & Invalidation",
         what: "<strong>Cache-Aside (Lazy Loading)</strong> checks Redis first (<code>GET key</code>). On a hit, return immediately (&lt;1ms). On a miss, fetch from PostgreSQL, store in Redis with an explicit expiration (<code>SET key val EX ttl</code>), and return. When a mutation updates PostgreSQL, <strong>explicitly delete</strong> (<code>DEL key</code>) the cached key after commit so readers fetch fresh state. To prevent a <strong>Cache Stampede</strong> when a hot key expires under heavy concurrency, coalesce concurrent misses for the same key into one in-flight DB query (single-flight).",
         bridge: "Mirrors Spring Cache (<code>@Cacheable</code> + <code>@CacheEvict</code>) backed by Redis, but implemented explicitly in application code where you control serialization, TTL jitter, and single-flight coalescing.",
-        senior: "Watch two subtle bugs: (1) <strong>Cache Avalanche</strong>—thousands of keys seeded at boot expiring at the exact same second (fix by adding ±10–20% random TTL jitter); (2) <strong>Stale-Write Race</strong>—an old in-flight read finishing after a DB write and overwriting Redis with stale data (fix with generation tokens or post-commit <code>DEL</code>)."
+        senior: "Watch two subtle bugs: (1) <strong>Cache Avalanche</strong>—thousands of keys seeded at boot expiring at the exact same second (fix by adding ±10–20% random TTL jitter); (2) <strong>Stale-Write Race</strong>—an old in-flight read finishing after a DB write and overwriting Redis with stale data (a post-commit <code>DEL</code> alone does not stop it; add generation tokens, and keep TTLs short as the backstop)."
       }
     ];
 
@@ -480,7 +528,7 @@
         cls = "slow";
         note = idx === "none"
           ? "No usable index exists: PostgreSQL scans every 8KB heap page."
-          : "Leftmost-prefix violated! Index starts with tenant_id, so filtering only on status forces a Seq Scan.";
+          : "Leftmost-prefix violated! Index starts with tenant_id; with thousands of tenants, filtering only on status ends in a Seq Scan.";
       } else if (idx === "single") {
         node = "Limit  ->  Sort (quicksort Memory)  ->  Bitmap Heap Scan via idx_orders_tenant";
         execMs = (14.2 * Math.sqrt(scale)).toFixed(1);
@@ -687,7 +735,7 @@ function createTransactionManager(db) {
       languageLabel: "JavaScript",
       prompt: `Implement <code>createTransactionManager(db)</code> supporting atomic <code>BEGIN</code>, <code>COMMIT</code>, and <code>ROLLBACK</code> semantics on an in-memory relational store:
         <br>1) Validate <code>workFn</code> is a function; take a deep snapshot of <code>db.tables</code> and record <code>"BEGIN"</code> in <code>db.txLog</code> (if present).
-        <br>2) Pass a <code>tx</code> handle with <code>query(table, predicate)</code>, <code>insert(table, row)</code>, <code>update(table, predicate, updaterFn)</code>, and <code>deleteWhere(table, predicate)</code>.
+        <br>2) Pass a <code>tx</code> handle with <code>query(table, predicate)</code>, <code>insert(table, row)</code>, <code>update(table, predicate, updaterFn)</code> (<code>updaterFn</code> mutates the row in place; return the number of rows updated), and <code>deleteWhere(table, predicate)</code>.
         <br>3) If <code>workFn(tx)</code> returns normally, record <code>"COMMIT"</code> and return its result; if any step throws, restore <code>db.tables</code> from the snapshot, record <code>"ROLLBACK"</code>, and rethrow the error.`,
       starterCode: LAB1_STARTER,
       solutionCode: LAB1_SOLUTION,
@@ -1009,7 +1057,7 @@ function createBatchLoader(batchFetchFn, scheduleTick = queueMicrotask) {
       }
     }, onLabPass);
 
-    // Lab 3: Redis Cache-Aside + Stampede Coalescing + Write-Through Invalidation
+    // Lab 3: Redis Cache-Aside + Stampede Coalescing + Invalidate-on-Write
     const LAB3_STARTER = `/**
  * @param {{ get(key: string): any, set(key: string, val: any, ttlMs: number): void, del(key: string): void }} redisMock
  * @param {(key: string, done: (err: Error|null, val: any) => void) => void} dbFetch
@@ -1026,7 +1074,8 @@ function createCacheAsideStore(redisMock, dbFetch, options = {}) {
   //      write redisMock.set(key, val, ttlMs). Notify all coalesced waiters:
   //      first waiter gets { source: "db" }, subsequent coalesced waiters get { source: "coalesced" }.
   // 2. invalidate(key):
-  //    - Increment generation for key (prevents stale in-flight read from writing stale data) and call redisMock.del(key).
+  //    - Increment generation for key (prevents stale in-flight read from writing stale data), forget any in-flight
+  //      entry for key (so later reads start a fresh dbFetch instead of joining the stale one), and call redisMock.del(key).
   // 3. write(key, value, dbWriteFn):
   //    - Call dbWriteFn(key, value) first, then call invalidate(key).
 
@@ -1048,6 +1097,7 @@ function createCacheAsideStore(redisMock, dbFetch, options = {}) {
 
   function invalidate(key) {
     generations.set(key, getGen(key) + 1);
+    inFlight.delete(key); // reads after the write must not join the stale fetch
     redisMock.del(key);
   }
 
@@ -1096,14 +1146,14 @@ function createCacheAsideStore(redisMock, dbFetch, options = {}) {
       prompt: `Implement <code>createCacheAsideStore(redisMock, dbFetch, options)</code> combining all three production Redis patterns:
         <br>1) <strong>Cache-Aside + TTL:</strong> On <code>get(key, onResult)</code>, check <code>redisMock.get(key)</code>. On hit, call <code>onResult(null, val, { source: "cache" })</code>. On miss, fetch via <code>dbFetch</code> and store via <code>redisMock.set(key, val, ttlMs)</code>.
         <br>2) <strong>Stampede Protection:</strong> Coalesce concurrent misses for the same <code>key</code> into one <code>dbFetch</code> call; deliver <code>{ source: "db" }</code> to the first waiter and <code>{ source: "coalesced" }</code> to joined waiters.
-        <br>3) <strong>Write Invalidation + Stale-Read Guard:</strong> <code>write(key, val, dbWriteFn)</code> writes to DB then calls <code>invalidate(key)</code> (<code>redisMock.del(key)</code> + bumps a per-key generation so an older in-flight read cannot overwrite Redis with stale data).`,
+        <br>3) <strong>Write Invalidation + Stale-Read Guard:</strong> <code>write(key, val, dbWriteFn)</code> writes to DB then calls <code>invalidate(key)</code> (<code>redisMock.del(key)</code> + bumps a per-key generation so an older in-flight read cannot overwrite Redis with stale data). A <code>get</code> that arrives after the write must start its own <code>dbFetch</code>, not join the stale one.`,
       starterCode: LAB3_STARTER,
       solutionCode: LAB3_SOLUTION,
-      answerExplanation: "In-flight coalescing (single-flight) prevents N concurrent cache misses from hammering PostgreSQL simultaneously. Tracking a per-key generation counter ensures that if a mutation invalidates a key while an older read is still in flight, that stale read never re-populates Redis.",
+      answerExplanation: "In-flight coalescing (single-flight) prevents N concurrent cache misses from hammering PostgreSQL simultaneously. Tracking a per-key generation counter ensures that if a mutation invalidates a key while an older read is still in flight, that stale read never re-populates Redis, and dropping the in-flight entry stops new readers from joining it. The guard is per process: with several pods, short TTLs remain the backstop.",
       hints: [
         "Keep `inFlight = new Map()` mapping `key -> { waiters: [onResult] }` and `generations = new Map()` mapping `key -> number`.",
         "Before calling `dbFetch`, capture `const startGen = getGen(key)`. Inside `dbFetch`'s callback, only call `redisMock.set(key, val, ttlMs)` if `!err && val != null && getGen(key) === startGen`.",
-        "In `invalidate(key)`, increment `generations.set(key, getGen(key) + 1)` and call `redisMock.del(key)`. In `write(key, val, dbWriteFn)`, invoke `dbWriteFn(key, val)` before `invalidate(key)`."
+        "In `invalidate(key)`, increment `generations.set(key, getGen(key) + 1)`, call `inFlight.delete(key)` and `redisMock.del(key)`. In `write(key, val, dbWriteFn)`, invoke `dbWriteFn(key, val)` before `invalidate(key)`."
       ],
       run(code, console) {
         const fn = new Function("console", `${code}\nreturn createCacheAsideStore;`);
@@ -1201,7 +1251,7 @@ function createCacheAsideStore(redisMock, dbFetch, options = {}) {
         store1.get("p:1", (err, val, meta) => { expiredOut = { val, meta }; });
         h1.resolveNext({ price: 12 });
 
-        // Test 3: Write-through invalidation + stale-read race guard
+        // Test 3: Invalidate-on-write + stale-read race guard
         const h2 = makeHarness();
         const store2 = createCacheAsideStore(h2.redisMock, h2.dbFetch, { ttlMs: 5000 });
         let staleReadResult = null;
@@ -1213,6 +1263,16 @@ function createCacheAsideStore(redisMock, dbFetch, options = {}) {
         store2.get("p:2", (err, val, meta) => { postWriteOut = { val, meta }; });
         const dbCallsAfterWrite = h2.ops.dbCalls;
         h2.resolveNext(); // Resolves fresh DB price=99
+
+        // Test 4: a read issued after the write, while the stale fetch is still pending
+        const h3 = makeHarness();
+        const store3 = createCacheAsideStore(h3.redisMock, h3.dbFetch, { ttlMs: 5000 });
+        let lateRead = null;
+        store3.get("p:2", () => {});
+        store3.write("p:2", { price: 99 }, (k, v) => { h3.db[k] = v; });
+        store3.get("p:2", (err, val) => { lateRead = val; });
+        h3.resolveNext({ price: 20 }); // stale fetch lands first
+        h3.resolveNext();              // fresh fetch
 
         return [
           {
@@ -1238,8 +1298,9 @@ function createCacheAsideStore(redisMock, dbFetch, options = {}) {
             pass: staleReadResult?.price === 20 &&
               h2.ops.dels >= 1 &&
               dbCallsAfterWrite === 2 &&
-              postWriteOut?.val?.price === 99,
-            detail: `dels=${h2.ops.dels}, postWrite=${JSON.stringify(postWriteOut)}`
+              postWriteOut?.val?.price === 99 &&
+              lateRead?.price === 99,
+            detail: `dels=${h2.ops.dels}, postWrite=${JSON.stringify(postWriteOut)}, readDuringStaleFetch=${JSON.stringify(lateRead)}`
           }
         ];
       }
@@ -1251,14 +1312,14 @@ function createCacheAsideStore(redisMock, dbFetch, options = {}) {
     const QUIZ_QUESTIONS = [
       {
         id: "q1",
-        question: "Your <code>orders</code> table has a composite B-tree index on <code>(tenant_id, status, created_at DESC)</code>. Why does <code>SELECT * FROM orders WHERE status = 'paid' ORDER BY created_at DESC LIMIT 20</code> perform a Sequential Scan instead of using this index?",
+        question: "Your <code>orders</code> table holds thousands of tenants and has a composite B-tree index on <code>(tenant_id, status, created_at DESC)</code>. Why does <code>SELECT * FROM orders WHERE status = 'paid' ORDER BY created_at DESC LIMIT 20</code> perform a Sequential Scan instead of using this index?",
         options: [
           {
             text: "PostgreSQL B-tree indexes only accelerate equality lookups and cannot ever be used for ORDER BY sorting.",
             why: "Incorrect — B-tree indexes store entries in sorted order and routinely eliminate explicit Sort nodes when the query aligns with the index prefix and direction."
           },
           {
-            text: "Composite B-tree keys sort left-to-right; omitting the leading tenant_id column breaks the leftmost prefix.",
+            text: "Keys are sorted by tenant_id first, so without it the paid rows are scattered across every tenant.",
             why: "Correct! A B-tree on (tenant_id, status, created_at) sorts first by tenant_id, so without a tenant_id predicate, 'paid' rows are scattered across every tenant subtree."
           },
           {
@@ -1266,7 +1327,7 @@ function createCacheAsideStore(redisMock, dbFetch, options = {}) {
             why: "Incorrect — LIMIT actually encourages Index Scans when an index provides the requested sort order, because Postgres can stop after reading 20 matching tuples."
           },
           {
-            text: "Composite indexes with three or more columns are disabled automatically at the READ COMMITTED level.",
+            text: "Composite indexes with three or more columns are disabled at the READ COMMITTED level.",
             why: "Incorrect — isolation levels govern MVCC snapshot visibility and write locking, not whether multi-column B-tree indexes are eligible for query planning."
           }
         ],
@@ -1289,7 +1350,7 @@ WHERE id = $1 AND version = $2 AND stock >= 1;`,
             why: "Incorrect — PostgreSQL UPDATE statements acquire row-level locks on matched rows only, never a database-wide or table-wide lock for a single row ID."
           },
           {
-            text: "The second UPDATE waits for the first row lock, re-evaluates WHERE version = 4 against version 5, and returns 0 rows.",
+            text: "The second UPDATE waits for the row lock, re-checks version 4 against the new 5, and matches 0 rows.",
             why: "Correct! Under READ COMMITTED, the second writer blocks until the first commits, re-checks the WHERE predicate against the newly committed version (5), matches 0 rows, and reports rowCount = 0."
           },
           {
@@ -1305,16 +1366,16 @@ WHERE id = $1 AND version = $2 AND stock >= 1;`,
         question: "An endpoint fetches 100 invoices, then loops <code>for (const inv of invoices) { await db.select()...where(eq(customers.id, inv.customerId)) }</code>. What happens to P99 latency and what is the cleanest fix?",
         options: [
           {
-            text: "It executes 101 sequential round trips (N+1); replace with a single SQL JOIN or batched WHERE id = ANY($1).",
+            text: "It makes 101 sequential round trips (N+1); use one JOIN or a batched WHERE id = ANY($1).",
             why: "Correct! Sequential awaits inside a loop pay 100 extra network RTTs and query-plan overheads. A SQL JOIN or batched IN/ANY query collapses 101 round trips into 1."
           },
           {
-            text: "Node's event loop merges sequential awaits inside a for-of loop into one SQL statement automatically.",
+            text: "Node's event loop merges sequential awaits in a loop into one SQL statement.",
             why: "Incorrect — `await` suspends the async function each iteration, so each query runs strictly one after another unless explicitly batched or joined."
           },
           {
             text: "Switching from Drizzle to Prisma automatically eliminates loops inside JavaScript without changing queries.",
-            why: "Incorrect — looping `await prisma.customer.findUnique(...)` produces the exact same N+1 bottleneck unless you use `include`, `in`, or DataLoader."
+            why: "Incorrect — an awaited Prisma query per iteration is the same N+1 bottleneck unless you use <code>include</code>, an <code>in</code> filter, or DataLoader."
           },
           {
             text: "Increasing pg.Pool max connections to 500 eliminates the network latency of those 100 extra queries.",
@@ -1329,11 +1390,11 @@ WHERE id = $1 AND version = $2 AND stock >= 1;`,
         question: "You deploy 40 Node.js API containers (plus autoscaling workers), each configured with <code>new Pool({ max: 10 })</code>, against a PostgreSQL server with <code>max_connections = 100</code>. What breaks under load and how do you fix it?",
         options: [
           {
-            text: "Postgres hits max_connections; cap per-pod pools and place PgBouncer in transaction pooling mode in front of it.",
+            text: "Postgres hits max_connections; cap per-pod pools and put PgBouncer (transaction mode) in front.",
             why: "Correct! 40 × 10 = 400 client connections exceeds 100. Capping app pools and placing PgBouncer (transaction mode) multiplexes thousands of idle client sockets onto a small backend pool."
           },
           {
-            text: "Node.js shares one global TCP connection across all 40 containers automatically via libuv cluster IPC.",
+            text: "Node.js shares one TCP connection across all 40 containers via libuv cluster IPC.",
             why: "Incorrect — separate containers/pods have isolated memory and TCP stacks and cannot share a `pg.Pool` without an external proxy like PgBouncer."
           },
           {
@@ -1353,11 +1414,11 @@ WHERE id = $1 AND version = $2 AND stock >= 1;`,
         question: "Coming from Spring Boot + Flyway, how should you manage production schema evolution with Drizzle ORM or Prisma?",
         options: [
           {
-            text: "Run drizzle-kit push or prisma db push during container startup so every pod syncs schemas automatically.",
+            text: "Run drizzle-kit push or prisma db update during container startup so every pod syncs schemas automatically.",
             why: "Incorrect — running `push` at startup risks destructive column drops, race conditions across booting pods, and zero migration audit history."
           },
           {
-            text: "Generate versioned SQL migrations in dev, review locks, and run migrate deploy once in CI/CD before rollout.",
+            text: "Generate versioned migrations in dev, review their locks, and apply them once in CI/CD before rollout.",
             why: "Correct! Generating deterministic SQL migrations (like Flyway) lets engineers review table locks (e.g. CONCURRENTLY) and apply changes once in a controlled deploy step."
           },
           {
@@ -1365,7 +1426,7 @@ WHERE id = $1 AND version = $2 AND stock >= 1;`,
             why: "Incorrect — neither Drizzle nor Prisma alters PostgreSQL DDL during runtime SELECT queries, and mutating schemas on read would be unsafe."
           },
           {
-            text: "Delete the _prisma_migrations or __drizzle_migrations table before every release so SQL runs from scratch.",
+            text: "Delete the ORM's migration-history table (e.g. __drizzle_migrations) before every release so SQL runs from scratch.",
             why: "Incorrect — deleting the migration ledger loses applied-state tracking and causes existing `CREATE TABLE` migrations to fail or corrupt data."
           }
         ],
@@ -1377,7 +1438,7 @@ WHERE id = $1 AND version = $2 AND stock >= 1;`,
         question: "A popular product key in Redis expires under 2,500 req/s traffic, instantly sending 2,500 duplicate <code>SELECT</code> queries to PostgreSQL. Which design stops this Cache Stampede?",
         options: [
           {
-            text: "Remove TTL completely so keys never expire, and skip deleting keys when product prices are updated.",
+            text: "Remove the TTL so keys never expire, and skip deletes when prices change.",
             why: "Incorrect — removing TTL and skipping invalidation causes unbounded Redis memory growth and permanently stale prices after updates."
           },
           {
@@ -1385,7 +1446,7 @@ WHERE id = $1 AND version = $2 AND stock >= 1;`,
             why: "Incorrect — per-process Maps cannot be shared or invalidated across multiple Node pods and still suffer stampedes on cold pod starts."
           },
           {
-            text: "Coalesce concurrent misses per key into one in-flight DB fetch (single-flight), add TTL jitter, and DEL on writes.",
+            text: "Coalesce misses per key into one in-flight DB fetch, add TTL jitter, and DEL on writes.",
             why: "Correct! Single-flight deduplicates concurrent misses into 1 DB query, TTL jitter prevents synchronized expiry waves, and post-commit DEL keeps writes fresh."
           },
           {
@@ -1394,7 +1455,7 @@ WHERE id = $1 AND version = $2 AND stock >= 1;`,
           }
         ],
         correctIndex: 2,
-        source: { label: "Redis Docs: Caching Patterns", url: "https://redis.io/glossary/cache-aside/" }
+        source: { label: "Redis Docs: Cache-Aside", url: "https://redis.io/docs/latest/develop/use-cases/cache-aside/" }
       }
     ];
 

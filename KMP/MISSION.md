@@ -1,21 +1,36 @@
-# Mission: Master Kotlin Multiplatform (KMP) & Compose Multiplatform
+# Mission: from junior Android developer to KMP engineer
 
 ## Why
-Transition into a high-impact Multiplatform Mobile Engineer capable of architecting, implementing, testing, and shipping production-grade dual-platform (Android & iOS) applications from a single codebase, qualifying for competitive KMP roles in the modern job market.
+
+In 2027 I want to move from junior Android developer to mid-level Kotlin Multiplatform engineer, and then to senior. I want to build, ship and look after apps for Android and iPhone, and to show it with work of my own.
 
 ## Success looks like
-- Architect clean, reactive multiplatform codebases using Kotlin 2.x, Coroutines, and Flow with unidirectional data flow (MVI/MVVM).
-- Confidently build and share UI across Android and iOS using Compose Multiplatform, while understanding how to integrate with native SwiftUI where required.
-- Build resilient data layers using Ktor 3.x, Kotlinx.Serialization, and multiplatform persistence (Room KMP / SQLDelight) with offline-first synchronization.
-- Master native platform bridges: `expect`/`actual`, platform APIs (camera, biometrics, secure keychain/keystore), and Swift/Kotlin interop using SKIE and SPM.
-- Implement comprehensive automated testing (unit testing flows with Turbine, mock engines with Ktor, and Compose Multiplatform UI tests).
-- Design and ship an end-to-end production capstone application with CI/CD automation ready for a professional portfolio and technical interviews.
+
+**Junior level, project Tally**
+- I build one app for both phones and can explain every file in it.
+- I read a build failure and find the cause without guessing.
+
+**Mid level, project FieldNotes**
+- I own a feature from database to store: network, sync, tests, iOS, release.
+- I can say what happens when the connection drops, the login expires or two people edit the same thing.
+- I read Swift, review the iOS side, and can write a simple SwiftUI screen.
+
+**Senior level, project PulseSync**
+- I divide a codebase, design an API for an iOS team, and move an old app to shared code safely.
+- I decide in writing, with what it costs, and change my mind when the facts change.
+- At work I have moved something real into shared code, reviewed other people's code, and handled a problem in production.
 
 ## Constraints
-- Focus primarily on mobile platforms (Android & iOS) where production industry demand and hiring are concentrated.
-- Hands-on, practical code examples and exercises in every lesson to maximize retention.
-- Stick to established, industry-standard, actively maintained libraries (Kotlin 2.x+, Ktor 3+, Compose Multiplatform, Room/SQLDelight, Koin/Kotlin-Inject, SKIE, Coil 3).
+
+- Mobile first: Android and iOS.
+- Short lessons with real code, tests I can run, and quizzes that explain every option.
+- Tools that companies use in 2027, in versions that work together.
 
 ## Out of scope
-- Desktop/Web (JVM desktop / Wasm) deep-dives, except where trivial or illuminating, to keep 95% of bandwidth focused on Mobile (Android & iOS).
-- Legacy Kotlin Multiplatform patterns (e.g. old memory model, pre-K2 compiler architectures, obsolete Cocoapods-only setups).
+
+- Desktop, web and server targets, apart from the JVM target that makes tests fast.
+- Patterns that are gone: the old memory model, `androidTarget`, new projects based on CocoaPods.
+
+## An honest limit
+
+A course can make me a convincing mid-level candidate. Senior is shown by results at work. The senior part teaches the skills and gives me the project, but the experience has to come from real users and a real team.

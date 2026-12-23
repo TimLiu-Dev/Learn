@@ -143,7 +143,7 @@
         From first principles, the exact same physics govern <strong>Node.js</strong>—with two runtime twists. First, each Node pod has
         its own isolated V8 heap, so an in-memory <code>Map&lt;roomId, Set&lt;WebSocket&gt;&gt;</code> only sees clients connected to
         <em>that</em> pod; <strong>Redis Pub/Sub</strong> bridges pods in real time (fire-and-forget), while <strong>BullMQ</strong>
-        persists background jobs in Redis Sorted Sets, Lists, and Streams so zero emails, exports, or AI tasks vanish on pod restart.
+        persists background jobs in Redis Sorted Sets, Lists, and Streams so emails, exports, and AI tasks survive a pod restart (surviving a <em>Redis</em> restart needs persistence turned on).
         Second, because Node's HTTP loop is single-threaded, you must never buffer entire exports or block requests on external APIs:
         enqueue fast, return <code>202 Accepted</code>, and verify inbound webhooks on raw bytes in constant time.
       </p>
@@ -217,6 +217,40 @@
         Example 2 demonstrates SSE wire formatting and BullMQ-style exponential backoff with jitter.
       </p>
 
+      <h3 style="margin-top:1.5rem; font-size:1.15rem;">What the Real Code Looks Like (BullMQ)</h3>
+      <p class="prose">
+        A producer in the API process and a worker in its own deployment. Since BullMQ v6, repeating jobs use Job Schedulers
+        (<code>queue.upsertJobScheduler()</code>); the old <code>repeat</code> option you will meet in tutorials is gone.
+      </p>
+      <pre><code>import { Queue, UnrecoverableError, Worker } from "bullmq";
+
+const connection = { host: "localhost", port: 6379 };
+
+// API process: enqueue and return 202. A stable jobId ignores duplicate adds while that job still exists.
+export const emails = new Queue("emails", {
+  connection,
+  defaultJobOptions: {
+    attempts: 5,
+    backoff: { type: "exponential", delay: 1000, jitter: 0.5 },
+    removeOnComplete: { count: 1000 },
+    removeOnFail: { count: 5000 },
+  },
+});
+export const queueWelcome = (userId: string) =&gt; emails.add("welcome", { userId }, { jobId: `welcome-${userId}` });
+
+// Worker process: a separate deployment
+export function startWorker(send: (userId: string) =&gt; Promise&lt;{ status: number }&gt;) {
+  const worker = new Worker("emails", async (job) =&gt; {
+    const res = await send(job.data.userId);
+    if (res.status === 400) throw new UnrecoverableError("bad address"); // do not retry
+    if (res.status &gt;= 500) throw new Error(`provider ${res.status}`);    // retry with backoff
+  }, { connection: { ...connection, maxRetriesPerRequest: null }, concurrency: 10 });
+
+  worker.on("failed", (job, err) =&gt; console.error(job?.id, err.message));
+  process.on("SIGTERM", () =&gt; void worker.close()); // finish active jobs, take no new ones
+  return worker;
+}</code></pre>
+
       <div id="example-pubsub"></div>
       <div id="example-backoff"></div>
     </section>
@@ -256,7 +290,7 @@
       <ul class="checklist">
         <li><strong>Multi-Pod Socket Audit:</strong> Verify zero global in-memory rooms are assumed authoritative across replicas; use Redis Pub/Sub (separate <code>pub</code> and <code>sub</code> clients) with tenant-scoped channel names like <code>tenant:{id}:room:{room}</code>, and enable sticky sessions only if using Socket.IO HTTP long-polling fallback.</li>
         <li><strong>SSE Proxy &amp; Resume Check:</strong> Inspect live SSE responses in DevTools → <em>Network</em> → <em>EventStream</em>: verify <code>Content-Type: text/event-stream</code>, <code>X-Accel-Buffering: no</code>, periodic <code>: keepalive</code> comments (&lt;30s), and <code>id:</code> fields paired with <code>Last-Event-ID</code> catch-up.</li>
-        <li><strong>BullMQ Worker Resilience:</strong> Run workers in dedicated processes/deployments with bounded <code>concurrency</code>, exponential <code>backoff</code> + jitter, explicit <code>removeOnComplete</code>/<code>removeOnFail</code> retention caps, alerts on failed/DLQ growth, and <code>SIGTERM</code> graceful <code>worker.close()</code>.</li>
+        <li><strong>BullMQ Worker Resilience:</strong> Run workers in dedicated processes/deployments with bounded <code>concurrency</code>, exponential <code>backoff</code> + jitter, explicit <code>removeOnComplete</code>/<code>removeOnFail</code> retention caps, a Redis with AOF persistence and <code>maxmemory-policy noeviction</code> (so not the instance you use as an evicting cache), alerts on failed/DLQ growth, and <code>SIGTERM</code> graceful <code>worker.close()</code>.</li>
         <li><strong>Webhook Security &amp; Idempotency:</strong> Preserve the raw request bytes before JSON parsing, check timestamp freshness (e.g., ±300s) + constant-time HMAC-SHA256 verification, persist <code>event.id</code> atomically (Redis <code>SET NX EX</code> or DB unique constraint), and return <code>200 OK</code> on duplicates.</li>
       </ul>
 
@@ -325,14 +359,14 @@
         title: "Pillar 1 · Why In-Memory WebSocket Maps Break Past 1 Node Pod",
         what: "Each Node.js process owns its own V8 heap. If Pod A stores <code>rooms.get('room-1')</code> in a JS <code>Map</code> and Alice connects to Pod A while Bob connects to Pod B through a load balancer, calling <code>rooms.get('room-1').forEach(ws => ws.send(...))</code> on Pod A only reaches Alice—Bob never gets the message.",
         bridge: "Identical to Spring Boot's <code>SimpleBrokerMessageHandler</code> vs an external STOMP broker relay. Enabling sticky sessions (cookie/IP affinity) pins Alice's connection to Pod A, but Alice and Bob are still separate users on different pods!",
-        senior: "Sticky sessions are still required for Socket.IO HTTP long-polling handshakes (otherwise <code>POST /socket.io/?sid=...</code> hits Pod B which lacks Pod A's session), but cross-user room broadcast ALWAYS requires an external fan-out bus like Redis Pub/Sub."
+        senior: "Sticky sessions are still required for Socket.IO HTTP long-polling handshakes (otherwise <code>POST /socket.io/?sid=...</code> hits Pod B which lacks Pod A's session), but cross-user room broadcast ALWAYS requires an external fan-out bus like Redis Pub/Sub. Also ping each socket (say every 30s) and terminate the ones that miss a pong, or dead mobile connections pile up; and check <code>Origin</code> on upgrade, because CORS does not cover WebSockets."
       },
       {
         label: "2. Redis Pub/Sub Fan-Out",
         title: "Pillar 2 · Redis Pub/Sub Multi-Instance Fan-Out & Tenant Isolation",
         what: "Every Node pod maintains a dedicated subscriber Redis connection subscribed to room or shard channels. When Pod A receives a message for <code>tenant:acme:room:alpha</code>, it calls <code>pubClient.publish(channel, json)</code>. Redis pushes that event to all subscribed pods, and each pod writes only to its local matching sockets.",
         bridge: "Directly replaces Spring's RabbitMQ/ActiveMQ STOMP broker relay or Spring Data Redis <code>RedisMessageListenerContainer</code> + <code>StringRedisTemplate.convertAndSend()</code>.",
-        senior: "Two critical rules: (1) A Redis client in <code>SUBSCRIBE</code> mode cannot issue <code>GET</code>/<code>SET</code>/<code>PUBLISH</code>—always use separate <code>pub</code> and <code>sub</code> connections; (2) Namespace channels with <code>tenantId</code> so Tenant A joining room <code>'general'</code> never leaks into Tenant B's <code>'general'</code>. Note that Redis Pub/Sub is fire-and-forget: disconnected pods miss messages."
+        senior: "Two critical rules: (1) On the classic RESP2 protocol a connection in <code>SUBSCRIBE</code> mode cannot issue <code>GET</code>/<code>SET</code>/<code>PUBLISH</code> (RESP3 lifts this)—keep separate <code>pub</code> and <code>sub</code> connections; (2) Namespace channels with <code>tenantId</code> so Tenant A joining room <code>'general'</code> never leaks into Tenant B's <code>'general'</code>. Note that Redis Pub/Sub is fire-and-forget: disconnected pods miss messages."
       },
       {
         label: "3. SSE & Heartbeats",
@@ -367,7 +401,7 @@
         title: "Pillar 7 · Idempotency & Replay Deduplication",
         what: "Both BullMQ workers and external webhook senders guarantee <em>at-least-once</em> delivery—network timeouts or worker crashes cause the same event or job to arrive twice. Before executing non-idempotent side effects (charging a card, sending an email, granting credits), atomically record the unique <code>event.id</code> / idempotency key in Redis (<code>SET evt:{id} 1 NX EX 86400</code>) or a Postgres <code>UNIQUE</code> column.",
         bridge: "Equivalent to Spring + Postgres <code>INSERT INTO processed_events(id) VALUES (?) ON CONFLICT DO NOTHING</code> inside the same business transaction.",
-        senior: "For duplicate webhook deliveries, return <code>200 OK</code> without re-running side effects—returning <code>409</code> or <code>500</code> tricks the sender into retrying for days. Use the atomic <code>SET ... NX</code> / DB unique insert pattern rather than a separate check-then-set, which races under concurrent retries."
+        senior: "For duplicate webhook deliveries, return <code>200 OK</code> without re-running side effects—returning <code>409</code> or <code>500</code> tricks the sender into retrying for days. Use the atomic <code>SET ... NX</code> / DB unique insert pattern rather than a separate check-then-set, which races under concurrent retries. Mind the opposite failure too: if you record the ID and then crash before doing the work, the retry is skipped and the event is lost. Record it in the <em>same DB transaction</em> as the effect, or make the only effect a durable enqueue."
       }
     ];
 
@@ -914,12 +948,15 @@ function createJobQueueProcessor(maxAttempts = 3, baseDelayMs = 1000) {
         q.enqueue("recovers", { kind: "email" }, 0);
         q.enqueue("poison", { kind: "webhook" }, 0);
 
+        // Count calls here, so it does not matter whether attempts is incremented before or after handler(job)
+        const calls = {};
         const handler = (job) => {
-          if (job.id === "recovers" && job.attempts < 3) {
-            throw new Error("Transient 503 #" + job.attempts);
+          const n = (calls[job.id] = (calls[job.id] || 0) + 1);
+          if (job.id === "recovers" && n < 3) {
+            throw new Error("Transient 503 #" + n);
           }
           if (job.id === "poison") {
-            throw new Error("Permanent failure #" + job.attempts);
+            throw new Error("Permanent failure #" + n);
           }
           return "ok";
         };
@@ -1162,7 +1199,7 @@ function verifyWebhookAndProcess(payload, signature, secret, seenEventIds) {
     FE2027.initCodeLab("lab-3", {
       id: "lab-3",
       title: "Lab 3 · Constant-Time HMAC-SHA256 Webhook Verification & Idempotency",
-      languageLabel: "JavaScript / WebCrypto HMAC",
+      languageLabel: "JavaScript",
       prompt: `Implement <code>verifyWebhookAndProcess(payload, signature, secret, seenEventIds)</code>:
         <br>1) Hash the <strong>exact raw</strong> <code>payload</code> string using <code>hmacSha256Hex(secret, payload)</code> and compare <code>"sha256=" + digest</code> against <code>signature</code> in constant time (XOR over all characters without early exit).
         <br>2) Return <code>401</code> (<code>accepted: false, processed: false</code>) on bad signatures before trusting/parsing the payload.
@@ -1207,10 +1244,7 @@ function verifyWebhookAndProcess(payload, signature, secret, seenEventIds) {
         const tamperedRaw = '{ "id" : "evt_101",  "type" : "checkout.completed" }';
         const rTamper = fn(tamperedRaw, validSig, secret, seen);
 
-        const usesEarlyReturnCheck = /===|!==/.test(
-          code.replace(/typeof\s+\w+\s*[!=]==/g, "").replace(/reason\s*[!=]==/g, "")
-        );
-        const hasXorLoop = /\^/.test(code);
+        const hasXorLoop = /\^/.test(code.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, ""));
 
         return [
           {
@@ -1272,7 +1306,7 @@ function verifyWebhookAndProcess(payload, signature, secret, seenEventIds) {
       },
       {
         id: "q2",
-        question: "In a Node.js service using Redis Pub/Sub for multi-instance fan-out, what happens if you call <code>redisClient.subscribe('room:1')</code> and then reuse that same client to call <code>redisClient.set('user:1', 'online')</code>?",
+        question: "In a Node.js service whose Redis client speaks RESP2 and uses Pub/Sub for multi-instance fan-out, what happens if you call <code>redisClient.subscribe('room:1')</code> and then reuse that same client to call <code>redisClient.set('user:1', 'online')</code>?",
         options: [
           {
             text: "Redis pauses incoming Pub/Sub messages, runs the SET command, and automatically resumes subscribing.",
@@ -1280,7 +1314,7 @@ function verifyWebhookAndProcess(payload, signature, secret, seenEventIds) {
           },
           {
             text: "Redis rejects the SET command because a client in subscriber mode only allows Pub/Sub commands.",
-            why: "Correct! Once a connection enters Pub/Sub mode, Redis restricts it to <code>SUBSCRIBE</code>/<code>UNSUBSCRIBE</code>/<code>PING</code>/<code>QUIT</code>—always maintain separate <code>pub</code> and <code>sub</code> clients."
+            why: "Correct! Once a RESP2 connection enters Pub/Sub mode, Redis restricts it to commands such as <code>SUBSCRIBE</code>/<code>UNSUBSCRIBE</code>/<code>PING</code>/<code>QUIT</code> (RESP3 lifts the restriction)—maintain separate <code>pub</code> and <code>sub</code> clients."
           },
           {
             text: "Redis executes the SET command normally, but broadcasts the key's new value to every channel.",
@@ -1388,7 +1422,7 @@ function verifyWebhookAndProcess(payload, signature, secret, seenEventIds) {
           }
         ],
         correctIndex: 0,
-        source: { label: "MDN: SubtleCrypto.verify()", url: "https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/verify" }
+        source: { label: "GitHub Docs: Validating Webhook Deliveries", url: "https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries" }
       }
     ];
 

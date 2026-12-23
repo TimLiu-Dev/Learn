@@ -8,8 +8,12 @@
 - **Sequential 4-Stage Roadmap (92 Lessons Total: 78 Core + 14 Optional):**
   - **Stage 1 (Zero → Mid-Level Core, 27 Lessons: `0001`–`0027`, Phases 0–5) → `nexus-commerce v1.0` (`reference/mid-level-capstone-spec.html`)**
   - **Stage 2 (Mid-Level → Senior Distributed Core, 31 Lessons: `0028`–`0058`, Phases 6–13) → `nexus-commerce v2.0` (`reference/capstone-project-spec.html`)**
-  - **Stage 3 (80/20 Senior Production Engineering, 20 Lessons: `0059`–`0078`, Phases 14–17) → `nexus-commerce v3.0` Final Resume Capstone (`reference/stage3-production-milestone-spec.html`)**
+  - **Stage 3 (80/20 Senior Production Engineering, 20 Lessons: `0059`–`0078`, Phases 14–17) → `nexus-commerce v3.0` Final Resume Capstone (`reference/stage3-production-milestone-spec.html` & `reference/oncall-cli-and-incident-runbook.html`)**
   - **Stage 4 (Optional Deep-Dive Shelf, 14 Lessons: `0079`–`0092`, Phases 18–20) → `nexus-commerce v4.0` Optional Extensions (`reference/pro-cloud-capstone-spec.html`)**
+- **Retention & Interview Conversion Tools:**
+  - **Dashboard UX (`index.html`):** Global `Java 25 LTS` / `Kotlin 2.5` preference switch, smart **Continue Lesson `00XX`** button, instant keyword/status filter (`/` shortcut), and 1-click JSON Progress Backup/Restore (`Export Backup` / `Import Backup`).
+  - **Weekly Spaced Recall & Senior Interview Defense (`reference/spaced-review-and-interview-defense.html`):** 30 interleaved cross-phase synthesis cards (filterable by `Completed Lessons Only` & `Needs Review`) + 10 Mid-vs-Senior `nexus-commerce` architectural defense answers + `STAR + Guardrail` postmortem template.
+  - **Printable Production Triage Desk Sheet (`reference/oncall-cli-and-incident-runbook.html`):** 1-page symptom-driven PostgreSQL 19, Java 25 `jcmd`/JFR, Linux `curl`/`ss`, Kafka/SQS, and Kubernetes rollback runbook.
 
 ---
 

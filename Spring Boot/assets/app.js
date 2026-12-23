@@ -36,7 +36,7 @@
     return restoredTags.replace(/`([^`\n]+)`/g, '<code>$1</code>');
   }
 
-  // --- 1. Global Language Switching (Java 25 vs Kotlin 2.x) ---
+  // --- 1. Global Language Switching (Java 25 vs Kotlin 2.5) ---
   function initLanguageTabs() {
     injectHeaderLanguageToggle();
     applyLanguage(currentLanguage);
@@ -47,6 +47,13 @@
 
       const targetLang = btn.dataset.lang;
       if (!targetLang) return;
+
+      const solDrawer = btn.closest('.solution-drawer');
+      if (solDrawer && solDrawer.dataset.showBoth === 'true') {
+        solDrawer.dataset.showBoth = 'false';
+        const bothBtn = solDrawer.querySelector('.btn-show-both-sol');
+        if (bothBtn) bothBtn.textContent = 'Show Both';
+      }
 
       currentLanguage = targetLang;
       localStorage.setItem(GLOBAL_LANG_KEY, targetLang);
@@ -150,6 +157,9 @@
     const showBoth = drawer.dataset.showBoth === 'true';
     drawer.querySelectorAll('.solution-lang-block[data-solution-lang]').forEach((blk) => {
       blk.classList.toggle('active', showBoth || blk.dataset.solutionLang === lang);
+    });
+    drawer.querySelectorAll('.solution-lang-toggle .code-tab-btn').forEach((btn) => {
+      btn.classList.toggle('active', !showBoth && btn.dataset.lang === lang);
     });
   }
 

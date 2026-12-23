@@ -61,8 +61,12 @@
   Primary references for image signing, SBOM/CVE gating, SLSA provenance, admission policy-as-code, and Vault/ESO secret synchronization. Use for: Lesson 0021 and Capstone 2B.
 - [Docs: Karpenter, FinOps Foundation & DORA (`karpenter.sh` / `finops.org` / `dora.dev`)](https://karpenter.sh/docs/)
   Primary references for Kubernetes node consolidation, cloud cost attribution, and evidence-based delivery performance metrics. Use for: Lesson 0022 and Capstone 2B.
-- [Docs: Kubernetes `kind` Local Clusters & LocalStack (`kind.sigs.k8s.io`)](https://kind.sigs.k8s.io/docs/user/quick-start/)
+- [Docs: Kubernetes `kind` Local Clusters (`kind.sigs.k8s.io`)](https://kind.sigs.k8s.io/docs/user/quick-start/)
   Official guide for running multi-node Kubernetes clusters locally for real terminal practice and Capstone drills. Use for: Lesson 0029 and all Capstones.
+- [OWASP: LLM01 Prompt Injection (`genai.owasp.org`)](https://genai.owasp.org/llmrisk/llm01-prompt-injection/)
+  How untrusted text can steer an AI agent, and which controls limit the damage. Use for: Lesson 0030.
+- [DORA 2025 Report on AI-Assisted Software Development (`dora.dev`)](https://dora.dev/dora-report-2025/)
+  Research on how AI use affects delivery performance. Use for: Lessons 0022 and 0030.
 
 ## Wisdom (Communities)
 

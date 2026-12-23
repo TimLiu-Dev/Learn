@@ -828,6 +828,11 @@
             exitCode = expr[0] === expr[2] ? 0 : 1;
           } else if (expr[1] === "!=") {
             exitCode = expr[0] !== expr[2] ? 0 : 1;
+          } else if (["-eq", "-ne", "-gt", "-ge", "-lt", "-le"].includes(expr[1])) {
+            const a = Number(expr[0]);
+            const b = Number(expr[2]);
+            const ok = { "-eq": a === b, "-ne": a !== b, "-gt": a > b, "-ge": a >= b, "-lt": a < b, "-le": a <= b }[expr[1]];
+            exitCode = ok ? 0 : 1;
           } else {
             exitCode = expr[0] ? 0 : 1;
           }
@@ -1007,6 +1012,8 @@
             stdout = args[1] === "undo"
               ? `deployment.apps/${args[2] || "api"} rolled back\n`
               : `deployment "${args[2] || "api"}" successfully rolled out\n`;
+          } else if (sub === "argo" && args[1] === "rollouts" && args[2] === "abort") {
+            stdout = `rollout '${args[3] || "api"}' aborted\n`;
           } else {
             stdout = `kubectl ${args.join(" ")} completed.\n`;
           }

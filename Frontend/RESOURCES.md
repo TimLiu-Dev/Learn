@@ -13,7 +13,7 @@
 - [Roadmap: React Roadmap (`roadmap.sh/react`)](https://roadmap.sh/react) & [React Official Documentation](https://react.dev/learn)
   React 19 Fiber/hooks, Suspense/Error Boundaries, TanStack Query/Zustand, TanStack/React Router, React Hook Form + Zod, and Next.js App Router/RSC. Use for: Primary Track R (Lessons 11R–16R).
 - [Roadmap: Angular Roadmap (`roadmap.sh/angular`)](https://roadmap.sh/angular) & [Angular Official Documentation](https://angular.dev)
-  Modern standalone components, Signals, Zoneless change detection, hierarchical DI (`inject()`), RxJS interop (`toSignal`), `@defer`, Angular SSR, and typed reactive forms. Use for: Enterprise Track A (Lessons 11A–16A).
+  Modern standalone components, Signals, Zoneless change detection, hierarchical DI (`inject()`), RxJS interop (`toSignal`), `@defer`, Angular SSR, and typed reactive forms. Use for: optional Lessons 11A–16A, which are not in the current plan.
 - [Roadmap: HTML (`roadmap.sh/html`)](https://roadmap.sh/html), [CSS (`roadmap.sh/css`)](https://roadmap.sh/css) & [Next.js (`roadmap.sh/nextjs`)](https://roadmap.sh/nextjs)
   Detailed checklists for semantic HTML (`<dialog>`, `popover`, `<picture>`/`srcset`), CSS stacking contexts/logical properties/`@layer`, and Next.js App Router caching/Server Actions/`instrumentation.ts`. Use for: Lessons 02, 03, and 15R.
 - [Roadmap: Node.js Roadmap (`roadmap.sh/nodejs`)](https://roadmap.sh/nodejs) & [Node.js Official Documentation](https://nodejs.org/docs/latest/api/)
