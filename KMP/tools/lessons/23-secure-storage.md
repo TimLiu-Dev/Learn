@@ -26,6 +26,8 @@ AES-GCM needs a new random *IV* (starting value) for every encryption. The ciphe
 
 The file lives in `noBackupFilesDir`. A backup restored on another phone could never be decrypted, since the key does not travel.
 
+`AtomicFile` keeps the old file until the new one is complete. A plain write that is interrupted leaves half a file.
+
 If decryption fails, treat the user as signed out. Keys do disappear, and a crash at every start is worse than one more login.
 
 ## iOS: the Keychain stores it for you

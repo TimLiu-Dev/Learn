@@ -109,14 +109,14 @@ data class OrderEntity(...)</code></pre>
           A B+Tree sorts entries lexicographically by <code>(col_1, col_2, col_3)</code>&mdash;just like a phone book sorted by <code>(last_name, first_name)</code>:
         </p>
         <ul>
-          <li><strong>Leftmost Prefix Rule:</strong> An index on <code>(a, b, c)</code> accelerates queries on <code>(a)</code>, <code>(a, b)</code>, and <code>(a, b, c)</code>. It generally <strong>cannot</strong> efficiently seek on <code>(b)</code> or <code>(c)</code> alone!</li>
-          <li><strong>Equality-Before-Range Rule:</strong> Put <strong>equality predicates (<code>=</code>, <code>IN</code>) FIRST</strong>, then the <strong>range or <code>ORDER BY</code> column (<code>&gt;</code>, <code>BETWEEN</code>, <code>ORDER BY</code>) LAST</strong>. Once a range condition hits on <code>col_1</code>, <code>col_2</code> is no longer contiguous!</li>
-          <li><strong>Index Selectivity:</strong> Selectivity = <code>distinct_values / total_rows</code>. A boolean column (<code>is_active</code>, 2 values) has low selectivity; scanning 50% of a table through an index is <em>slower</em> than a sequential scan (random I/O vs sequential I/O), so the planner ignores it!</li>
+          <li><strong>Leftmost Prefix Rule:</strong> An index on <code>(a, b, c)</code> accelerates queries on <code>(a)</code>, <code>(a, b)</code>, and <code>(a, b, c)</code>. It generally <strong>cannot</strong> efficiently seek on <code>(b)</code> or <code>(c)</code> alone. One exception: if <code>a</code> has only a few distinct values, PostgreSQL 18+ (and SQLite after <code>ANALYZE</code>) can use a <a href="https://www.postgresql.org/docs/current/indexes-multicolumn.html" target="_blank" rel="noopener">skip scan</a>, which runs one small index search per distinct value of <code>a</code>. Treat it as a bonus, not as a reason to ignore column order.</li>
+          <li><strong>Equality-Before-Range Rule:</strong> Put <strong>equality predicates (<code>=</code>, <code>IN</code>) FIRST</strong>, then the <strong>range or <code>ORDER BY</code> column (<code>&gt;</code>, <code>BETWEEN</code>, <code>ORDER BY</code>) LAST</strong>. Once a range condition hits on <code>col_1</code>, matching <code>col_2</code> values are no longer next to each other. Note: an <code>IN</code> list is several equality searches, so it filters well, but an <code>ORDER BY</code> on the next column then needs a sort.</li>
+          <li><strong>Selectivity:</strong> the share of rows a condition matches. A condition is called <em>selective</em> when it matches few rows. Columns with many distinct values (<code>email</code>) usually give selective conditions; a boolean column (<code>is_active</code>, 2 values) usually does not. Reading 50% of a table through an index is <em>slower</em> than a sequential scan (many scattered page reads vs one pass in order), so the planner normally ignores the index.</li>
         </ul>
 
         <div class="code-demo" data-demo-id="demo-composite">
           <div class="code-demo-header">
-            <span class="code-demo-title"><span class="badge badge-blue">Runnable Demo 1</span> Equality-Before-Range: Bad Order <code>(created_at, tenant_id)</code> vs Good Order <code>(tenant_id, status, created_at)</code></span>
+            <span class="code-demo-title"><span class="badge badge-blue">Runnable Demo 1</span> Equality-Before-Range: Bad Order <code>(created_at, tenant_id, status)</code> vs Good Order <code>(tenant_id, status, created_at)</code></span>
             <div>
               <button class="btn btn-primary btn-sm" type="button" data-action="run-demo">Run Example</button>
               <button class="btn btn-sm" type="button" data-action="reset-demo">Reset</button>
@@ -152,7 +152,8 @@ WHERE tenant_id = 5
 ORDER BY created_at DESC;
 
 -- Notice: NO 'USE TEMP B-TREE FOR ORDER BY'!
--- Now test what happens if you drop idx_good_order and rely on idx_bad_order:
+-- Now test what happens if you drop idx_good_order and rely on idx_bad_order.
+-- The plan still says SEARCH, but it only seeks on created_at>? : it walks EVERY tenant's rows in that date range!
 DROP INDEX idx_good_order;
 EXPLAIN QUERY PLAN
 SELECT id, payload_bytes
@@ -236,9 +237,10 @@ WHERE account_id = 100 AND currency = 'USD';</textarea>
         <div class="callout trap">
           <div class="callout-title">Senior Trap: The Query <code>WHERE</code> Clause MUST Imply the Partial Index Predicate!</div>
           <p style="margin:0;">
-            Both SQLite and PostgreSQL refuse to use a partial index unless the planner can mathematically prove your query&rsquo;s <code>WHERE</code> clause implies the index&rsquo;s <code>WHERE</code> clause.
+            Both SQLite and PostgreSQL refuse to use a partial index unless the planner can prove, with simple logic, that your query&rsquo;s <code>WHERE</code> clause implies the index&rsquo;s <code>WHERE</code> clause.
             Writing <code>SELECT * FROM outbox_jobs ORDER BY created_at LIMIT 10</code> will do a full <code>SCAN</code>!
             And for soft-delete partial indexes (<code>WHERE deleted_at IS NULL</code>), every active-row query <strong>must</strong> explicitly include <code>AND deleted_at IS NULL</code> to activate the index.
+            In PostgreSQL a parameter can also hide the proof: once a prepared <code>WHERE status = $1</code> runs on a generic plan (one plan reused for every value), it <a href="https://www.postgresql.org/docs/current/indexes-partial.html" target="_blank" rel="noopener">cannot use the partial index</a>. Write the constant <code>'pending'</code> in the SQL.
           </p>
         </div>
 
@@ -267,6 +269,7 @@ WHERE account_id = 100 AND currency = 'USD';</textarea>
             CREATE INDEX idx_outbox_pending ON outbox(created_at) WHERE status = 'pending';
           </script>
           <textarea class="sql-editor" spellcheck="false">-- 1. Matches partial predicate -> uses tiny idx_outbox_pending!
+-- (SCAN ... USING COVERING INDEX here reads only the 10-entry index, already sorted. It is not a table scan.)
 EXPLAIN QUERY PLAN
 SELECT id, created_at FROM outbox
 WHERE status = 'pending'
@@ -290,20 +293,20 @@ ORDER BY created_at ASC LIMIT 5;</textarea>
         </p>
         <ul>
           <li><strong>Expression Index:</strong> Index the exact expression <code>CREATE UNIQUE INDEX idx_users_lower_email ON users(LOWER(email));</code> (also works for <code>json_extract(meta, '$.event_type')</code> in SQLite!).</li>
-          <li><strong>Generated Column:</strong> Declare <code>email_norm TEXT GENERATED ALWAYS AS (LOWER(email)) STORED</code> and index <code>email_norm</code>.</li>
+          <li><strong>Generated Column:</strong> Declare <code>email_norm TEXT GENERATED ALWAYS AS (LOWER(email)) STORED</code> and index <code>email_norm</code>. In PostgreSQL 18+ always write <code>STORED</code> here: the default is now <code>VIRTUAL</code>, and PostgreSQL (including 19) cannot index a virtual column.</li>
         </ul>
 
         <div class="callout postgres">
-          <div class="callout-title">PostgreSQL Parity: <code>GIN</code> &amp; <code>GiST</code> Indexes for <code>JSONB</code> and Full-Text Search (<code>tsvector</code>)</div>
+          <div class="callout-title">PostgreSQL Parity: <code>GIN</code> Indexes for <code>JSONB</code> and Full-Text Search (<code>tsvector</code>)</div>
           <p style="margin-bottom:0.5rem;">
             B+Trees index scalar values well, but cannot index arbitrary keys inside a nested <code>JSONB</code> document or individual stemmed words inside a paragraph.
-            PostgreSQL solves this with <strong>GIN (Generalized Inverted Index)</strong>&mdash;mapping each token or JSON key-path to a posting list of matching <code>ctid</code>s:
+            PostgreSQL solves this with <strong>GIN (Generalized Inverted Index)</strong>&mdash;mapping each token or JSON key-path to a posting list (a sorted list) of matching <code>ctid</code>s (physical row addresses). Two other index types to recognize: <strong>GiST</strong> for ranges and geometry (used in Lesson 9), and <strong>BRIN</strong>, a tiny index for huge tables stored in insert order, such as logs:
           </p>
           <pre><code>-- 1. JSONB containment queries (@>) using compact jsonb_path_ops GIN index:
 CREATE INDEX idx_events_meta_gin ON events USING GIN (metadata jsonb_path_ops);
 SELECT id FROM events WHERE metadata @&gt; '{"plan": "enterprise", "region": "us-east"}';
 
--- 2. Full-Text Search using generated tsvector + GIN (fast reads, higher write cost; use pending list / fastupdate):
+-- 2. Full-Text Search using generated tsvector + GIN (fast reads, higher write cost; fastupdate, on by default, batches the index writes):
 ALTER TABLE docs ADD COLUMN fts_vec tsvector
   GENERATED ALWAYS AS (to_tsvector('english', coalesce(title,'') || ' ' || coalesce(body,''))) STORED;
 CREATE INDEX idx_docs_fts ON docs USING GIN (fts_vec);
@@ -346,10 +349,10 @@ FROM users WHERE json_extract(profile_json, '$.tier') = 'enterprise';</textarea>
         <div class="callout trap">
           <div class="callout-title">Four Index Maintenance Anti-Patterns Seniors Catch in Review</div>
           <ul style="margin:0.35rem 0 0;padding-left:1.25rem;">
-            <li><strong>Redundant Leftmost Indexes:</strong> Keeping <code>(tenant_id)</code> when <code>(tenant_id, created_at)</code> already exists wastes RAM and doubles write amplification.</li>
-            <li><strong><code>OR</code> Across Columns:</strong> <code>WHERE a = 1 OR b = 2</code> often defeats a composite B-tree; rewrite as <code>UNION ALL</code> (deduped) or rely on Postgres BitmapOr with two separate indexes.</li>
+            <li><strong>Redundant Leftmost Indexes:</strong> Keeping <code>(tenant_id)</code> when <code>(tenant_id, created_at)</code> already exists usually wastes RAM and adds one more index to update on every insert.</li>
+            <li><strong><code>OR</code> Across Columns:</strong> <code>WHERE a = 1 OR b = 2</code> cannot seek in one composite B-tree. Give each column its own index (PostgreSQL combines them with BitmapOr, SQLite with MULTI-INDEX OR), or rewrite as <code>UNION</code>. Plain <code>UNION ALL</code> would return rows matching both sides twice.</li>
             <li><strong>Sort Direction Mismatch:</strong> Index <code>(a ASC, b DESC)</code> cannot satisfy <code>ORDER BY a ASC, b ASC</code> without a sort (unless both directions match or invert together).</li>
-            <li><strong>Zombie Indexes:</strong> Audit <code>pg_stat_user_indexes</code> (<code>idx_scan = 0</code>) to drop unused indexes that burn write IOPS and block HOT updates.</li>
+            <li><strong>Zombie Indexes:</strong> Audit <code>pg_stat_user_indexes</code> (<code>idx_scan = 0</code>) to find unused indexes that cost write I/O and can block HOT updates (Lesson 8). Before dropping one, check when the stats were last reset, check the read replicas (each keeps its own counters), and keep indexes that enforce <code>UNIQUE</code> or primary keys.</li>
           </ul>
         </div>
       </section>
@@ -439,6 +442,13 @@ LIMIT 10;</textarea>
           <li>Create <strong>expression indexes</strong> for <code>LOWER(email)</code> or JSON attribute paths rather than wrapping indexed columns unindexed.</li>
           <li>In PostgreSQL, reach for <strong>GIN</strong> (especially <code>jsonb_path_ops</code>) for JSONB containment and <code>tsvector</code> full-text search, balancing read speed against write amplification.</li>
         </ul>
+        <div class="callout senior">
+          <div class="callout-title">Primary Source &amp; Follow-Up Questions</div>
+          <p style="margin:0;">
+            <strong>Primary Source:</strong> <a href="https://use-the-index-luke.com/sql/where-clause/the-equals-operator/concatenated-keys" target="_blank" rel="noopener">Use The Index, Luke &mdash; Concatenated Indexes</a>, <a href="https://www.postgresql.org/docs/current/indexes.html" target="_blank" rel="noopener">PostgreSQL Docs &mdash; Indexes</a> &amp; <a href="https://www.sqlite.org/partialindex.html" target="_blank" rel="noopener">SQLite Docs &mdash; Partial Indexes</a>.
+            <strong>Ask your AI teacher</strong> about any step or quiz option that is still unclear.
+          </p>
+        </div>
         <div style="margin-top:1.25rem;display:flex;gap:0.75rem;flex-wrap:wrap;">
           <a class="btn" href="lesson-05.html">&larr; Previous: Lesson 5</a>
           <a class="btn" href="master-plan.html">Master Plan</a>
@@ -515,7 +525,7 @@ ORDER BY issued_at DESC;`,
             const idxInfo = db.exec("PRAGMA index_info('idx_invoices_lookup');");
             const idxCols = idxInfo.length ? idxInfo[0].values.map((r) => r[2]) : [];
             const orderOk =
-              idxCols.length === 3 &&
+              idxCols.length >= 3 &&
               idxCols[2] === "issued_at" &&
               ((idxCols[0] === "org_id" && idxCols[1] === "status") ||
                 (idxCols[0] === "status" && idxCols[1] === "org_id"));
@@ -687,7 +697,8 @@ LIMIT 5;`,
             if (!exists) return { passed: false, checks };
 
             const idxSql = idx[0].values[0][0];
-            const isPartial = /WHERE\s+status\s*=\s*'queued'/i.test(idxSql);
+            const cleanIdxSql = idxSql.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, " ").replace(/["`\[\]()]/g, " ");
+            const isPartial = /WHERE\s+(status\s*(={1,2}|IS|IN)\s*'queued'|'queued'\s*={1,2}\s*status)\s*$/i.test(cleanIdxSql);
             checks.push({
               label: "Index has partial predicate WHERE status = 'queued'",
               passed: isPartial,
@@ -864,7 +875,7 @@ EXPLAIN QUERY PLAN SELECT id FROM accounts WHERE json_extract(meta, '$.plan') = 
           {
             labelHtml: "At 92% match rate, random index-to-heap I/O costs more than one sequential scan.",
             correct: true,
-            whyHtml: "The cost-based optimizer avoids index scans when selectivity is low (&gt;~5&ndash;15% of rows). Sequential disk/page reads are dramatically faster than bouncing back and forth between index and heap pages for 92% of the table. (If you query the rare 8% <code>false</code> rows, use a partial index <code>WHERE is_verified = false</code>!)"
+            whyHtml: "The cost-based optimizer avoids plain index scans when a condition matches a large share of the table (roughly above 5&ndash;20% of rows; the exact point depends on row width, caching and cost settings). One sequential pass is much cheaper than bouncing back and forth between index and heap pages for 92% of the table. (If you query the rare 8% <code>false</code> rows, use a partial index <code>WHERE is_verified = false</code>!)"
           },
           {
             labelHtml: "You forgot to wrap the <code>true</code> literal inside single quotes in the <code>WHERE</code> clause.",
@@ -918,7 +929,7 @@ EXPLAIN QUERY PLAN SELECT id FROM accounts WHERE json_extract(meta, '$.plan') = 
           {
             labelHtml: "<code>SELECT email FROM users WHERE deleted_at IS NULL AND email LIKE 'ada%';</code>",
             correct: false,
-            whyHtml: "Prefix <code>LIKE 'ada%'</code> with <code>deleted_at IS NULL</code> satisfies the partial predicate (assuming C/binary collation in Postgres or default in SQLite)."
+            whyHtml: "<code>deleted_at IS NULL</code> is present, so the planner may use the index. (Whether <code>LIKE 'ada%'</code> can also <em>seek</em> inside it depends on collation: PostgreSQL needs <code>C</code> or <code>text_pattern_ops</code>, SQLite needs <code>NOCASE</code>. Otherwise it reads the whole small index.)"
           },
           {
             labelHtml: "<code>SELECT COUNT(*) FROM users WHERE deleted_at IS NULL AND email = 'a@b.com';</code>",
@@ -970,9 +981,9 @@ EXPLAIN QUERY PLAN SELECT id FROM accounts WHERE json_extract(meta, '$.plan') = 
             whyHtml: "GIN indexes are inverted indexes and never support <code>ORDER BY</code> sorting."
           },
           {
-            labelHtml: "<code>jsonb_path_ops</code> hashes full path-value pairs into signatures, shrinking index size.",
+            labelHtml: "<code>jsonb_path_ops</code> stores one hash per full path and value, shrinking index size.",
             correct: true,
-            whyHtml: "Default <code>jsonb_ops</code> creates separate index entries for every key and value (supporting <code>?</code>, <code>?|</code>, <code>?&amp;</code> key-existence checks). If you only run <code>@&gt;</code> containment, <code>jsonb_path_ops</code> cuts index size and write amplification dramatically."
+            whyHtml: "Default <code>jsonb_ops</code> creates separate index entries for every key and value (supporting <code>?</code>, <code>?|</code>, <code>?&amp;</code> key-existence checks). If you only run <code>@&gt;</code> containment, <code>jsonb_path_ops</code> is usually much smaller and faster to search. The price: it cannot answer <code>?</code> key-exists queries."
           },
           {
             labelHtml: "Default <code>GIN (meta)</code> indexes only support key-existence checks and reject <code>@&gt;</code>.",

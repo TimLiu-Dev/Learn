@@ -1,48 +1,201 @@
-name: ShopPulse 3-Tier Quality Gate
+# GitHub only runs workflows from the .github/workflows folder at the ROOT of a repository.
+# Put pulsecart-android/, pulseorder-spring-boot/ and shoppulse-e2e/ side by side in one repository
+# and copy this file to .github/workflows/ci.yml there. All paths below expect that layout.
+name: ShopPulse quality
 
 on:
   pull_request:
   push:
     branches: [main]
   schedule:
-    - cron: "0 3 * * *"
+    - cron: "0 3 * * *" # every night at 03:00 UTC
+  workflow_dispatch: # a button to start the nightly part by hand
+
+permissions:
+  contents: read # the jobs only read the code
+
+concurrency: # a new push to a pull request stops the older run
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  tier1-pr-fast-gate:
+  # ---------------------------------------------------------------- Tier 1: every pull request and every push to main
+  android:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: pulsecart-android
     steps:
-      - uses: actions/checkout@v4
-      - name: Android Unit, Snapshots & Pitest
-        run: ./gradlew testDebugUnitTest verifyRoborazziDebug pitest
-      - name: Backend Unit, ArchUnit & Slices
-        run: ./gradlew :backend-api:test :backend-api:pitest
-      - name: Playwright PR Smoke
-        run: npx playwright test --grep @smoke
-
-  tier2-merge-integration-and-e2e:
-    if: github.ref == 'refs/heads/main'
-    needs: tier1-pr-fast-gate
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/4", "2/4", "3/4", "4/4"]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Sharded Playwright + axe-core
-        run: npx playwright test --shard=${{ matrix.shard }} --reporter=blob
-      - uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+      # Screenshots can differ a little between macOS and Linux. If they do, record them on Linux.
+      - run: ./gradlew :domain:test :app:verifyRoborazziDebug
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: playwright-traces-${{ strategy.job-index }}
-          path: test-results/
+          name: android-reports
+          path: pulsecart-android/*/build/reports/
 
-  tier3-nightly-nfr-and-ai:
-    if: github.event_name == 'schedule'
+  backend:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: pulseorder-spring-boot
     steps:
-      - uses: actions/checkout@v4
-      - name: Grafana k6 Load Gate
-        run: k6 run perf-k6/checkout-load.js
-      - name: AI Eval Golden Suite
-        run: node ai-evals/run-evals.js
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+      # pitest fails until your domain tests reach the mutation score in build.gradle.kts
+      - run: ./gradlew test pitest
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: backend-reports
+          path: pulseorder-spring-boot/build/reports/
+
+  web-smoke:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: shoppulse-e2e
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6 # Playwright starts the PulseOrder server
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: shoppulse-e2e/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test --grep @smoke --reporter=list,html
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: web-smoke-report
+          path: shoppulse-e2e/playwright-report/
+
+  # ---------------------------------------------------------------- Tier 2: after a merge to main
+  backend-containers:
+    if: github.event_name == 'push'
+    needs: backend
+    runs-on: ubuntu-latest # has Docker, so the Testcontainers tests really run here
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+      - run: ./gradlew dockerTest
+        working-directory: pulseorder-spring-boot
+
+  web-full:
+    if: github.event_name == 'push'
+    needs: web-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false # let the other shard finish, so you see all failures at once
+      matrix:
+        shard: [1, 2] # two machines, each runs half of the tests
+    defaults:
+      run:
+        working-directory: shoppulse-e2e
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: shoppulse-e2e/package-lock.json
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test --shard=${{ matrix.shard }}/2 # writes blob-report/ (see playwright.config.ts)
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: blob-report-${{ matrix.shard }}
+          path: shoppulse-e2e/blob-report/
+          retention-days: 1
+
+  web-report: # one HTML report from all shards
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.web-full.result != 'skipped' }}
+    needs: web-full
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: shoppulse-e2e
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: shoppulse-e2e/package-lock.json
+      - run: npm ci
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: blob-report-*
+          path: shoppulse-e2e/all-blob-reports
+          merge-multiple: true
+      - run: npx playwright merge-reports --reporter=html ./all-blob-reports
+      - uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: shoppulse-e2e/playwright-report/
+
+  # ---------------------------------------------------------------- Tier 3: every night, or by hand
+  load:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+      - uses: grafana/setup-k6-action@v1
+      - name: Start PulseOrder and wait until it answers
+        working-directory: pulseorder-spring-boot
+        run: |
+          nohup ./gradlew dev --console=plain > server.log 2>&1 &
+          curl --silent --fail --output /dev/null --retry 90 --retry-delay 2 --retry-all-errors http://localhost:8080/api/catalog
+      # A shared CI machine is slow and noisy: use the numbers to see a trend, not as a promise to users.
+      - run: k6 run perf-k6/checkout-load.js
+        working-directory: shoppulse-e2e
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: server-log
+          path: pulseorder-spring-boot/server.log
+
+  # Your turn (lesson 0024): a nightly job that starts an Android emulator, installs PulseCart
+  # and runs shoppulse-e2e/maestro/checkout_smoke.yaml.

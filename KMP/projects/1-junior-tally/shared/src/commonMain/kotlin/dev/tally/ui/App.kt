@@ -19,7 +19,7 @@ import kotlinx.serialization.modules.subclass
 @Serializable data object HabitList : NavKey
 @Serializable data class HabitDetail(val id: String) : NavKey
 
-// Android can find serializers by reflection. iOS cannot, so every screen key is listed here.
+// Every screen key is listed here. A missing one crashes when the system saves the back stack.
 private val navConfig = SavedStateConfiguration {
     serializersModule = SerializersModule {
         polymorphic(NavKey::class) {

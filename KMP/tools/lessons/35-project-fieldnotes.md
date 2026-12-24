@@ -43,13 +43,13 @@ Do these by hand, on a phone, with the app you built:
 :::quiz Which line belongs in your README and your CV?
 - "Improved sync speed by 40% with clean design" | If you did not measure it, do not write it. One question reveals it.
 - "Used Kotlin, Ktor, Room, Koin, Compose, SKIE" | A list of names does not show that you solved anything.
-* "Offline edits merge by field; 33 tests cover it" | Right. It is specific and true, and anyone can open the repository and check.
+* "Offline edits merge by field; 44 tests cover it" | Right. It is specific and true, and anyone can open the repository and check.
 :::
 
 ## Can you explain it?
 
-:::recall Why does `accept()` compare `localRevision` before it clears `dirty`?
-The user may have typed while the upload was running. If the revision moved, the server has the older text. The note stays dirty and goes out with the next sync.
+:::recall Why does `accept()` compare the note with what was sent before it clears `dirty`?
+The user may have typed while the upload was running. If the note no longer says what you sent, the server has the older text. The note stays dirty and goes out with the next sync.
 :::
 
 :::recall Why does a refresh that fails without a connection keep the tokens?

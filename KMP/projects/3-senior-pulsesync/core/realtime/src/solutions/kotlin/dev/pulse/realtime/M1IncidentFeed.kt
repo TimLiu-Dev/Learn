@@ -20,6 +20,7 @@ public class IncidentFeed(private val transport: FeedTransport) {
     public fun states(): Flow<FeedState> = flow {
         var state = FeedState()
         var failures = 0
+        var afterGap = false // did we connect because of a gap, and has nothing arrived in order since?
         emit(state)
         while (true) {
             var last = -1L
@@ -42,14 +43,17 @@ public class IncidentFeed(private val transport: FeedTransport) {
                                 if (message.seq <= last) return@collect
                                 if (message.seq != last + 1) throw MissedMessage()
                                 last = message.seq
+                                afterGap = false
                                 state = state.copy(incidents = state.incidents.upsert(message.incident))
                                 emit(state)
                             }
-                            is FeedMessage.Heartbeat -> if (message.seq > last) throw MissedMessage()
+                            is FeedMessage.Heartbeat -> if (message.seq > last) throw MissedMessage() else afterGap = false
                         }
                     }
             } catch (e: MissedMessage) {
-                reconnectNow = true
+                // At once, but only the first time. If the new list is behind as well, hurrying does not help.
+                reconnectNow = !afterGap
+                afterGap = true
             } catch (e: TimeoutCancellationException) {
                 // Silence. This is the timeout operator's own exception, not our collector being cancelled.
             }

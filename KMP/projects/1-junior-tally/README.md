@@ -25,6 +25,8 @@ A few tests pass before you start, because "do nothing" is sometimes the right a
 
 `-Psolutions` builds the whole app with the reference. Try it once at the start, to see where you are going.
 
+To run the reference on an iPhone, or from the Run button, add the line `solutions=true` to `gradle.properties`. Remove it before you go back to your own code.
+
 ## Known limits
 
 - `today` is read when the data changes. If the app stays open past midnight, the list is old until the next change. Fixing that is a good milestone 5.

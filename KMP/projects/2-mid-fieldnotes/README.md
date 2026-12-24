@@ -29,6 +29,10 @@ Your files are in `shared/src/milestones`.
 | 5 | one native SwiftUI screen | 29, 30 | you decide and explain |
 | 6 | CI, release, a real tester | 33, 34 | `ci/build.yml` is green |
 
+`-Psolutions` on any command uses the reference instead of your code.
+
+To run the reference on an iPhone, or from the Run button, add the line `solutions=true` to `gradle.properties`. Remove it before you go back to your own code.
+
 The milestones do not depend on each other's code, so you can change the order.
 
 ### Milestone 5 in more detail
@@ -49,6 +53,7 @@ Your own bridge has no reference solution here. Compare it with `3-senior-pulses
 
 ## Known limits
 
+- If two people type in the same field within the same half second, the last one to save wins.
 - Strings are in the code. Move them to resources, as in Tally.
 - Deleted notes stay on the server for ever.
 - There is no login screen, only a button.

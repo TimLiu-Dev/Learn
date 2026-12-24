@@ -16,6 +16,7 @@ fun authedClient(
 ): HttpClient = HttpClient(engine) {
     install(Auth) {
         bearer {
+            nonCancellableRefresh = true // leaving the screen must not lose the new tokens
             loadTokens { store.read()?.let { BearerTokens(it.access, it.refresh) } }
             refreshTokens {
                 val new = oldTokens?.refreshToken?.let { refresh(it) }

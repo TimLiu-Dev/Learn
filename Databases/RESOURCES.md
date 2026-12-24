@@ -10,7 +10,7 @@
   Gold-standard university course covering slotted pages, buffer pools, B+Trees, query execution, locking, and ARIES crash recovery. Use for: Phase 2 & Phase 3 engine internals.
 - [Book: *Use The Index, Luke!* — Markus Winand](https://use-the-index-luke.com/)
   Developer-focused guide to B-Tree anatomy, composite index ordering, SARGable predicates, join algorithms, and keyset vs `OFFSET` pagination. Use for: Phase 2 query optimization.
-- [Book: *Designing Data-Intensive Applications* — Martin Kleppmann](https://dataintensive.net/)
+- [Book: *Designing Data-Intensive Applications*, 2nd edition (2026) — Martin Kleppmann & Chris Riccomini](https://dataintensive.net/)
   Foundational text on storage engines (B-Tree vs LSM-Tree), replication lag, transactions/write skew, partitioning, consensus, and stream/CDC architectures. Use for: Phases 2–5 system design.
 - [Book: *Database Internals* — Alex Petrov](https://www.databass.dev/)
   Deep dive into on-disk B-Tree/LSM structures and distributed consensus (Raft/Paxos, distributed transactions). Use for: Lessons 5, 8, and 14.
@@ -22,6 +22,17 @@
   Primary specification for open lakehouse table formats (ACID snapshots, schema/partition evolution, time travel) built over Parquet. Use for: Lesson 16.
 - [Redis Official Documentation — Lua Scripting & Data Structures](https://redis.io/docs/latest/develop/interact/programmability/eval-intro/)
   Reference for atomic server-side rate limiters (`EVAL`/`EVALSHA`), Sorted Sets, Streams, and RDB/AOF durability. Use for: Lesson 15.
+
+- [PostgreSQL 19 Release Notes](https://www.postgresql.org/docs/19/release-19.html)
+  What changed in the newest major version. Use for: Lessons 8, 13 and 20, and interviews ("what is new?").
+- [PostgreSQL Exercises](https://pgexercises.com/)
+  Free SQL exercises in the browser on one small data set. Use for: extra practice after Lessons 0, 3 and 4.
+- [Google SRE Book](https://sre.google/sre-book/table-of-contents/)
+  On-call, incidents and blameless postmortems. Use for: Lesson 21.
+- [Squawk — migration linter](https://squawkhq.com/) and [pgTAP — tests in SQL](https://pgtap.org/)
+  Use for: Lesson 19 and the capstone's CI.
+- [Room 3 Release Notes](https://developer.android.com/jetpack/androidx/releases/room3)
+  The Android side of the comparison. Use for: Lesson 1.
 
 ## Wisdom (Communities)
 

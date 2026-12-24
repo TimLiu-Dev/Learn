@@ -53,8 +53,7 @@ Write down two numbers, the time after a one-line change and the CI time, and lo
 ./gradlew :shared:jvmTest --[[profile]]
 ```
 hint: The fastest target has no phone in it.
-hint: The last one writes an HTML report into `build/reports`.
-hint: A compile task is called `compileKotlin` plus the target name.
+hint: The last one writes an HTML report into `build/reports`. A compile task is called `compileKotlin` plus the target name.
 why: Compiling for iOS skips linking, which is the slow part. You learn whether the code is valid in seconds, without a framework.
 :::
 

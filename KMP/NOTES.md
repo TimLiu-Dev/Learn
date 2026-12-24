@@ -28,5 +28,5 @@
 
 - **When SKIE supports Kotlin 2.5:** raise Kotlin in all four version catalogs, together with KSP. Then run every test.
 - **When Swift export becomes stable:** rewrite lesson 29 and the Swift sheet.
-- **Every three months:** check the versions in `tools/reference/gradle.md` and the external links.
-- Until Xcode's licence was accepted, the iPhone apps could not be linked or started here. Common and iOS Kotlin code was compiled, and the Swift files were only checked for syntax. Check them first when Xcode works.
+- **Every three months:** check the versions in `tools/reference/gradle.md` and run `python3 tools/check_links.py` for the external links.
+- Until Xcode's licence was accepted, the iPhone apps could not be linked or started here. Common and iOS Kotlin code was compiled, and PulseSync's Swift was type-checked against the real framework header. The other two were checked for syntax and names. Check them first when Xcode works.

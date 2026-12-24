@@ -8,6 +8,20 @@
 
   const STORAGE_KEY = "testing_mastery_2027_progress";
   const THEME_KEY = "testing_mastery_2027_theme";
+  const DRAFT_PREFIX = "testing_mastery_2027_draft:";
+
+  function readStore(key) {
+    try { return localStorage.getItem(key); } catch (_) { return null; }
+  }
+
+  function writeStore(key, value) {
+    try {
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+    } catch (_) {
+      // Ignore storage quota / privacy mode errors
+    }
+  }
 
   function loadProgress() {
     try {
@@ -47,7 +61,7 @@
     const totalQuizzes = document.querySelectorAll(".quiz-card").length;
     const passedLabs = Object.values(data.labsPassed || {}).filter(Boolean).length;
     const passedQuizzes = Object.values(data.quizPassed || {}).filter(Boolean).length;
-    const totalItems = totalLabs + totalQuizzes + (data.completed ? 0 : 0);
+    const totalItems = totalLabs + totalQuizzes;
 
     const done = passedLabs + passedQuizzes;
     const pct = totalItems > 0 ? Math.round((done / totalItems) * 100) : 0;
@@ -73,7 +87,7 @@
      Theme Switcher
      ------------------------------------------------------------------------ */
   function initTheme() {
-    const saved = localStorage.getItem(THEME_KEY) || "dark";
+    const saved = readStore(THEME_KEY) || "dark";
     document.documentElement.setAttribute("data-theme", saved);
     const btn = document.getElementById("theme-toggle");
     if (btn) {
@@ -82,7 +96,7 @@
         const cur = document.documentElement.getAttribute("data-theme") || "dark";
         const next = cur === "dark" ? "light" : "dark";
         document.documentElement.setAttribute("data-theme", next);
-        localStorage.setItem(THEME_KEY, next);
+        writeStore(THEME_KEY, next);
         btn.textContent = next === "dark" ? "Light Mode" : "Dark Mode";
       });
     }
@@ -294,7 +308,10 @@
 
     const results = tests.map(function (t) {
       try {
-        t.fn();
+        const returned = t.fn();
+        if (returned && typeof returned.then === "function") {
+          return { name: t.name, passed: false, error: "This runner is synchronous: remove async and use createVirtualClock() for time." };
+        }
         return { name: t.name, passed: true, error: null };
       } catch (err) {
         return { name: t.name, passed: false, error: err.message || String(err) };
@@ -330,7 +347,10 @@
     const statusBadge = card.querySelector(".lab-status");
 
     let hintIndex = 0;
-    editor.value = cfg.starterCode;
+    const draftKey = DRAFT_PREFIX + cfg.lessonId + ":" + cfg.id;
+    const draft = readStore(draftKey);
+    editor.value = draft === null ? cfg.starterCode : draft;
+    editor.addEventListener("input", function () { writeStore(draftKey, editor.value); });
 
     // Restore passed status if previously completed
     const saved = loadProgress()[cfg.lessonId];
@@ -339,22 +359,30 @@
       statusBadge.className = "lab-status passed";
     }
 
-    // Tab indentation + Ctrl/Cmd+Enter run shortcut
+    // Tab indents; Esc then Tab leaves the editor, so keyboard users are never trapped
+    let tabLeaves = false;
     editor.addEventListener("keydown", function (e) {
-      if (e.key === "Tab") {
+      if (e.key === "Escape") {
+        tabLeaves = true;
+        return;
+      }
+      if (e.key === "Tab" && !tabLeaves && !e.shiftKey) {
         e.preventDefault();
         const start = editor.selectionStart;
         const end = editor.selectionEnd;
         editor.value = editor.value.substring(0, start) + "  " + editor.value.substring(end);
         editor.selectionStart = editor.selectionEnd = start + 2;
+        writeStore(draftKey, editor.value);
       } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         e.preventDefault();
         runBtn.click();
       }
+      if (e.key !== "Tab") tabLeaves = false;
     });
 
     resetBtn.addEventListener("click", function () {
       editor.value = cfg.starterCode;
+      writeStore(draftKey, null);
       consoleEl.classList.remove("visible");
       consoleEl.innerHTML = "";
       statusBadge.textContent = "Not Run";
@@ -473,7 +501,7 @@
 
             if (killed === cfg.mutants.length) {
               overallPassed = true;
-              lines.push(`\n<span class="log-pass">LAB PASSED! Mutation Score: ${killed}/${cfg.mutants.length} (100%). Your test suite is rock-solid.</span>`);
+              lines.push(`\n<span class="log-pass">LAB PASSED! Mutation Score: ${killed}/${cfg.mutants.length} (100%). Your tests noticed every bug.</span>`);
             } else {
               lines.push(`\n<span class="log-warn">Mutation Score: ${killed}/${cfg.mutants.length}. Kill all surviving mutants to pass this lab.</span>`);
             }
@@ -484,10 +512,18 @@
         }
       }
 
+      const isLoadedAnswer = code.trim() === cfg.solutionCode.trim();
+      if (overallPassed && isLoadedAnswer) {
+        lines.push(`\n<span class="log-warn">This is the reference answer, so it is not saved as passed. Read it, press Reset, then write it from memory.</span>`);
+      }
+
       consoleEl.innerHTML = lines.join("\n");
       consoleEl.classList.add("visible");
 
-      if (overallPassed) {
+      if (overallPassed && isLoadedAnswer) {
+        statusBadge.textContent = "Answer Works";
+        statusBadge.className = "lab-status pending";
+      } else if (overallPassed) {
         statusBadge.textContent = "PASSED";
         statusBadge.className = "lab-status passed";
         const cur = loadProgress()[cfg.lessonId] || {};
@@ -503,6 +539,16 @@
   /* ------------------------------------------------------------------------
      Multiple-Choice Quiz Engine (with right & wrong explanations for all options)
      ------------------------------------------------------------------------ */
+  function shuffleOptions(q) {
+    const correct = q.options[q.correctIndex];
+    const options = q.options.slice();
+    for (let i = options.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [options[i], options[j]] = [options[j], options[i]];
+    }
+    return Object.assign({}, q, { options: options, correctIndex: options.indexOf(correct) });
+  }
+
   function registerQuiz(cfg) {
     const container = document.getElementById(cfg.containerId);
     if (!container) return;
@@ -510,7 +556,8 @@
     const letters = ["A", "B", "C", "D", "E"];
     const curProgress = loadProgress()[cfg.lessonId] || {};
 
-    cfg.questions.forEach(function (q, qIdx) {
+    cfg.questions.forEach(function (question, qIdx) {
+      let q = shuffleOptions(question);
       const card = document.createElement("div");
       card.className = "quiz-card";
       card.id = q.id;
@@ -519,14 +566,16 @@
         ? `<pre style="background:var(--bg-code);border:1px solid var(--border);border-radius:8px;padding:0.85rem;margin:0 0 0.9rem;overflow-x:auto;"><code>${escapeHtml(q.code)}</code></pre>`
         : "";
 
-      const optionsHtml = q.options.map(function (opt, oIdx) {
-        return `
-          <button class="quiz-option" type="button" data-idx="${oIdx}">
-            <span class="opt-letter">${letters[oIdx]}</span>
-            <span>${escapeHtml(opt.text)}</span>
-          </button>
-        `;
-      }).join("");
+      const renderOptions = function () {
+        return q.options.map(function (opt, oIdx) {
+          return `
+            <button class="quiz-option" type="button" data-idx="${oIdx}">
+              <span class="opt-letter">${letters[oIdx]}</span>
+              <span>${escapeHtml(opt.text)}</span>
+            </button>
+          `;
+        }).join("");
+      };
 
       card.innerHTML = `
         <div class="quiz-header">
@@ -535,21 +584,24 @@
         </div>
         <p class="quiz-q">${escapeHtml(q.question)}</p>
         ${codeHtml}
-        <div class="quiz-options">${optionsHtml}</div>
-        <div class="quiz-feedback"></div>
+        <div class="quiz-options">${renderOptions()}</div>
+        <div class="quiz-feedback" role="status"></div>
       `;
 
-      const buttons = card.querySelectorAll(".quiz-option");
+      const optionsEl = card.querySelector(".quiz-options");
       const feedbackEl = card.querySelector(".quiz-feedback");
       const badgeEl = card.querySelector(".quiz-badge");
 
-      buttons.forEach(function (btn) {
+      function bindOptions() {
+        const buttons = optionsEl.querySelectorAll(".quiz-option");
+        buttons.forEach(function (btn) {
         btn.addEventListener("click", function () {
           const chosen = Number(btn.getAttribute("data-idx"));
           const isCorrect = chosen === q.correctIndex;
 
+          // One answer per attempt: the breakdown gives the right option away
           buttons.forEach(function (b, idx) {
-            b.classList.remove("correct", "wrong");
+            b.disabled = true;
             if (idx === q.correctIndex) b.classList.add("correct");
             else if (idx === chosen) b.classList.add("wrong");
           });
@@ -570,6 +622,7 @@
             </div>
             <p style="margin:0.45rem 0 0.6rem;font-size:0.93rem;">${escapeHtml(q.summary)}</p>
             <ul class="rationale-list">${breakdown}</ul>
+            ${isCorrect ? "" : '<button class="btn btn-sm retry-quiz-btn" type="button">Try Again (options reshuffled)</button>'}
           `;
           feedbackEl.classList.add("visible");
 
@@ -581,9 +634,19 @@
             updateLessonProgress(cfg.lessonId, { quizPassed });
           } else {
             badgeEl.textContent = "Reviewing";
+            feedbackEl.querySelector(".retry-quiz-btn").addEventListener("click", function () {
+              q = shuffleOptions(question);
+              optionsEl.innerHTML = renderOptions();
+              feedbackEl.innerHTML = "";
+              feedbackEl.classList.remove("visible");
+              bindOptions();
+              optionsEl.querySelector(".quiz-option").focus();
+            });
           }
         });
-      });
+        });
+      }
+      bindOptions();
 
       container.appendChild(card);
     });
@@ -622,7 +685,7 @@
                 <span>${escapeHtml(cfg.fileName || "testSuite.test.js")}</span>
                 <span>Cmd/Ctrl + Enter to Run</span>
               </div>
-              <textarea class="code-editor" spellcheck="false"></textarea>
+              <textarea class="code-editor" spellcheck="false" aria-label="Code editor. Press Escape, then Tab, to leave."></textarea>
             </div>
           </div>
         </div>
@@ -632,11 +695,11 @@
           <button class="btn answer-lab-btn" type="button">Show Final Answer</button>
           <button class="btn reset-lab-btn" type="button">Reset</button>
         </div>
-        <div class="console-output"></div>
+        <div class="console-output" role="status"></div>
         <div class="hint-box"></div>
         <div class="answer-box">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.5rem;">
-            <strong>Senior Reference Solution:</strong>
+            <strong>Reference Solution:</strong>
             <button class="btn btn-sm load-answer-btn" type="button">Load into Editor</button>
           </div>
           <pre style="background:var(--bg-code);padding:0.85rem;border-radius:8px;overflow-x:auto;"><code>${escapeHtml(cfg.solutionCode)}</code></pre>

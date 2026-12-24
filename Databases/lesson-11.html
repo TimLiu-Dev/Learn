@@ -63,7 +63,7 @@
         </div>
         <h1>Zero-Downtime Migrations &amp; Safe Schema Evolution</h1>
         <p class="lead">
-          More production outages are caused by &ldquo;harmless&rdquo; <code>ALTER TABLE</code> migrations than by application logic bugs.
+          A &ldquo;harmless&rdquo; <code>ALTER TABLE</code> on a busy table is a classic cause of production outages.
           Learn how PostgreSQL&rsquo;s lock queue freezes your entire API in seconds, why <code>lock_timeout</code> is non-negotiable, and how to rename or constrain 500M-row tables with zero downtime using <strong>Expand-and-Contract</strong>.
         </p>
         <div class="meta-row">
@@ -80,18 +80,19 @@
         <p>
           In Android Room, you write a <code>Migration(1, 2)</code> object that runs when the user launches the updated app. Only one binary version talks to that local SQLite file, and no web traffic hits it while <code>ALTER TABLE</code> executes.
         </p>
-        <pre><code>// Android Room: Only v2 app code runs after Migration(1, 2) finishes
+        <pre><code>// Android Room 3: Only v2 app code runs after Migration(1, 2) finishes
+// (Room 2.x: fun migrate(db: SupportSQLiteDatabase) { db.execSQL("...") })
 val MIGRATION_1_2 = object : Migration(1, 2) {
-    override fun migrate(db: SupportSQLiteDatabase) {
-        db.execSQL("ALTER TABLE users RENAME COLUMN full_name TO display_name")
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.executeSQL("ALTER TABLE users RENAME COLUMN full_name TO display_name")
     }
 }</code></pre>
 
         <div class="callout room">
           <div class="callout-title">Why <code>RENAME COLUMN</code> &amp; Direct <code>ALTER TABLE</code> Break Rolling Production Deploys</div>
           <p style="margin:0;">
-            During a rolling Kubernetes deploy, <strong>v1 pods and v2 pods run simultaneously</strong> against the exact same database for several minutes!
-            If you run <code>RENAME COLUMN full_name TO display_name</code> before deploying v2, every running v1 pod immediately crashes with <code>column "full_name" does not exist</code>.
+            During a rolling Kubernetes deploy, <strong>v1 pods and v2 pods</strong> (a <em>pod</em> is one running copy of your app server) <strong>run simultaneously</strong> against the exact same database for several minutes!
+            If you run <code>RENAME COLUMN full_name TO display_name</code> before deploying v2, every query from a running v1 pod that uses the old name fails with <code>column "full_name" does not exist</code>.
             Even worse, if your <code>ALTER TABLE</code> waits behind a single slow analytics query, PostgreSQL&rsquo;s lock queue blocks <em>all</em> incoming <code>SELECT</code> traffic behind it!
           </p>
         </div>
@@ -101,11 +102,50 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
       <section id="lock-queues" class="section-card">
         <h2><span class="badge badge-red">Outage Mechanics</span> 2. PostgreSQL Lock Queues &amp; Mandatory <code>lock_timeout</code></h2>
         <p>
-          Every query in PostgreSQL acquires a table-level lock mode. Normal <code>SELECT</code> queries take <code>ACCESS SHARE</code> (compatible with reads/writes), while <code>ALTER TABLE</code> requests <code>ACCESS EXCLUSIVE</code> (incompatible with <em>everything</em>, including <code>SELECT</code>!).
+          Every query in PostgreSQL acquires a table-level lock mode. Normal <code>SELECT</code> queries take <code>ACCESS SHARE</code> (compatible with reads/writes), while <code>ALTER TABLE</code> requests <code>ACCESS EXCLUSIVE</code> (incompatible with <em>everything</em>, including <code>SELECT</code>!) <a href="https://www.postgresql.org/docs/current/sql-altertable.html" target="_blank" rel="noopener">unless the docs list a weaker lock for that form</a>.
         </p>
         <p>
-          <strong>Here is the trap:</strong> PostgreSQL grants locks in strict FIFO queue order to prevent writer starvation. If one 30-second reporting <code>SELECT</code> holds <code>ACCESS SHARE</code>, your 2-millisecond <code>ALTER TABLE</code> waits in the queue&mdash;and <strong>every new incoming checkout <code>SELECT</code> queues behind the waiting <code>ALTER TABLE</code></strong>! Within 3 seconds, your connection pool saturates and the entire site goes down.
+          <strong>Here is the trap:</strong> a new lock request that conflicts with one already <em>waiting</em> must queue behind it (this stops the waiter from starving). If one 30-second reporting <code>SELECT</code> holds <code>ACCESS SHARE</code>, your 2-millisecond <code>ALTER TABLE</code> waits in the queue&mdash;and <strong>every new incoming checkout <code>SELECT</code> queues behind the waiting <code>ALTER TABLE</code></strong>! Within seconds, a busy connection pool fills up with blocked queries and the site goes down.
         </p>
+
+        <div class="data-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Statement</th>
+                <th>Table Lock</th>
+                <th>Blocks Reads?</th>
+                <th>Blocks Writes?</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>ADD COLUMN</code>, <code>DROP COLUMN</code>, <code>RENAME</code>, <code>ALTER TYPE</code>, <code>SET NOT NULL</code>, <code>ADD CHECK</code> (even <code>NOT VALID</code>)</td>
+                <td><code>ACCESS EXCLUSIVE</code></td>
+                <td>Yes</td>
+                <td>Yes</td>
+              </tr>
+              <tr>
+                <td><code>ADD FOREIGN KEY</code> (locks <em>both</em> tables)</td>
+                <td><code>SHARE ROW EXCLUSIVE</code></td>
+                <td>No</td>
+                <td>Yes</td>
+              </tr>
+              <tr>
+                <td>Plain <code>CREATE INDEX</code></td>
+                <td><code>SHARE</code></td>
+                <td>No</td>
+                <td>Yes</td>
+              </tr>
+              <tr>
+                <td><code>VALIDATE CONSTRAINT</code>, <code>CREATE INDEX CONCURRENTLY</code>, <code>ATTACH PARTITION</code> (parent table)</td>
+                <td><code>SHARE UPDATE EXCLUSIVE</code></td>
+                <td>No</td>
+                <td>No</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
 
         <div class="code-demo" data-demo-id="demo-lock-queue">
           <div class="code-demo-header">
@@ -131,7 +171,7 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
               (4, 1004, 'API Checkout INSERT /orders',  'ROW EXCLUSIVE',     'WAITING', 1002),
               (5, 1005, 'API Login SELECT /orders',     'ACCESS SHARE',      'WAITING', 1002);
           </script>
-          <textarea class="sql-editor" spellcheck="false">-- Inspect the FIFO lock queue disaster when ALTER TABLE runs WITHOUT lock_timeout:
+          <textarea class="sql-editor" spellcheck="false">-- Inspect the lock queue disaster when ALTER TABLE runs WITHOUT lock_timeout:
 SELECT
   arrival_seq,
   pid,
@@ -153,6 +193,8 @@ ORDER BY arrival_seq;</textarea>
 SET lock_timeout = '2s';
 -- For short metadata DDL, keep statement_timeout tight; for CREATE INDEX CONCURRENTLY or VALIDATE CONSTRAINT,
 -- set statement_timeout = '0' so long online scans aren't killed mid-build!
+-- For CREATE INDEX CONCURRENTLY also set lock_timeout = '0': its waits for old transactions count as lock waits,
+-- and a timeout there leaves an INVALID index behind.
 SET statement_timeout = '5s';
 
 -- If a slow BI query blocks ALTER TABLE for >2s, Postgres aborts ONLY the migration,
@@ -168,16 +210,16 @@ ALTER TABLE orders ADD COLUMN coupon_code TEXT;</code></pre>
           <div class="mini-card">
             <h4>Index Builds Without Blocking Writes</h4>
             <p style="font-size:0.88rem;color:var(--text-muted);margin:0;">
-              Standard <code>CREATE INDEX</code> takes a <code>SHARE</code> lock (blocks all <code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code> for minutes). Always use <code>CREATE INDEX CONCURRENTLY</code> in production! Note: it cannot run inside an explicit <code>BEGIN ... COMMIT</code> transaction, and if it fails you must check <code>pg_index.indisvalid</code> and <code>DROP INDEX CONCURRENTLY</code> before retrying.
+              Standard <code>CREATE INDEX</code> takes a <code>SHARE</code> lock (blocks all <code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code> until the build ends, often minutes on a big table). Use <code>CREATE INDEX CONCURRENTLY</code> on live tables. Note: it cannot run inside an explicit <code>BEGIN ... COMMIT</code> transaction, and if it fails you must check <code>pg_index.indisvalid</code> and <code>DROP INDEX CONCURRENTLY</code> before retrying.
             </p>
           </div>
           <div class="mini-card">
-            <h4>2-Step <code>NOT NULL</code> / <code>CHECK</code> Without Full Lock</h4>
+            <h4>Safe <code>NOT NULL</code> / <code>CHECK</code> Without a Long Lock</h4>
             <p style="font-size:0.88rem;color:var(--text-muted);margin:0;">
               Naive <code>SET NOT NULL</code> scans the whole table under <code>ACCESS EXCLUSIVE</code>. Instead:
-              (1) <code>ADD CONSTRAINT ... CHECK (col IS NOT NULL) NOT VALID;</code> (instant metadata lock, enforces on new writes);
+              (1) <code>ADD CONSTRAINT ... CHECK (col IS NOT NULL) NOT VALID;</code> (<code>ACCESS EXCLUSIVE</code>, but only for a moment because no rows are scanned; enforces on new writes);
               (2) <code>VALIDATE CONSTRAINT ...;</code> (uses <code>SHARE UPDATE EXCLUSIVE</code>&mdash;does NOT block reads or writes!);
-              (3) <code>ALTER COLUMN col SET NOT NULL;</code> (instant in PG 12+ because validated <code>CHECK</code> proves zero nulls!).
+              (3) <code>ALTER COLUMN col SET NOT NULL;</code> (<code>ACCESS EXCLUSIVE</code> again, but PG 12+ <a href="https://www.postgresql.org/docs/current/sql-altertable.html#SQL-ALTERTABLE-DESC-SET-DROP-NOT-NULL" target="_blank" rel="noopener">skips the scan</a> because the validated <code>CHECK</code> proves there are no nulls).
             </p>
           </div>
         </div>
@@ -195,12 +237,13 @@ ALTER TABLE users ALTER COLUMN email SET NOT NULL;
 ALTER TABLE users DROP CONSTRAINT users_email_nn;
 
 -- Non-blocking index build (MUST run outside BEGIN...COMMIT):
+SET lock_timeout = '0'; SET statement_timeout = '0';
 CREATE INDEX CONCURRENTLY idx_users_created_at ON users (created_at);</code></pre>
 
         <div class="callout postgres">
           <div class="callout-title">Good News Since PostgreSQL 11: <code>ADD COLUMN ... DEFAULT</code> &amp; PG 18 <code>NOT NULL NOT VALID</code></div>
           <p style="margin:0;">
-            Since <strong>PostgreSQL 11+</strong>, adding a column with a <em>non-volatile constant</em> <code>DEFAULT</code> (like <code>'active'</code>, <code>0</code>, or <code>false</code>) is an instant metadata-only operation (though you still need <code>lock_timeout</code> to enter the lock queue safely, while volatile defaults like <code>DEFAULT random()</code> still rewrite the table!). In <strong>PostgreSQL 18+</strong>, you can even run <code>ALTER TABLE ... ADD CONSTRAINT ... NOT NULL ... NOT VALID</code> directly without the temporary <code>CHECK</code> workaround. Also remember: in SQLite/Room, many schema changes require SQLite&rsquo;s 12-step table rebuild (create new table &rarr; copy &rarr; drop old &rarr; rename).
+            Since <strong>PostgreSQL 11+</strong>, adding a column with a <em>non-volatile</em> <code>DEFAULT</code> (a constant like <code>'active'</code>, <code>0</code>, or <code>false</code>, or <code>now()</code>, which is evaluated once) is a metadata-only operation, with no table rewrite (though you still need <code>lock_timeout</code> to enter the lock queue safely, while volatile defaults like <code>DEFAULT random()</code> still rewrite the table!). In <strong>PostgreSQL 18+</strong>, you no longer need the temporary <code>CHECK</code>: run <code>ALTER TABLE users ADD CONSTRAINT users_email_nn NOT NULL email NOT VALID;</code> and then <code>VALIDATE CONSTRAINT users_email_nn;</code>. Also remember: in SQLite/Room, many schema changes (such as changing a column type or adding a foreign key to an existing column) need SQLite&rsquo;s <a href="https://www.sqlite.org/lang_altertable.html#otheralter" target="_blank" rel="noopener">12-step table rebuild</a> (create new table &rarr; copy &rarr; drop old &rarr; rename). SQLite 3.53 (April 2026) can add <code>NOT NULL</code> and <code>CHECK</code> in place, but the 3.45 engine in this page and most Android devices cannot.
           </p>
         </div>
 
@@ -208,8 +251,8 @@ CREATE INDEX CONCURRENTLY idx_users_created_at ON users (created_at);</code></pr
           <div class="callout-title">Three More Zero-Downtime Hazards: <code>INT &rarr; BIGINT</code>, FKs, and <code>DROP COLUMN</code></div>
           <ul style="margin:0.35rem 0 0;padding-left:1.25rem;">
             <li><strong>Changing <code>INT</code> to <code>BIGINT</code> PK:</strong> Direct <code>ALTER COLUMN TYPE BIGINT</code> rewrites the entire table under <code>ACCESS EXCLUSIVE</code>! Instead, use Expand-and-Contract (shadow <code>id_v2 BIGINT</code> column + backfill + swap or logical replication cutover).</li>
-            <li><strong>Safe Foreign Keys:</strong> Use <code>ALTER TABLE orders ADD CONSTRAINT fk_cust FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID;</code> followed by <code>VALIDATE CONSTRAINT fk_cust;</code>.</li>
-            <li><strong><code>DROP COLUMN</code> &amp; <code>SELECT *</code>:</strong> Never run <code>DROP COLUMN</code> until zero running app pods use <code>SELECT *</code> or ORM entities mapping the old column; lint every PR with CI tools like <code>squawk</code>.</li>
+            <li><strong>Safe Foreign Keys:</strong> Use <code>ALTER TABLE orders ADD CONSTRAINT fk_cust FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID;</code> followed by <code>ALTER TABLE orders VALIDATE CONSTRAINT fk_cust;</code>. Adding the key takes <code>SHARE ROW EXCLUSIVE</code> on <em>both</em> tables (writes wait, reads continue), so <code>lock_timeout</code> still matters. PostgreSQL does not index <code>customer_id</code> for you.</li>
+            <li><strong><code>DROP COLUMN</code> &amp; <code>SELECT *</code>:</strong> Never run <code>DROP COLUMN</code> until no running app pod uses <code>SELECT *</code> or an ORM entity that maps the old column. The drop itself is quick, but disk space comes back only as rows are rewritten. Check migrations in every PR with a linter such as <a href="https://squawkhq.com/docs/rules" target="_blank" rel="noopener"><code>squawk</code></a>.</li>
           </ul>
         </div>
       </section>
@@ -218,10 +261,10 @@ CREATE INDEX CONCURRENTLY idx_users_created_at ON users (created_at);</code></pr
       <section id="expand-contract" class="section-card">
         <h2><span class="badge badge-green">Zero-Downtime Pattern</span> 4. Expand-and-Contract &amp; Batched Backfills</h2>
         <p>
-          Suppose you need to rename <code>full_name</code> &rarr; <code>display_name</code> (or split a column, or change a type) while <strong>v1 and v2 app servers coexist</strong>. You split the change into 4 safe deployments:
+          Suppose you need to rename <code>full_name</code> &rarr; <code>display_name</code> (or split a column, or change a type) while <strong>v1 and v2 app servers coexist</strong>. You split the change into 4 phases:
         </p>
         <div class="exec-pipeline">
-          <div class="exec-step"><div class="step-num">PHASE 1</div><div class="step-kw">EXPAND</div><div class="step-desc">Add nullable <code>display_name</code> + dual-write trigger</div></div>
+          <div class="exec-step"><div class="step-num">PHASE 1</div><div class="step-kw">EXPAND</div><div class="step-desc">Add nullable <code>display_name</code> + dual-write trigger (every write fills both columns)</div></div>
           <span class="exec-arrow">&rarr;</span>
           <div class="exec-step"><div class="step-num">PHASE 2</div><div class="step-kw">BACKFILL</div><div class="step-desc">Chunked keyset updates of historical rows</div></div>
           <span class="exec-arrow">&rarr;</span>
@@ -272,9 +315,16 @@ SELECT id, full_name, display_name FROM users ORDER BY id;</textarea>
           <div class="output-pane hidden"></div>
         </div>
 
+        <div class="callout trap">
+          <div class="callout-title">The Demo Syncs One Way Only. A Real Rollout Usually Needs Both Ways.</div>
+          <p style="margin:0;">
+            These triggers copy v1 writes into <code>display_name</code>. They do nothing for the other direction: while v1 pods still read <code>full_name</code>, a v2 write must also fill <code>full_name</code>. Here a v2 <code>INSERT</code> without <code>full_name</code> would even fail, because that column is <code>NOT NULL</code>. So v2 code (or a second trigger) writes both columns until v1 is gone. This also keeps a rollback to v1 safe.
+          </p>
+        </div>
+
         <h3>Why Bounded Batched Backfills Beat One Giant <code>UPDATE</code></h3>
         <p>
-          Running <code>UPDATE orders SET new_col = old_col;</code> on 100 million rows holds row locks for minutes, creates 100 million dead tuples (bloat!), saturates WAL replication bandwidth, and can stall autovacuum. Always backfill in bounded chunks (1,000&ndash;10,000 rows per transaction with short pauses): either via a <strong>keyset cursor loop</strong> (<code>WHERE id &gt; :last_id AND id &lt;= :last_id + 5000</code>, which never re-scans skipped rows!) or a partial-indexed <code>NULL</code> queue. Note also: in PostgreSQL, write dual-write triggers as <code>BEFORE INSERT OR UPDATE</code> mutating <code>NEW.col := ...</code> in-memory to avoid double MVCC row versions (in SQLite, <code>AFTER</code> triggers are used below because SQLite doesn&rsquo;t support mutating <code>NEW.*</code> in <code>BEFORE</code> triggers).
+          Running <code>UPDATE orders SET new_col = old_col;</code> on 100 million rows holds row locks until it commits (minutes or longer), creates 100 million dead tuples (old row versions = bloat), and produces a burst of WAL (the write-ahead log that replicas replay), so replicas fall behind. Autovacuum cannot remove those dead tuples until the transaction ends. Always backfill in bounded chunks (1,000&ndash;10,000 rows per transaction with short pauses): either via a <strong>keyset cursor loop</strong> (<code>WHERE id &gt; :last_id AND id &lt;= :last_id + 5000</code>, so each batch starts where the last one ended) or a queue of remaining <code>NULL</code> rows, helped by a partial index on them. Note also: in PostgreSQL, write dual-write triggers as <code>BEFORE INSERT OR UPDATE</code> mutating <code>NEW.col := ...</code> in-memory to avoid double MVCC row versions (the demos here use <code>AFTER</code> triggers because SQLite doesn&rsquo;t support mutating <code>NEW.*</code> in <code>BEFORE</code> triggers).
         </p>
 
         <div class="code-demo" data-demo-id="demo-batched-backfill">
@@ -411,12 +461,23 @@ ORDER BY id;</textarea>
       <section id="cheatsheet" class="section-card">
         <h2><span class="badge badge-blue">Summary</span> 8. Lesson 11 Senior Engineering Checklist</h2>
         <ul>
-          <li>ALWAYS run DDL migrations with <code>SET lock_timeout = '2s'</code> + retry loop so a slow reader never causes an API-wide lock queue outage.</li>
-          <li>Always use <code>CREATE INDEX CONCURRENTLY</code> in production (outside a transaction block) and verify <code>indisvalid = true</code>.</li>
-          <li>Use the 2-step <code>ADD CONSTRAINT ... CHECK (...) NOT VALID</code> &rarr; <code>VALIDATE CONSTRAINT</code> pattern before <code>SET NOT NULL</code>.</li>
+          <li>Run DDL migrations with <code>SET lock_timeout = '2s'</code> + retry loop so one slow reader cannot turn into an API-wide lock queue outage.</li>
+          <li>Use <code>CREATE INDEX CONCURRENTLY</code> on live tables (outside a transaction block, with <code>lock_timeout</code> and <code>statement_timeout</code> off) and verify <code>indisvalid = true</code>.</li>
+          <li>Use the <code>ADD CONSTRAINT ... CHECK (...) NOT VALID</code> &rarr; <code>VALIDATE CONSTRAINT</code> pattern before <code>SET NOT NULL</code> (PG 18+ can add <code>NOT NULL ... NOT VALID</code> directly).</li>
           <li>Use Expand-and-Contract (4 phases: Expand + dual-write &rarr; Batched backfill &rarr; Switch reads &rarr; Contract) whenever v1 and v2 app servers overlap.</li>
           <li>Chunk historical backfills in bounded keyset batches instead of updating millions of rows in one transaction.</li>
         </ul>
+        <div class="callout senior">
+          <div class="callout-title">Primary Source &amp; Follow-Up Questions</div>
+          <p style="margin:0;">
+            <strong>Primary Source:</strong> <a href="https://www.postgresql.org/docs/current/sql-altertable.html" target="_blank" rel="noopener">PostgreSQL Docs &mdash; ALTER TABLE</a> (lock level of each form, and the Notes on <code>NOT VALID</code>), <a href="https://www.postgresql.org/docs/current/explicit-locking.html" target="_blank" rel="noopener">Explicit Locking</a> (which locks conflict) &amp; <a href="https://martinfowler.com/bliki/ParallelChange.html" target="_blank" rel="noopener">Parallel Change (Expand and Contract)</a>.
+            <strong>Ask your AI teacher</strong> about any lock level or rollout step that is still unclear.
+          </p>
+        </div>
+        <div class="callout postgres">
+          <div class="callout-title">Now Do It for Real</div>
+          <p style="margin:0;"><a href="practice/index.html#p5">Practice 5</a>: migrate a table while traffic is running, on a PostgreSQL server on your own machine. Do it before the next lesson.</p>
+        </div>
         <div style="margin-top:1.25rem;display:flex;gap:0.75rem;flex-wrap:wrap;">
           <a class="btn" href="lesson-10.html">&larr; Lesson 10</a>
           <a class="btn" href="master-plan.html">Master Plan</a>
@@ -474,7 +535,7 @@ UPDATE customers
 SET display_name = full_name
 WHERE display_name IS NULL;`,
         solutionExplanationHtml: `
-          <p>These two triggers keep v1 writers synchronized with <code>display_name</code> in real time, while the backfill repairs rows created prior to the trigger deployment. Remember to also guard v2 writes if v2 updates <code>display_name</code> directly!</p>
+          <p>These two triggers keep v1 writers synchronized with <code>display_name</code> in real time, while the backfill repairs rows created prior to the trigger deployment. They sync in one direction only: v2 code must still write <code>full_name</code> too while v1 pods read it.</p>
         `,
         verify: function (SQL, userSql, setupSql) {
           const checks = [];
@@ -591,14 +652,13 @@ FROM orders_legacy;`,
             checks.push({ label: "Table 'orders_strict' exists", passed: exists });
             if (!exists) return { passed: false, checks };
 
-            const isStrict = /\bSTRICT\b/i.test(ddlRes[0].values[0][0]);
+            const strictRes = db.exec("SELECT strict FROM pragma_table_list WHERE name = 'orders_strict';");
+            const isStrict = strictRes.length > 0 && strictRes[0].values[0][0] === 1;
             checks.push({ label: "STRICT mode enabled", passed: isStrict });
 
-            const rows = db.exec("SELECT id, currency FROM orders_strict ORDER BY id;")[0].values;
-            const expected = [[1, "USD"], [2, "USD"], [3, "EUR"], [4, "GBP"]];
-            const rowsOk =
-              rows.length === 4 &&
-              expected.every((r, i) => r[0] === rows[i][0] && r[1] === rows[i][1]);
+            const rows = db.exec("SELECT id, customer_email, total_cents, currency FROM orders_strict ORDER BY id;")[0]?.values || [];
+            const expected = [[1, "a@shop.io", 2500, "USD"], [2, "b@shop.io", 4900, "USD"], [3, "c@shop.io", 1500, "EUR"], [4, "d@shop.io", 8000, "GBP"]];
+            const rowsOk = JSON.stringify(rows) === JSON.stringify(expected);
             checks.push({
               label: "All 4 live orders preserved and normalized (NULL->USD, 'eur'->'EUR')",
               passed: rowsOk,
@@ -612,6 +672,14 @@ FROM orders_legacy;`,
               badRejected = true;
             }
             checks.push({ label: "Negative test: rejects NULL currency going forward", passed: badRejected });
+
+            let badEmailRejected = false;
+            try {
+              db.run("INSERT INTO orders_strict (id, customer_email, total_cents, currency) VALUES (98, NULL, 100, 'USD');");
+            } catch (_) {
+              badEmailRejected = true;
+            }
+            checks.push({ label: "Negative test: rejects NULL customer_email", passed: badEmailRejected });
 
             let badCurRejected = false;
             try {
@@ -769,7 +837,7 @@ WHERE id IN (
   END AS ready_to_contract
 FROM accounts_migration;`,
         solutionExplanationHtml: `
-          <p>Automating this readiness gate in CI/CD before Phase 4 prevents dropping an old column while unbackfilled rows or broken dual-writes still exist.</p>
+          <p>Running this readiness gate against production before Phase 4 helps prevent dropping an old column while unbackfilled rows or broken dual-writes still exist.</p>
         `,
         verify: function (SQL, userSql, setupSql) {
           const checks = [];
@@ -815,6 +883,22 @@ FROM accounts_migration;`,
               detail: `Clean state result: ${JSON.stringify(cleanRow)}`
             });
 
+            // Only one of the two problems left: the gate must still say "not ready"
+            [
+              ["only a NULL is left", "UPDATE accounts_migration SET plan_code = NULL WHERE id = 1;", [5, 1, 0, 0]],
+              ["only a mismatch is left", "UPDATE accounts_migration SET plan_code = 'free' WHERE id = 1;", [5, 0, 1, 0]]
+            ].forEach(([name, sql, want]) => {
+              dbClean.run("UPDATE accounts_migration SET plan_code = legacy_tier;");
+              dbClean.run(sql);
+              const r = dbClean.exec(userSql);
+              const got = r[r.length - 1].values[0];
+              checks.push({
+                label: `Stays at 0 when ${name}`,
+                passed: JSON.stringify(got) === JSON.stringify(want),
+                detail: `Got: ${JSON.stringify(got)}`
+              });
+            });
+
             return { passed: checks.every((c) => c.passed), checks };
           } catch (err) {
             checks.push({ label: "Query executes cleanly", passed: false, detail: err.message });
@@ -840,7 +924,7 @@ FROM accounts_migration;`,
           {
             labelHtml: "New API <code>SELECT</code> queries jump ahead of the waiting <code>ALTER TABLE</code> and run normally.",
             correct: false,
-            whyHtml: "PostgreSQL grants locks in strict FIFO queue order. New <code>SELECT</code>s cannot jump ahead of a waiting <code>ACCESS EXCLUSIVE</code> request!"
+            whyHtml: "A new request that conflicts with an earlier waiter queues behind it. Every <code>SELECT</code> conflicts with <code>ACCESS EXCLUSIVE</code>, so it cannot jump ahead."
           },
           {
             labelHtml: "PostgreSQL automatically terminates the long analytics query so the quick DDL can proceed.",
@@ -850,7 +934,7 @@ FROM accounts_migration;`,
           {
             labelHtml: "<code>ALTER TABLE</code> automatically downgrades its lock mode to run online with <code>CONCURRENTLY</code>.",
             correct: false,
-            whyHtml: "<code>ALTER TABLE</code> never downgrades its lock mode automatically."
+            whyHtml: "The lock level is fixed by the form of <code>ALTER TABLE</code> you run. <code>ADD COLUMN</code> has no <code>CONCURRENTLY</code> option."
           }
         ]
       },
@@ -867,24 +951,24 @@ FROM accounts_migration;`,
           {
             labelHtml: "It builds roughly twice as fast as a standard blocking <code>CREATE INDEX</code>.",
             correct: false,
-            whyHtml: "Because it makes two table passes and waits for active transactions, <code>CONCURRENTLY</code> actually takes longer and uses more total I/O&mdash;in exchange for zero write downtime."
+            whyHtml: "Because it makes two table passes and waits for active transactions, <code>CONCURRENTLY</code> actually takes longer and uses more total I/O&mdash;in exchange for not blocking writes."
           },
           {
             labelHtml: "It acquires an <code>ACCESS EXCLUSIVE</code> lock during its final catalog swap.",
             correct: false,
-            whyHtml: "<code>CONCURRENTLY</code> only needs <code>SHARE UPDATE EXCLUSIVE</code>, never <code>ACCESS EXCLUSIVE</code>."
+            whyHtml: "<code>CREATE INDEX CONCURRENTLY</code> takes <code>SHARE UPDATE EXCLUSIVE</code> on the table, which allows reads and writes the whole time."
           },
           {
             labelHtml: "It avoids blocking writes, though failures can leave an <code>INVALID</code> index behind.",
             correct: true,
-            whyHtml: "<code>CONCURRENTLY</code> performs two table scans with <code>SHARE UPDATE EXCLUSIVE</code> so normal writes keep flowing. If a unique violation or timeout aborts phase 2, Postgres leaves an unusable <code>indisvalid = false</code> index that you should drop with <code>DROP INDEX CONCURRENTLY</code>."
+            whyHtml: "<code>CONCURRENTLY</code> performs two table scans with <code>SHARE UPDATE EXCLUSIVE</code> so normal writes keep flowing. If a unique violation, deadlock, or timeout stops the build, Postgres leaves an unusable <code>indisvalid = false</code> index that you should drop with <code>DROP INDEX CONCURRENTLY</code>."
           }
         ]
       },
 
       "quiz-3": {
         tag: "Safe NOT NULL Pattern",
-        questionHtml: "You need to add <code>NOT NULL</code> to an existing nullable column <code>email</code> on a 300-million-row PostgreSQL 17 table without blocking writes during the table scan. Which sequence is best?",
+        questionHtml: "You need to add <code>NOT NULL</code> to an existing nullable column <code>email</code> on a 300-million-row PostgreSQL 18 table without blocking writes during the table scan. Which sequence is best?",
         options: [
           {
             labelHtml: "Run <code>ALTER TABLE users ALTER COLUMN email SET NOT NULL</code> with <code>lock_timeout = '2s'</code>.",
@@ -894,12 +978,12 @@ FROM accounts_migration;`,
           {
             labelHtml: "Add <code>CHECK (email IS NOT NULL) NOT VALID</code>, run <code>VALIDATE CONSTRAINT</code>, then <code>SET NOT NULL</code>.",
             correct: true,
-            whyHtml: "<code>NOT VALID</code> enforces the rule for new writes instantly; <code>VALIDATE CONSTRAINT</code> scans existing rows under <code>SHARE UPDATE EXCLUSIVE</code> (reads &amp; writes stay online!); and in PG 12+, <code>SET NOT NULL</code> sees the validated constraint and completes instantly without rescanning!"
+            whyHtml: "<code>NOT VALID</code> enforces the rule for new writes instantly; <code>VALIDATE CONSTRAINT</code> scans existing rows under <code>SHARE UPDATE EXCLUSIVE</code> (reads &amp; writes stay online!); and in PG 12+, <code>SET NOT NULL</code> sees the validated constraint and skips the scan. (On PG 18+ you can also add the <code>NOT NULL</code> constraint itself as <code>NOT VALID</code> and validate it.)"
           },
           {
             labelHtml: "Create a new table, copy all 300 million rows inside one transaction, and swap names.",
             correct: false,
-            whyHtml: "Rebuilding a 300M-row table causes massive downtime and breaks foreign keys."
+            whyHtml: "Writes made during the copy are lost unless you block them, and foreign keys, indexes, and grants must all be recreated."
           },
           {
             labelHtml: "Disable autovacuum on the table and run <code>VACUUM FULL</code> before setting <code>NOT NULL</code>.",
@@ -921,7 +1005,7 @@ FROM accounts_migration;`,
           {
             labelHtml: "Before deploying v2 pods so missing column errors surface during rollout.",
             correct: false,
-            whyHtml: "Dropping <code>full_name</code> before v2 rolls out breaks 100% of live v1 traffic."
+            whyHtml: "Dropping <code>full_name</code> before v2 rolls out breaks every live v1 query that uses the column."
           },
           {
             labelHtml: "Only after all v1 pods terminate, backfills finish, and nothing references <code>full_name</code>.",
@@ -938,7 +1022,7 @@ FROM accounts_migration;`,
 
       "quiz-5": {
         tag: "PG 11+ ADD COLUMN DEFAULT",
-        questionHtml: "In PostgreSQL 17, which <code>ADD COLUMN</code> statement still forces a full-table rewrite under <code>ACCESS EXCLUSIVE</code>?",
+        questionHtml: "In PostgreSQL 18, which <code>ADD COLUMN</code> statement still forces a full-table rewrite under <code>ACCESS EXCLUSIVE</code>?",
         options: [
           {
             labelHtml: "<code>ALTER TABLE orders ADD COLUMN token UUID NOT NULL DEFAULT gen_random_uuid();</code>",
@@ -948,12 +1032,12 @@ FROM accounts_migration;`,
           {
             labelHtml: "<code>ALTER TABLE orders ADD COLUMN is_vip BOOLEAN NOT NULL DEFAULT false;</code>",
             correct: false,
-            whyHtml: "Since PostgreSQL 11, constant/non-volatile defaults like <code>false</code>, <code>0</code>, or <code>'pending'</code> are stored in <code>pg_attribute.attmissingval</code> instantaneously with zero table rewrite."
+            whyHtml: "Since PostgreSQL 11, constant/non-volatile defaults like <code>false</code>, <code>0</code>, or <code>'pending'</code> are stored once in the catalog (<code>pg_attribute.attmissingval</code>) with no table rewrite."
           },
           {
             labelHtml: "<code>ALTER TABLE orders ADD COLUMN retries INT NOT NULL DEFAULT 0;</code>",
             correct: false,
-            whyHtml: "<code>0</code> is a constant immutable default, so PG 11+ adds it instantaneously without rewriting heap pages."
+            whyHtml: "<code>0</code> is a constant immutable default, so PG 11+ adds it without rewriting the table."
           },
           {
             labelHtml: "<code>ALTER TABLE orders ADD COLUMN status TEXT NOT NULL DEFAULT 'pending';</code>",

@@ -25,10 +25,10 @@ Each note stores a few facts besides its text:
 | `dirty` | Does the server lack something? |
 | `version` | Which server version did my edit start from? |
 | `baseJson` | What did the note look like then? |
-| `localRevision` | Did the user type again while I was uploading? |
+| `sentJson` | What did I send without getting an answer yet? |
 | `deleted` | Must the server still be told about a delete? |
 
-A delete is only marked. If you removed the row, nobody would remember to tell the server, and the note would come back with the next pull.
+A delete is only marked. If you removed the row, nobody would remember to tell the server, and the note would come back with the next pull. That is true even for a brand new note: its first upload may be on the way right now.
 
 ## Conflicts
 
@@ -45,9 +45,17 @@ Only one side changed each field, so both edits survive. If both changed the sam
 
 ## The upload race
 
-The phone sends "First". While it waits, the user types "Second". The server says OK. If you now clear `dirty`, "Second" is never sent. Compare `localRevision` before clearing it:
+The phone sends "First". While it waits, the user types "Second". The server says OK. If you now clear `dirty`, "Second" is never sent. So compare the note with **what you sent** before clearing it:
 
 :::file 2-mid-fieldnotes/shared/src/solutions/kotlin/dev/fieldnotes/sync/M3SyncEngine.kt | private suspend fun accept | }
+
+## The lost answer
+
+The phone sends "One". The server saves it, but the train enters a tunnel and the answer never arrives. The user goes on to "One two". If you now send that, the server says 409, and the app reports a conflict with "someone else". That someone is you.
+
+So store each change **before** you send it. If no answer came, send exactly the same change again first. If the server's note equals what you sent, it had arrived the first time. Only then send the newer text.
+
+:::file 2-mid-fieldnotes/shared/src/solutions/kotlin/dev/fieldnotes/sync/M3SyncEngine.kt | private suspend fun nextChange | }
 
 :::drill Write the three-way merge. It is a small function, and it decides whether people trust your app.
 hint: Write one helper for a single field: `pick(base, local, remote)`.

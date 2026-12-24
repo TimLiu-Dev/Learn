@@ -94,7 +94,7 @@ suspend fun getFeedPage(offset: Int): List&lt;FeedItem&gt;</code></pre>
         <div class="callout room">
           <div class="callout-title">Why Local Flash Hides Both Bugs</div>
           <p style="margin:0;">
-            In Room on a phone, 200 local function calls take ~10 ms total. Over a microservice network hop (0.5&ndash;2 ms per query), 200 sequential queries add <strong>400 ms of pure network wait</strong> and saturate connection pools!
+            In Room on a phone, 200 local function calls take ~10 ms total. Over a microservice network hop (0.5&ndash;2 ms per query), 200 sequential queries add <strong>100&ndash;400 ms of pure network wait</strong> and hold a pooled connection the whole time!
             And <code>OFFSET 50000</code> doesn&rsquo;t jump to row 50,001&mdash;the engine still walks and throws away all 50,000 rows, getting linearly slower on every page.
           </p>
         </div>
@@ -107,7 +107,7 @@ suspend fun getFeedPage(offset: Int): List&lt;FeedItem&gt;</code></pre>
           In SQLite, <code>EXPLAIN QUERY PLAN</code> reveals how tables are accessed:
         </p>
         <ul>
-          <li><code>SCAN table</code>: Full table scan (reads every row).</li>
+          <li><code>SCAN table</code>: Full table scan (reads every row). <code>SCAN table USING COVERING INDEX idx</code> reads every entry of the index instead: smaller, but still everything.</li>
           <li><code>SEARCH table USING INDEX idx (...)</code>: B+Tree seek + table rowid lookup.</li>
           <li><code>SEARCH table USING COVERING INDEX idx (...)</code>: Index-Only Scan (no table lookup!).</li>
           <li><code>USE TEMP B-TREE FOR ORDER BY</code>: Index order didn&rsquo;t match <code>ORDER BY</code>, forcing an in-memory/temp sort.</li>
@@ -119,32 +119,35 @@ suspend fun getFeedPage(offset: Int): List&lt;FeedItem&gt;</code></pre>
 SELECT id, total_cents FROM orders WHERE customer_id = 42 AND status = 'paid';
 
 -- Sample Output (read bottom-up / inner-to-outer!):
-Index Scan using idx_orders_cust_status on orders  (cost=0.43..12.85 rows=8 width=12) (actual time=0.041..0.055 rows=9 loops=1)
+Index Scan using idx_orders_cust_status on orders  (cost=0.43..12.85 rows=8 width=12) (actual time=0.041..0.055 rows=9.00 loops=1)
   Index Cond: ((customer_id = 42) AND (status = 'paid'::text))
+  Index Searches: 1
   Buffers: shared hit=5 read=1
 Planning Time: 0.18 ms
-Execution Time: 0.08 ms</code></pre>
+Execution Time: 0.08 ms
+
+-- PostgreSQL 18+ format. Up to 17: rows=9, no "Index Searches", and Buffers appear only if you ask for them.</code></pre>
           <p style="margin:0.5rem 0 0;font-size:0.9rem;">
             <strong>What to check first:</strong> (1) <code>EXPLAIN</code> alone only estimates; <code>EXPLAIN ANALYZE</code> actually runs the query (wrap DML in <code>BEGIN; EXPLAIN ANALYZE ...; ROLLBACK;</code>!).
-            (2) Compare estimated <code>rows=8</code> vs <code>actual rows=9</code>&mdash;a 100&times; mismatch means stale statistics (run <code>ANALYZE table;</code>!).
+            (2) Compare estimated <code>rows=8</code> vs <code>actual rows=9.00</code>&mdash;a 100&times; mismatch often means stale statistics (run <code>ANALYZE table;</code> first). If it stays wrong, suspect columns that depend on each other (see <code>CREATE STATISTICS</code> below).
             (3) Check <code>Buffers: shared hit</code> (RAM) vs <code>read</code> (disk/OS cache) vs <code>temp read/written</code> (disk spill!).
           </p>
         </div>
 
-        <h3>The 4 Scan Types in PostgreSQL</h3>
+        <h3>The 4 Main Scan Types in PostgreSQL</h3>
         <div class="grid-2">
           <div class="mini-card">
             <h4>Seq Scan &amp; Index Scan</h4>
             <p style="font-size:0.88rem;color:var(--text-muted);margin:0;">
-              <strong>Seq Scan</strong> reads heap pages sequentially (fastest when returning &gt;15&ndash;20% of a table or tiny tables).
+              <strong>Seq Scan</strong> reads heap pages sequentially (usually fastest for tiny tables or when returning a large share of the rows, very roughly above 5&ndash;20%).
               <strong>Index Scan</strong> walks the B+Tree and fetches matching heap pages one by one.
             </p>
           </div>
           <div class="mini-card">
             <h4>Index-Only Scan &amp; Bitmap Heap Scan</h4>
             <p style="font-size:0.88rem;color:var(--text-muted);margin:0;">
-              <strong>Index-Only Scan</strong> skips the heap when all columns are in the index and Visibility Map bits are set (check <code>Heap Fetches: 0</code> in <code>EXPLAIN ANALYZE</code>&mdash;high Heap Fetches means <code>AUTOVACUUM</code> is lagging!).
-              <strong>Bitmap Heap Scan</strong> collects matching <code>ctid</code>s into a page bitmap first, sorts by physical page ID, then reads heap pages sequentially&mdash;great for medium selectivity or combining <code>AND</code>/<code>OR</code> indexes!
+              <strong>Index-Only Scan</strong> skips the heap when all columns are in the index and Visibility Map bits are set (check <code>Heap Fetches: 0</code> in <code>EXPLAIN ANALYZE</code>&mdash;high Heap Fetches usually means the table changed a lot since the last <code>VACUUM</code>).
+              <strong>Bitmap Heap Scan</strong> collects matching <code>ctid</code>s into a page bitmap first, sorts by physical page ID, then reads each heap page once, in physical order&mdash;great for medium selectivity or combining <code>AND</code>/<code>OR</code> indexes!
             </p>
           </div>
         </div>
@@ -177,7 +180,7 @@ Execution Time: 0.08 ms</code></pre>
                 <td><strong>Hash Join</strong></td>
                 <td>Build an in-memory hash table on the smaller input&rsquo;s join key, then stream the larger input probing the hash table.</td>
                 <td>Large unsorted equi-joins (<code>=</code>) where no useful index exists.</td>
-                <td>Exceeding <code>work_mem</code> spills hash batches to temp disk (<code>Batches: 16</code>, <code>temp written</code>).</td>
+                <td>Exceeding <code>work_mem</code> &times; <code>hash_mem_multiplier</code> (default 4 MB &times; 2) spills hash batches to temp disk (<code>Batches: 16</code>, <code>temp written</code>).</td>
               </tr>
               <tr>
                 <td><strong>Merge Join</strong></td>
@@ -195,7 +198,7 @@ Execution Time: 0.08 ms</code></pre>
         <h2><span class="badge badge-red">SARGability</span> 4. SARGable Predicates: Don&rsquo;t Blind Your Index</h2>
         <p>
           <strong>SARGable</strong> means <em>Search ARGument-able</em>: the predicate lets the engine seek directly into a B+Tree range.
-          Wrapping an indexed column in a function, arithmetic, or leading wildcard forces a full scan!
+          Wrapping an indexed column in a function or arithmetic, or starting a <code>LIKE</code> with a wildcard, normally forces a full scan (unless you index that exact expression, as in Lesson 6).
         </p>
         <div class="grid-2">
           <div class="mini-card">
@@ -233,19 +236,19 @@ WHERE domain = 'acme.io' -- extracted/indexed</code></pre>
             CREATE INDEX idx_events_created ON events(created_at);
             CREATE INDEX idx_events_amount ON events(amount_cents);
           </script>
-          <textarea class="sql-editor" spellcheck="false">-- 1. Non-SARGable date function -> SCAN events (ignores idx_events_created!):
+          <textarea class="sql-editor" spellcheck="false">-- 1. Non-SARGable date function -> SCAN: reads all 300 index entries, cannot seek:
 EXPLAIN QUERY PLAN
 SELECT id FROM events WHERE strftime('%Y-%m', created_at) = '2026-05';
 
--- 2. SARGable half-open range -> SEARCH events USING INDEX idx_events_created!
+-- 2. SARGable half-open range -> SEARCH: jumps straight to May in idx_events_created!
 EXPLAIN QUERY PLAN
 SELECT id FROM events WHERE created_at >= '2026-05-01' AND created_at < '2026-06-01';
 
--- 3. Non-SARGable arithmetic -> SCAN events:
+-- 3. Non-SARGable arithmetic -> SCAN again:
 EXPLAIN QUERY PLAN
 SELECT id FROM events WHERE amount_cents + 500 >= 25000;
 
--- 4. SARGable arithmetic moved to constant side -> SEARCH events USING INDEX idx_events_amount:
+-- 4. SARGable arithmetic moved to constant side -> SEARCH on idx_events_amount:
 EXPLAIN QUERY PLAN
 SELECT id FROM events WHERE amount_cents >= 24500;</textarea>
           <div class="output-pane hidden"></div>
@@ -257,7 +260,7 @@ SELECT id FROM events WHERE amount_cents >= 24500;</textarea>
         <h2><span class="badge badge-green">Production Patterns</span> 5. Keyset (Cursor) Pagination &amp; Eliminating N+1 Queries</h2>
         <p>
           Instead of <code>OFFSET 50000</code>, pass the last row&rsquo;s <strong><code>(created_at, id)</code></strong> tuple as a cursor and use a composite index <code>(created_at DESC, id DESC)</code>.
-          Keyset pagination runs in <code>O(log N)</code> at page 1 AND at page 100,000&mdash;and never skips or duplicates rows when new items arrive!
+          Keyset pagination costs one index seek plus the page itself, at page 1 AND at page 100,000. New items arriving at the top do not shift later pages, as long as the sort columns of existing rows do not change. The trade-off: you can go to the next page, but not jump to page 57. See <a href="https://use-the-index-luke.com/no-offset" target="_blank" rel="noopener">why OFFSET is slow</a>.
         </p>
 
         <div class="code-demo" data-demo-id="demo-keyset">
@@ -303,7 +306,7 @@ LIMIT 2;</textarea>
 
         <div class="code-demo" data-demo-id="demo-n-plus-1">
           <div class="code-demo-header">
-            <span class="badge badge-blue">Runnable Demo 3</span> Replacing N+1 Loops with One <code>LEFT JOIN</code> Aggregation</span>
+            <span class="code-demo-title"><span class="badge badge-blue">Runnable Demo 3</span> Replacing N+1 Loops with One <code>LEFT JOIN</code> Aggregation</span>
             <div>
               <button class="btn btn-primary btn-sm" type="button" data-action="run-demo">Run Example</button>
               <button class="btn btn-sm" type="button" data-action="reset-demo">Reset</button>
@@ -338,7 +341,7 @@ ORDER BY c.id;</textarea>
 
         <div class="code-demo" data-demo-id="demo-sort-elim">
           <div class="code-demo-header">
-            <span class="badge badge-blue">Runnable Demo 4</span> Killing <code>USE TEMP B-TREE FOR ORDER BY</code></span>
+            <span class="code-demo-title"><span class="badge badge-blue">Runnable Demo 4</span> Killing <code>USE TEMP B-TREE FOR ORDER BY</code></span>
             <div>
               <button class="btn btn-primary btn-sm" type="button" data-action="run-demo">Run Example</button>
               <button class="btn btn-sm" type="button" data-action="reset-demo">Reset</button>
@@ -353,16 +356,17 @@ ORDER BY c.id;</textarea>
               amount_cents INTEGER NOT NULL
             ) STRICT;
             INSERT INTO txns VALUES (1, 7, 'settled', '2026-05-01', 1000), (2, 7, 'settled', '2026-05-02', 2000);
-            CREATE INDEX idx_bad ON txns(merchant_id, created_at DESC);
+            CREATE INDEX idx_bad ON txns(merchant_id, status);
           </script>
-          <textarea class="sql-editor" spellcheck="false">-- idx_bad lacks 'status' between merchant_id and created_at -> triggers TEMP B-TREE sort!
+          <textarea class="sql-editor" spellcheck="false">-- idx_bad (merchant_id, status) finds the rows but lacks created_at -> triggers TEMP B-TREE sort!
 EXPLAIN QUERY PLAN
 SELECT id, created_at, amount_cents
 FROM txns
 WHERE merchant_id = 7 AND status = 'settled'
 ORDER BY created_at DESC LIMIT 10;
 
--- Add the aligned index -> kills USE TEMP B-TREE FOR ORDER BY:
+-- Add the aligned index -> kills USE TEMP B-TREE FOR ORDER BY.
+-- (An index on (merchant_id, created_at DESC) would also avoid the sort, but would read and discard non-settled rows.)
 CREATE INDEX idx_aligned ON txns(merchant_id, status, created_at DESC);
 EXPLAIN QUERY PLAN
 SELECT id, created_at, amount_cents
@@ -375,9 +379,11 @@ ORDER BY created_at DESC LIMIT 10;</textarea>
         <div class="callout postgres">
           <div class="callout-title">Reading Production <code>EXPLAIN ANALYZE</code> &amp; Bridging Room <code>@Relation</code></div>
           <ul style="margin:0.35rem 0 0;padding-left:1.25rem;">
-            <li><strong>Tree Math (<code>loops=N</code>):</strong> PostgreSQL reports <code>actual time</code> <em>per loop</em>. A child Nested Loop index scan showing <code>actual time=0.05..0.08 rows=2 loops=50000</code> actually took <code>0.08 &times; 50,000 = 4,000 ms</code>! Watch <code>Rows Removed by Filter</code> and <code>never executed</code> too.</li>
-            <li><strong>Correlated Columns &amp; Skewed Tenants:</strong> If <code>WHERE country = 'US' AND currency = 'USD'</code> misestimates rows, run <code>CREATE STATISTICS ... ON country, currency FROM orders; ANALYZE;</code>. If a prepared plan gets stuck on a bad generic plan for a huge tenant, check <code>plan_cache_mode</code>.</li>
-            <li><strong>Room <code>@Relation</code> Reality:</strong> Room avoids classic N+1 by running 2 batched <code>IN (...)</code> queries—which works locally until >999 parent IDs hit SQLite&rsquo;s bind-parameter limit! On servers, replace N+1 loops with a single <code>JOIN</code> or batched query.</li>
+            <li><strong>Tree Math (<code>loops=N</code>):</strong> PostgreSQL reports <code>actual time</code> <em>per loop</em>. A child Nested Loop index scan showing <code>actual time=0.05..0.08 rows=2.00 loops=50000</code> actually took about <code>0.08 &times; 50,000 = 4,000 ms</code>! Watch <code>Rows Removed by Filter</code> and <code>never executed</code> too.</li>
+            <li><strong>Correlated Columns &amp; Skewed Tenants:</strong> If <code>WHERE country = 'US' AND currency = 'USD'</code> misestimates rows, run <code>CREATE STATISTICS st_geo ON country, currency FROM orders; ANALYZE orders;</code>. If a prepared statement gets stuck on a bad generic plan (one plan reused for every parameter value) for a huge tenant, check <code>plan_cache_mode</code>.</li>
+            <li><strong><code>NOT IN</code> vs <code>NOT EXISTS</code>:</strong> Up to PostgreSQL 18, <code>NOT IN (SELECT ...)</code> runs as a filter with a subplan, which can be very slow on big tables. PostgreSQL 19 turns it into an anti-join (keep rows with no match), but only when both sides cannot be <code>NULL</code>. <code>NOT EXISTS</code> gets the anti-join on every version, so keep writing that.</li>
+            <li><strong>Newer <code>EXPLAIN</code> output:</strong> 18+ shows <code>Buffers</code> by default and <code>Index Searches</code> (more than 1 on an index scan can mean a skip scan or an <code>IN</code> list). 19 adds <code>EXPLAIN (ANALYZE, IO)</code> for read-ahead details. See <a href="https://www.postgresql.org/docs/current/using-explain.html" target="_blank" rel="noopener">Using EXPLAIN</a>.</li>
+            <li><strong>Room <code>@Relation</code> Reality:</strong> Room avoids classic N+1 by running a second, batched <code>IN (...)</code> query, split into chunks of 999 IDs. Your own <code>IN (:ids)</code> queries are <em>not</em> split: a very long list can exceed SQLite&rsquo;s bind-parameter limit (999 before SQLite 3.32, 32,766 since). On servers, replace N+1 loops with a single <code>JOIN</code> or batched query.</li>
           </ul>
         </div>
       </section>
@@ -452,6 +458,17 @@ GROUP BY u.id, u.name;</textarea>
           <li>Replace <code>OFFSET</code> pagination with tuple <strong>keyset pagination</strong> <code>WHERE (created_at, id) &lt; (?, ?)</code> backed by <code>(created_at DESC, id DESC)</code>.</li>
           <li>Eliminate N+1 loops using single-round-trip <code>LEFT JOIN</code> + <code>GROUP BY</code> (putting child filters in <code>ON</code>, not <code>WHERE</code>!).</li>
         </ul>
+        <div class="callout senior">
+          <div class="callout-title">Primary Source &amp; Follow-Up Questions</div>
+          <p style="margin:0;">
+            <strong>Primary Source:</strong> <a href="https://www.postgresql.org/docs/current/using-explain.html" target="_blank" rel="noopener">PostgreSQL Docs &mdash; Using EXPLAIN</a>, <a href="https://use-the-index-luke.com/sql/explain-plan/postgresql/operations" target="_blank" rel="noopener">Use The Index, Luke &mdash; PostgreSQL Plan Operations</a> &amp; <a href="https://www.sqlite.org/eqp.html" target="_blank" rel="noopener">SQLite Docs &mdash; EXPLAIN QUERY PLAN</a>.
+            <strong>Ask your AI teacher</strong> about any step or quiz option that is still unclear.
+          </p>
+        </div>
+        <div class="callout postgres">
+          <div class="callout-title">Now Do It for Real</div>
+          <p style="margin:0;"><a href="practice/index.html#p2">Practice 2</a>: fix three slow queries on a million rows, on a PostgreSQL server on your own machine. Do it before the next lesson.</p>
+        </div>
         <div style="margin-top:1.25rem;display:flex;gap:0.75rem;flex-wrap:wrap;">
           <a class="btn" href="lesson-06.html">&larr; Previous: Lesson 6</a>
           <a class="btn" href="master-plan.html">Master Plan</a>
@@ -523,14 +540,18 @@ ORDER BY id ASC;`,
               detail: last ? `Got: ${JSON.stringify(last.values)}` : "No SELECT output returned."
             });
 
-            const cleanSql = userSql.trim().replace(/;+\s*$/, "");
-            const eqp = db.exec(`EXPLAIN QUERY PLAN ${cleanSql}`);
+            const codeOnly = userSql.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, " ");
+            const lastStmt = codeOnly.split(";").map((s) => s.trim()).filter(Boolean).pop();
+            const eqp = db.exec(`EXPLAIN QUERY PLAN ${lastStmt}`);
             const plan = eqp.length ? eqp[0].values.map((r) => r[3]).join(" | ") : "";
-            const noNonSargableDate = !/\bsubstr\s*\(/i.test(userSql) && !/\bstrftime\s*\(/i.test(userSql);
-            const usesSearch = /SEARCH\s+invoices\s+USING\s+(COVERING\s+)?INDEX/i.test(plan) && !/\bSCAN\s+invoices\b/i.test(plan);
+            const bareColumns =
+              !/\b(substr|substring|strftime|date|datetime|instr)\s*\([^)]*created_at/i.test(codeOnly) &&
+              !/\bamount_cents\s*[-+*\/]/i.test(codeOnly) &&
+              !/[-+*\/]\s*(\w+\.)?amount_cents\b/i.test(codeOnly);
+            const usesSearch = /SEARCH\s+\w+\s+USING\s+(COVERING\s+)?INDEX/i.test(plan) && !/\bSCAN\s+invoices\b/i.test(plan);
             checks.push({
-              label: "Both created_at and amount_cents predicates are SARGable (no substr/strftime)",
-              passed: noNonSargableDate
+              label: "Both created_at and amount_cents stand alone (no function or arithmetic on the column)",
+              passed: bareColumns
             });
             checks.push({
               label: "EXPLAIN QUERY PLAN uses SEARCH ... USING INDEX (no SCAN)",
@@ -596,7 +617,8 @@ LIMIT 3;`,
           const db = new SQL.Database();
           try {
             db.run(setupSql);
-            const noOffset = !/\bOFFSET\b/i.test(userSql);
+            const codeOnly = userSql.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, " ");
+            const noOffset = !/\bOFFSET\b/i.test(codeOnly);
             checks.push({
               label: "Does not use OFFSET",
               passed: noOffset,
@@ -626,8 +648,8 @@ LIMIT 3;`,
               detail: `Got IDs: ${JSON.stringify(gotIds)}`
             });
 
-            const cleanSql = userSql.trim().replace(/;+\s*$/, "");
-            const eqp = db.exec(`EXPLAIN QUERY PLAN ${cleanSql}`);
+            const lastStmt = codeOnly.split(";").map((s) => s.trim()).filter(Boolean).pop();
+            const eqp = db.exec(`EXPLAIN QUERY PLAN ${lastStmt}`);
             const plan = eqp.length ? eqp[0].values.map((r) => r[3]).join(" | ") : "";
             const usesIdx = /idx_posts_cursor/i.test(plan) && !/TEMP B-TREE/i.test(plan);
             checks.push({
@@ -718,6 +740,16 @@ ORDER BY c.id ASC;`,
               detail: `Got: ${JSON.stringify(last.values)}`
             });
 
+            // Same query after one more paid order for Samir
+            db.run("INSERT INTO orders VALUES (14, 3, 'paid', 700);");
+            const again = db.exec(userSql);
+            const samir = again.length ? again[0].values[2] : null;
+            checks.push({
+              label: "Dynamic check: a new paid order for Samir changes his totals to (1, 700)",
+              passed: JSON.stringify(samir) === JSON.stringify([3, "Samir", 1, 700]),
+              detail: `Got: ${JSON.stringify(samir)}`
+            });
+
             return { passed: checks.every((c) => c.passed), checks };
           } catch (err) {
             checks.push({ label: "Query executes cleanly", passed: false, detail: err.message });
@@ -738,7 +770,7 @@ FROM transactions
 WHERE merchant_id = 7 AND status = 'settled' AND created_at &gt;= '2026-05-01'
 ORDER BY created_at DESC
 LIMIT 10;</code></pre>
-          <p>Create a single index named <code>idx_txns_tuned</code> on <code>transactions</code> so <code>EXPLAIN QUERY PLAN</code> reports <code>USING COVERING INDEX idx_txns_tuned</code> and <strong>zero <code>USE TEMP B-TREE</code></strong>.</p>
+          <p>Create a single index named <code>idx_txns_tuned</code> on <code>transactions</code> so <code>EXPLAIN QUERY PLAN</code> reports <code>USING COVERING INDEX idx_txns_tuned</code>, seeks on all three filters (<code>merchant_id=? AND status=? AND created_at&gt;?</code>), and shows <strong>zero <code>USE TEMP B-TREE</code></strong>.</p>
         `,
         setupSql: `
           CREATE TABLE transactions (
@@ -775,7 +807,7 @@ WHERE merchant_id = 7 AND status = 'settled' AND created_at >= '2026-05-01'
 ORDER BY created_at DESC
 LIMIT 10;`,
         solutionExplanationHtml: `
-          <p><code>(merchant_id, status, created_at DESC, amount_cents)</code> checks both equality filters, scans backwards/forwards in <code>created_at DESC</code> order without sorting, and covers <code>id</code> (implicit rowid), <code>created_at</code>, and <code>amount_cents</code> cleanly.</p>
+          <p><code>(merchant_id, status, created_at DESC, amount_cents)</code> checks both equality filters, reads entries in <code>created_at DESC</code> order without sorting, and covers <code>id</code> (implicit rowid), <code>created_at</code>, and <code>amount_cents</code> cleanly.</p>
         `,
         verify: function (SQL, userSql, setupSql) {
           const checks = [];
@@ -793,11 +825,17 @@ LIMIT 10;`,
             const plan = eqp.length ? eqp[0].values.map((r) => r[3]).join(" | ") : "";
             const covering = /USING\s+COVERING\s+INDEX\s+idx_txns_tuned/i.test(plan);
             const noSort = !/TEMP B-TREE/i.test(plan);
+            const seeksAll = /merchant_id=\?/i.test(plan) && /status=\?/i.test(plan) && /created_at>\?/i.test(plan);
 
             checks.push({
               label: "EXPLAIN QUERY PLAN uses USING COVERING INDEX idx_txns_tuned",
               passed: covering,
               detail: `Plan: ${plan}`
+            });
+            checks.push({
+              label: "Index seek uses both equality filters and the created_at range",
+              passed: seeksAll,
+              detail: seeksAll ? "All three filters narrow the seek." : "Put merchant_id and status before created_at."
             });
             checks.push({
               label: "No USE TEMP B-TREE FOR ORDER BY",
@@ -818,12 +856,12 @@ LIMIT 10;`,
     window.COURSE_QUIZZES = {
       "quiz-1": {
         tag: "EXPLAIN ANALYZE",
-        questionHtml: "In PostgreSQL <code>EXPLAIN (ANALYZE, BUFFERS)</code>, you see: <code>Nested Loop ... (cost=0.43..420.1 rows=12) (actual time=1.2..4820.5 rows=480000 loops=1)</code>. What happened?",
+        questionHtml: "In PostgreSQL <code>EXPLAIN (ANALYZE, BUFFERS)</code>, you see: <code>Nested Loop ... (cost=0.43..420.1 rows=12) (actual time=1.2..4820.5 rows=480000.00 loops=1)</code>. What most likely happened?",
         options: [
           {
             labelHtml: "Stale stats made the planner estimate 12 rows, picking Nested Loop over Hash Join.",
             correct: true,
-            whyHtml: "A huge gap between estimated <code>rows=12</code> and <code>actual rows=480000</code> (often after a bulk load before autovacuum/autoanalyze ran) tricks the planner into choosing a Nested Loop that fires 480k inner probes. Refreshing stats with <code>ANALYZE</code> lets it switch to a Hash Join."
+            whyHtml: "A huge gap between estimated <code>rows=12</code> and <code>actual rows=480000</code> (often after a bulk load before autovacuum/autoanalyze ran) tricks the planner into choosing a Nested Loop that then repeats its inner side far more often than planned. Refreshing stats with <code>ANALYZE</code> usually lets it switch to a Hash Join."
           },
           {
             labelHtml: "Low <code>work_mem</code> forced PostgreSQL to spill 480,000 join rows into temporary disk files.",
@@ -833,12 +871,12 @@ LIMIT 10;`,
           {
             labelHtml: "<code>Nested Loop</code> is always faster than <code>Hash Join</code> for 480,000 matching rows.",
             correct: false,
-            whyHtml: "For 480,000 rows, Hash Join or Merge Join is orders of magnitude faster than 480,000 separate Nested Loop probes."
+            whyHtml: "For this many rows, one Hash Join or Merge Join pass is usually much faster than hundreds of thousands of separate index probes."
           },
           {
             labelHtml: "Enabling <code>BUFFERS</code> added 4,820 ms of per-page timing overhead to the scan.",
             correct: false,
-            whyHtml: "<code>BUFFERS</code> adds negligible timing overhead (~microseconds); the 4.8 seconds came from 480k loop iterations."
+            whyHtml: "<code>BUFFERS</code> adds negligible timing overhead ; the 4.8 seconds came from the join work itself."
           }
         ]
       },
@@ -872,7 +910,7 @@ LIMIT 10;`,
 
       "quiz-3": {
         tag: "Join Algorithms & work_mem",
-        questionHtml: "In PostgreSQL <code>EXPLAIN (ANALYZE, BUFFERS)</code>, a <code>Hash Join</code> shows <code>Batches: 32 Memory Usage: 4096kB</code> and <code>Buffers: temp read=12400 written=12450</code>. What is the direct fix?",
+        questionHtml: "In PostgreSQL <code>EXPLAIN (ANALYZE, BUFFERS)</code>, a <code>Hash Join</code> shows <code>Batches: 32 Memory Usage: 8192kB</code> and <code>Buffers: temp read=12400 written=12450</code>. What is the direct fix?",
         options: [
           {
             labelHtml: "Run <code>VACUUM FULL</code> on both joined tables to reclaim dead tuple space.",
@@ -887,7 +925,7 @@ LIMIT 10;`,
           {
             labelHtml: "Raise <code>work_mem</code> carefully or shrink the hashed build side with filters.",
             correct: true,
-            whyHtml: "Each Hash/Sort node gets up to <code>work_mem</code> before spilling temporary files to disk. Raising <code>work_mem</code> (carefully, since complex queries can allocate multiple buffers concurrently) keeps the hash table in RAM."
+            whyHtml: "Each Sort node gets up to <code>work_mem</code> (4 MB by default) before spilling to disk; each Hash node gets <code>work_mem</code> &times; <code>hash_mem_multiplier</code> (2.0 by default), here 8 MB. Raise it carefully, for example with <code>SET LOCAL</code> for one query: one query can use several such buffers, and every connection can do the same."
           },
           {
             labelHtml: "Drop foreign key constraints on the joined tables to skip checks.",
@@ -946,7 +984,7 @@ LIMIT 10;`,
           {
             labelHtml: "New inserts shift row offsets down, duplicating Page 1 items onto Page 2.",
             correct: true,
-            whyHtml: "<code>OFFSET 20</code> counts positions at the moment Page 2 executes, not relative to the last item seen. Keyset pagination anchors strictly on <code>(created_at, id) &lt; (last_ts, last_id)</code>, guaranteeing stable, duplicate-free paging."
+            whyHtml: "<code>OFFSET 20</code> counts positions at the moment Page 2 executes, not relative to the last item seen. Keyset pagination anchors on <code>(created_at, id) &lt; (last_ts, last_id)</code>, so new posts at the top cannot shift Page 2."
           }
         ]
       },

@@ -64,7 +64,7 @@
         <h1>Partitioning, Horizontal Sharding &amp; Distributed Consensus (NewSQL)</h1>
         <p class="lead">
           Vertical scaling carries a single PostgreSQL primary surprisingly far (64+ vCPUs, 512&nbsp;GB RAM, NVMe RAID).
-          Eventually, though, you hit hard physical walls: multi-terabyte B-trees no longer fit in RAM, <code>VACUUM</code> lags behind write velocity, or a single region&rsquo;s write IOPS saturate.
+          At some size you hit physical limits: the busy parts of multi-terabyte indexes no longer fit in RAM, <code>VACUUM</code> falls behind the writes, or one machine&rsquo;s disk write rate (IOPS) is used up.
           Senior engineers know the exact ladder: <strong>partition locally first, shard only when forced, and understand the distributed consistency taxes you pay when you cross node boundaries.</strong>
         </p>
         <div class="meta-row">
@@ -106,25 +106,25 @@
                 <td><strong>Vertical Scaling</strong></td>
                 <td>1 Primary (+ Read Replicas)</td>
                 <td>CPU, RAM buffer pool, NVMe IOPS</td>
-                <td>Hardware ceiling; single-writer lock &amp; failover blast radius.</td>
+                <td>Hardware ceiling; one node takes all writes, and its failure affects everything.</td>
               </tr>
               <tr>
                 <td><strong>Declarative Partitioning</strong></td>
                 <td>1 Primary (split into child tables)</td>
-                <td>Index bloat, <code>VACUUM</code> duration, instant archival (<code>DROP</code>)</td>
+                <td>Index bloat, <code>VACUUM</code> duration, fast archival (<code>DROP</code>)</td>
                 <td>Does <strong>not</strong> add more CPU/RAM/write throughput across machines.</td>
               </tr>
               <tr>
                 <td><strong>Horizontal Sharding</strong></td>
                 <td>N Independent DB Nodes</td>
                 <td>Write throughput &amp; total storage beyond 1 machine</td>
-                <td>No native cross-shard <code>JOIN</code>s or ACID transactions; hot-shard skew; resharding pain.</td>
+                <td>With app-level sharding: no cross-shard <code>JOIN</code>s or ACID transactions. Citus and Vitess add some support, at a cost. Also hot shards and hard resharding.</td>
               </tr>
               <tr>
                 <td><strong>NewSQL (Spanner / CockroachDB / TiDB)</strong></td>
                 <td>Distributed Raft/Paxos Cluster</td>
                 <td>Horizontal write scale <em>with</em> distributed ACID SQL</td>
-                <td>Higher write latency (network quorum RTT per commit); distributed deadlock/clock sync overhead.</td>
+                <td>Higher write latency (each commit waits a network round trip, RTT, to a majority of replicas); more transaction retries; clocks must be kept in sync.</td>
               </tr>
             </tbody>
           </table>
@@ -136,7 +136,7 @@
         <h2><span class="badge badge-blue">Core Concept</span> 2. Declarative Partitioning in PostgreSQL</h2>
         <p>
           <strong>Table partitioning</strong> splits one logical parent table into smaller physical child tables on the <em>same</em> PostgreSQL server.
-          Your application still queries the parent table, while Postgres&rsquo;s planner routes reads and writes to the matching child partition.
+          Your application still queries the parent table, while Postgres sends reads and writes to the matching child partitions.
         </p>
         <ul>
           <li><strong><code>RANGE</code> Partitioning:</strong> Most common for time-series, logs, and ledger events (e.g., 1 partition per month on <code>created_at</code>).</li>
@@ -147,11 +147,11 @@
         <h3>Why Partitioning Saves Production Systems: Pruning &amp; Instant Archival</h3>
         <ol>
           <li><strong>Partition Pruning:</strong> When your query includes <code>WHERE created_at &gt;= '2027-02-01' AND created_at &lt; '2027-03-01'</code>, the planner skips all other monthly B-trees completely.</li>
-          <li><strong>Zero-Bloat Archival:</strong> Deleting 100&nbsp;million old rows with <code>DELETE FROM events WHERE created_at &lt; ...</code> generates huge WAL spikes and dead-tuple bloat requiring days of <code>VACUUM</code>. With monthly partitions, you simply run <code>ALTER TABLE events DETACH PARTITION events_2026_01 CONCURRENTLY;</code> and <code>DROP TABLE events_2026_01;</code>&mdash;an instant filesystem unlink!</li>
+          <li><strong>Fast Archival:</strong> Deleting 100&nbsp;million old rows with <code>DELETE FROM events WHERE created_at &lt; ...</code> writes a lot of WAL and leaves dead tuples that <code>VACUUM</code> must clean up later. With monthly partitions, you run <code>ALTER TABLE events DETACH PARTITION events_2026_01 CONCURRENTLY;</code> and <code>DROP TABLE events_2026_01;</code>, which removes the files instead of the rows. <code>CONCURRENTLY</code> waits for running queries on the table, must run outside a transaction block, and <a href="https://www.postgresql.org/docs/current/sql-altertable.html#SQL-ALTERTABLE-DETACH-PARTITION" target="_blank" rel="noopener">is refused if the table has a <code>DEFAULT</code> partition</a>.</li>
         </ol>
 
         <div class="callout postgres">
-          <div class="callout-title">Production PostgreSQL 17 Declarative Partitioning DDL</div>
+          <div class="callout-title">PostgreSQL 18/19 Declarative Partitioning DDL</div>
           <pre style="margin:0.4rem 0 0;"><code>CREATE TABLE audit_events (
   id          BIGINT GENERATED ALWAYS AS IDENTITY,
   tenant_id   UUID NOT NULL,
@@ -167,7 +167,7 @@ CREATE TABLE audit_events_2027_01 PARTITION OF audit_events
 CREATE TABLE audit_events_2027_02 PARTITION OF audit_events
   FOR VALUES FROM ('2027-02-01 00:00:00+00') TO ('2027-03-01 00:00:00+00');
 
--- Instant archival with zero VACUUM bloat:
+-- Archive a month without a big DELETE (run each statement on its own, not inside BEGIN...COMMIT):
 ALTER TABLE audit_events DETACH PARTITION audit_events_2027_01 CONCURRENTLY;
 DROP TABLE audit_events_2027_01;</code></pre>
         </div>
@@ -175,7 +175,7 @@ DROP TABLE audit_events_2027_01;</code></pre>
         <div class="callout trap">
           <div class="callout-title">Senior Trap: Forgetting the Partition Key, <code>DEFAULT</code> Partitions &amp; Automation</div>
           <p style="margin:0;">
-            In PostgreSQL, a <code>PRIMARY KEY</code> or <code>UNIQUE</code> constraint on a partitioned table <strong>must include the partition key</strong> (Postgres enforces uniqueness per-partition B-tree, not globally across partitions). Also, if a query filters by <code>id = 42</code> <em>without</em> <code>created_at</code>, Postgres scans <strong>all 60 monthly partitions</strong>! Automate monthly partition creation/retention with <code>pg_partman</code>, and beware of adding a <code>DEFAULT</code> partition: attaching a new future month forces Postgres to scan the entire <code>DEFAULT</code> partition under an <code>ACCESS EXCLUSIVE</code> lock to prove no overlapping rows live there!
+            In PostgreSQL, a <code>PRIMARY KEY</code> or <code>UNIQUE</code> constraint on a partitioned table <strong>must include the partition key</strong> (Postgres enforces uniqueness per-partition B-tree, not globally across partitions). Also, if a query filters by <code>id = 42</code> <em>without</em> <code>created_at</code>, Postgres must search <strong>every partition</strong> (60 of them after five years of months). Automate monthly partition creation/retention with <code>pg_partman</code>: an <code>INSERT</code> for a month that has no partition fails. A <code>DEFAULT</code> partition catches those rows, but it has a price: adding a new month scans the whole <code>DEFAULT</code> partition under an <code>ACCESS EXCLUSIVE</code> lock to prove that no row belongs in the new one (a matching <code>CHECK</code> constraint on it avoids the scan).
           </p>
         </div>
 
@@ -226,7 +226,7 @@ ORDER BY range_start;
 -- 2. Pruned execution: touches ONLY events_2027_02 (skipping 2027_01 and 2027_03)
 SELECT COUNT(*) AS matched_rows, SUM(amount_cents) AS total_cents
 FROM events_2027_02
-WHERE created_at BETWEEN '2027-02-05' AND '2027-02-20';</textarea>
+WHERE created_at >= '2027-02-05' AND created_at < '2027-02-20';</textarea>
           <div class="output-pane hidden"></div>
         </div>
       </section>
@@ -235,14 +235,14 @@ WHERE created_at BETWEEN '2027-02-05' AND '2027-02-20';</textarea>
       <section id="sharding" class="section-card">
         <h2><span class="badge badge-amber">Scale Architecture</span> 3. Horizontal Sharding, Shard Keys &amp; The Hot-Shard Problem</h2>
         <p>
-          When one primary database can no longer absorb your write IOPS or total disk footprint, you move to <strong>horizontal sharding</strong>: splitting rows across multiple independent database instances (e.g., Shard 0..3, or Vitess/Citus).
+          When one primary database can no longer absorb your write IOPS or total disk footprint, you move to <strong>horizontal sharding</strong>: splitting rows across multiple independent database instances (e.g., Shard 0..3). Your app can do the routing, or a tool can: Citus for PostgreSQL, Vitess for MySQL.
         </p>
 
         <div class="grid-2">
           <div class="mini-card">
             <h4>Hash Sharding (<code>hash(shard_key) % N</code>)</h4>
             <ul style="margin:0.4rem 0 0;padding-left:1.2rem;font-size:0.9rem;color:var(--text-muted);">
-              <li>Spreads writes uniformly across nodes, avoiding chronological write hotspots.</li>
+              <li>Spreads different keys evenly across nodes, avoiding chronological write hotspots.</li>
               <li>Range scans (<code>WHERE tenant_id BETWEEN 10 AND 50</code>) must scatter-gather across <em>all</em> shards.</li>
               <li>Naive modulo <code>% N</code> makes adding a 5th shard painful unless you use <strong>consistent hashing / virtual shards</strong>.</li>
             </ul>
@@ -252,7 +252,7 @@ WHERE created_at BETWEEN '2027-02-05' AND '2027-02-20';</textarea>
             <ul style="margin:0.4rem 0 0;padding-left:1.2rem;font-size:0.9rem;color:var(--text-muted);">
               <li>Contiguous key ranges live together, making range scans fast on a single shard.</li>
               <li><strong>Classic failure:</strong> Sharding by <code>created_at</code> sends 100% of today&rsquo;s live inserts to the newest shard while older shards sit idle!</li>
-              <li>Requires dynamic range splitting (how CockroachDB / TiKV rebalance 64&nbsp;MB ranges).</li>
+              <li>Requires dynamic range splitting (CockroachDB and TiKV split and move ranges on their own).</li>
             </ul>
           </div>
         </div>
@@ -264,7 +264,7 @@ WHERE created_at BETWEEN '2027-02-05' AND '2027-02-20';</textarea>
         <ul>
           <li><strong>Mitigation 1 &mdash; Composite / Salted Shard Key:</strong> Route mega-tenants using <code>(tenant_id, bucket)</code> where <code>bucket = event_id % 8</code>, trading single-shard tenant queries for 8-way write spread.</li>
           <li><strong>Mitigation 2 &mdash; Dedicated Silo Shard:</strong> Isolate whale tenants onto dedicated shards (routing metadata table maps <code>tenant_id &rarr; shard_dsn</code>).</li>
-          <li><strong>Cross-Shard Join Trap:</strong> You cannot efficiently <code>JOIN</code> a table on Shard 1 with a table on Shard 3. Co-locate related tables by the <em>same</em> shard key (e.g., <code>orders</code> and <code>order_items</code> both sharded by <code>customer_id</code>) and duplicate small lookup/reference tables onto every shard.</li>
+          <li><strong>Cross-Shard Join Trap:</strong> A <code>JOIN</code> between a table on Shard 1 and a table on Shard 3 has to move rows over the network, which is slow. Co-locate related tables by the <em>same</em> shard key (e.g., <code>orders</code> and <code>order_items</code> both sharded by <code>customer_id</code>, so <code>order_items</code> must store it too) and duplicate small lookup/reference tables onto every shard.</li>
         </ul>
 
         <div class="code-demo" data-demo-id="demo-shard-routing">
@@ -321,8 +321,8 @@ ORDER BY s.shard_id;</textarea>
           Suppose a transfer debits Wallet A on Shard 1 and credits Wallet B on Shard 2:
         </p>
         <ul>
-          <li><strong>Two-Phase Commit (2PC):</strong> A coordinator sends <code>PREPARE</code> to both shards; both acquire row locks and flush to WAL; if both vote <code>YES</code>, coordinator sends <code>COMMIT</code>. <strong>Why backend teams avoid 2PC across services:</strong> It holds locks across network round-trips, slashes throughput, and if the coordinator crashes between Phase 1 and Phase 2, participants remain <em>blocked</em> holding locks indefinitely!</li>
-          <li><strong>Saga Pattern (Orchestration + Compensation):</strong> Break the workflow into local ACID transactions (<code>T<sub>1</sub> &rarr; T<sub>2</sub> &rarr; T<sub>3</sub></code>). If <code>T<sub>3</sub></code> fails, execute semantic <strong>compensating transactions</strong> in reverse order (<code>C<sub>2</sub> &rarr; C<sub>1</sub></code>, e.g., <code>REFUND_WALLET</code>, <code>RELEASE_HOLD</code>). Every step and compensation must be <strong>idempotent</strong>.</li>
+          <li><strong>Two-Phase Commit (2PC):</strong> A coordinator sends <code>PREPARE</code> to both shards; both acquire row locks and flush to WAL; if both vote <code>YES</code>, coordinator sends <code>COMMIT</code>. <strong>Why backend teams avoid 2PC across services:</strong> It holds locks across network round-trips, which lowers throughput, and if the coordinator crashes between Phase 1 and Phase 2, participants stay <em>blocked</em> and keep their locks until it recovers or an operator steps in. (In PostgreSQL the command is <code>PREPARE TRANSACTION</code>; it is off by default.)</li>
+          <li><strong>Saga Pattern (Orchestration + Compensation):</strong> Break the workflow into local ACID transactions (<code>T<sub>1</sub> &rarr; T<sub>2</sub> &rarr; T<sub>3</sub></code>). If <code>T<sub>3</sub></code> fails, execute semantic <strong>compensating transactions</strong> in reverse order (<code>C<sub>2</sub> &rarr; C<sub>1</sub></code>, e.g., <code>REFUND_WALLET</code>, <code>RELEASE_HOLD</code>). Every step and compensation must be <strong>idempotent</strong> (safe to run twice). There is no isolation: other users can see the state between steps.</li>
         </ul>
 
         <div class="code-demo" data-demo-id="demo-saga-ledger">
@@ -371,13 +371,13 @@ ORDER BY st.step_order DESC;</textarea>
 
         <h3>CAP &amp; PACELC Theorems</h3>
         <p>
-          In distributed networks, partitions (dropped packets between Availability Zones) <em>will</em> happen, so you cannot ignore <strong>P</strong>.
-          <strong>PACELC</strong> extends CAP to describe normal healthy operation too:
+          <strong>CAP</strong> says: while a network partition (<strong>P</strong>, nodes cannot reach each other) lasts, a system must give up either <strong>C</strong> or <strong>A</strong>. Here <strong>C</strong> means every read sees the latest write (linearizability, not the C in ACID), and <strong>A</strong> means every working node still answers. Partitions <em>will</em> happen, so &ldquo;CA&rdquo; is not a real choice for a distributed system.
+          <a href="https://www.cs.umd.edu/~abadi/papers/abadi-pacelc.pdf" target="_blank" rel="noopener"><strong>PACELC</strong></a> extends CAP to describe normal healthy operation too:
         </p>
         <ul>
           <li><strong>If Partition (P):</strong> Choose <strong>Availability (A)</strong> (serve potentially stale reads/divergent writes) or <strong>Consistency (C)</strong> (reject writes on the minority side).</li>
           <li><strong>Else (E &mdash; healthy network):</strong> Choose <strong>Latency (L)</strong> (acknowledge writes locally before replicas confirm) or <strong>Consistency (C)</strong> (wait for quorum replication RTT on every commit).</li>
-          <li><em>Examples:</em> DynamoDB default reads / Cassandra (<code>PA/EL</code>); PostgreSQL Sync Replication / CockroachDB / Spanner (<code>PC/EC</code>).</li>
+          <li><em>Examples:</em> Cassandra with default settings (<code>PA/EL</code>); CockroachDB / Spanner (<code>PC/EC</code>). Many systems let you choose per request: a DynamoDB read is eventually consistent by default but can ask for a strongly consistent read.</li>
         </ul>
 
         <h3>Consensus (Raft) &amp; NewSQL Architecture</h3>
@@ -385,8 +385,8 @@ ORDER BY st.step_order DESC;</textarea>
           How do <strong>CockroachDB</strong>, <strong>TiDB</strong>, and <strong>Google Spanner</strong> achieve horizontal write scale <em>without</em> losing ACID SQL?
         </p>
         <ul>
-          <li><strong>Range Splitting + Raft Quorum:</strong> Data is divided into small contiguous ranges (e.g., 64&nbsp;MB). Each range is replicated across <code>N</code> nodes (usually 3 or 5) as a <strong>Raft consensus group</strong>. A write commits only once a majority quorum (<code>&lfloor;N/2&rfloor; + 1</code>) appends it to their WAL. With <code>N = 3</code>, quorum is 2 (tolerates 1 node loss); with <code>N = 5</code>, quorum is 3 (tolerates 2 node losses). (Note: for hash-sharded caches/KV clusters, <strong>consistent hashing with virtual nodes</strong> avoids rehashing 90%+ of keys when adding a shard.)</li>
-          <li><strong>Global Ordering &amp; Clocks:</strong> Spanner uses hardware GPS + atomic clocks (<strong>TrueTime</strong>) to bound clock uncertainty (<code>&epsilon; &lt; 7 ms</code>) and guarantee strict serializability across continents. CockroachDB uses <strong>Hybrid Logical Clocks (HLC)</strong> over commodity NTP with commit-wait uncertainty restarts when clocks drift.</li>
+          <li><strong>Range Splitting + Raft Quorum:</strong> Data is divided into contiguous key ranges (by default up to 512&nbsp;MiB in CockroachDB, 256&nbsp;MiB in TiKV). Each range is copied to <code>N</code> nodes (usually 3 or 5) that form a <strong>consensus group</strong>. <a href="https://raft.github.io/raft.pdf" target="_blank" rel="noopener">Raft</a> is the protocol they use to elect one leader and agree on the order of writes (Spanner uses the similar Paxos). A write commits only once a majority quorum (<code>&lfloor;N/2&rfloor; + 1</code>) has stored it in its log. With <code>N = 3</code>, quorum is 2 (tolerates 1 node loss); with <code>N = 5</code>, quorum is 3 (tolerates 2 node losses). (Note: for hash-sharded caches/KV clusters, <strong>consistent hashing with virtual nodes</strong> moves only about <code>1/N</code> of the keys when you add a shard. Plain <code>% N</code> moves most of them: going from 4 to 5 shards moves 80%.)</li>
+          <li><strong>Global Ordering &amp; Clocks:</strong> Spanner uses hardware GPS + atomic clocks (<strong>TrueTime</strong>) to keep clock uncertainty small (a few milliseconds) and waits it out at commit. The result is external consistency: transactions appear in real-time order, even across continents. CockroachDB uses <strong>Hybrid Logical Clocks (HLC)</strong> over ordinary NTP time. It gives serializable transactions and normally does not wait at commit. Instead, a read that meets a value inside the clock-uncertainty window (<code>--max-offset</code>, 500 ms by default) may have to restart.</li>
         </ul>
       </section>
 
@@ -464,6 +464,13 @@ ORDER BY range_id;</textarea>
           <li>Guard against hot-shard celebrity skew using salted keys or dedicated silo shards, and co-locate joined tables on the same shard key.</li>
           <li>Use <strong>Sagas</strong> with idempotent reverse-order compensations rather than cross-service 2PC, and size Raft groups with odd counts (3 or 5).</li>
         </ul>
+        <div class="callout senior">
+          <div class="callout-title">Primary Source &amp; Follow-Up Questions</div>
+          <p style="margin:0;">
+            <strong>Primary Source:</strong> <a href="https://www.postgresql.org/docs/current/ddl-partitioning.html" target="_blank" rel="noopener">PostgreSQL Docs &mdash; Table Partitioning</a>, <a href="https://raft.github.io/raft.pdf" target="_blank" rel="noopener">the Raft paper</a> &amp; <a href="https://dataintensive.net/" target="_blank" rel="noopener"><em>Designing Data-Intensive Applications</em>, 2nd edition</a> (the chapters on sharding, transactions, and consensus).
+            <strong>Ask your AI teacher</strong> about any partitioning, sharding, or quorum rule that is still unclear.
+          </p>
+        </div>
         <div style="margin-top:1.25rem;display:flex;gap:0.75rem;flex-wrap:wrap;">
           <a class="btn" href="lesson-13.html">&larr; Lesson 13</a>
           <a class="btn" href="master-plan.html">Master Plan</a>
@@ -474,6 +481,24 @@ ORDER BY range_id;</textarea>
   </div>
 
   <script>
+    // Runs the learner's SQL again on changed data, so an answer hardcoded for the visible rows fails.
+    function hiddenDataCheck(SQL, setupSql, changeSql, userSql, label, expected) {
+      const db = new SQL.Database();
+      try {
+        db.run(setupSql);
+        db.run(changeSql);
+        const res = db.exec(userSql);
+        const got = res.length ? res[res.length - 1].values : [];
+        return {
+          label: `Hidden data: ${label}`,
+          passed: JSON.stringify(got) === JSON.stringify(expected),
+          detail: `Expected: ${JSON.stringify(expected)} Got: ${JSON.stringify(got)}`
+        };
+      } finally {
+        db.close();
+      }
+    }
+
     window.COURSE_LABS = {
       "lab-1": {
         title: "Lab 1: Partition Pruning Planner Query",
@@ -528,6 +553,10 @@ ORDER BY range_start ASC;`,
             const expected = [["events_2027_02", 1100000]];
             const rowsOk = JSON.stringify(last.values) === JSON.stringify(expected);
             checks.push({ label: "Returns exact pruned partition (events_2027_02 only, pruning 2027-03)", passed: rowsOk, detail: `Got: ${JSON.stringify(last.values)}` });
+            checks.push(hiddenDataCheck(SQL, setupSql,
+              "INSERT INTO partition_catalog VALUES ('ends_at_start', '2027-02-05', '2027-02-10', 'active', 5), ('spans_window', '2027-02-08', '2027-05-01', 'active', 7), ('inside_detached', '2027-02-12', '2027-02-14', 'detached', 9);",
+              userSql, "a range that ends exactly at the window start is pruned",
+              [["events_2027_02", 1100000], ["spans_window", 7]]));
             return { passed: checks.every((c) => c.passed), checks };
           } catch (err) {
             checks.push({ label: "Query executes cleanly", passed: false, detail: err.message });
@@ -604,6 +633,10 @@ ORDER BY s.shard_id ASC;`,
             ];
             const rowsOk = JSON.stringify(last.values) === JSON.stringify(expected);
             checks.push({ label: "Correctly flags shard 2 as hot shard (7/10 = 70%)", passed: rowsOk, detail: `Got: ${JSON.stringify(last.values)}` });
+            checks.push(hiddenDataCheck(SQL, setupSql,
+              "DELETE FROM events_stream WHERE tenant_id IN (777, 12); INSERT INTO events_stream VALUES (11, 10, 1), (12, 11, 1);",
+              userSql, "an empty shard still appears, and exactly 40% is not hot",
+              [[0, "shard-0.db", 2, 0], [1, "shard-1.db", 2, 0], [2, "shard-2.db", 1, 0], [3, "shard-3.db", 0, 0]]));
             return { passed: checks.every((c) => c.passed), checks };
           } catch (err) {
             checks.push({ label: "Query executes cleanly", passed: false, detail: err.message });
@@ -620,7 +653,7 @@ ORDER BY s.shard_id ASC;`,
         promptHtml: `
           <p>Your Saga orchestrator needs the exact compensating actions to run for all sagas currently in state <code>'COMPENSATING'</code>.</p>
           <ul>
-            <li>Only steps with <code>step_status = 'SUCCEEDED'</code> should be compensated (never compensate <code>'FAILED'</code> or <code>'PENDING'</code> steps!).</li>
+            <li>Only steps with <code>step_status = 'SUCCEEDED'</code> should be compensated (skip <code>'FAILED'</code>, <code>'PENDING'</code>, and already <code>'COMPENSATED'</code> steps).</li>
             <li>Compensations must execute in <strong>reverse order</strong> (<code>step_order DESC</code>) within each <code>saga_id</code>.</li>
             <li>Return: <code>saga_id, step_order, compensate_action</code> ordered by <code>saga_id ASC, step_order DESC</code>.</li>
           </ul>
@@ -659,7 +692,7 @@ WHERE s.state = 'COMPENSATING'
   AND st.step_status = 'SUCCEEDED'
 ORDER BY s.saga_id ASC, st.step_order DESC;`,
         solutionExplanationHtml: `
-          <p>Saga <code>s_10</code> is already <code>COMPLETED</code> so it is skipped. Saga <code>s_20</code> compensates step 2 (<code>REFUND_CARD</code>) before step 1 (<code>RELEASE_STOCK</code>), skipping failed step 3. Saga <code>s_30</code> compensates only step 1 (<code>UNLOCK_FUNDS</code>).</p>
+          <p>Saga <code>s_10</code> is already <code>COMPLETED</code> so it is skipped. Saga <code>s_20</code> compensates step 2 (<code>REFUND_CARD</code>) before step 1 (<code>RELEASE_STOCK</code>), skipping failed step 3. Saga <code>s_30</code> compensates only step 1 (<code>UNLOCK_FUNDS</code>). In real systems, a step that <em>timed out</em> may still have succeeded, so treat an unknown result as &ldquo;maybe done&rdquo; and make its compensation safe to run anyway.</p>
         `,
         verify: function (SQL, userSql, setupSql) {
           const checks = [];
@@ -679,6 +712,10 @@ ORDER BY s.saga_id ASC, st.step_order DESC;`,
             ];
             const rowsOk = JSON.stringify(last.values) === JSON.stringify(expected);
             checks.push({ label: "Returns exact reverse compensation plan", passed: rowsOk, detail: `Got: ${JSON.stringify(last.values)}` });
+            checks.push(hiddenDataCheck(SQL, setupSql,
+              "UPDATE sagas SET state = 'COMPLETED' WHERE saga_id = 's_20'; INSERT INTO sagas VALUES ('s_05', 'COMPENSATING'); INSERT INTO saga_steps VALUES (7, 's_05', 1, 'FREE_SEAT', 'SUCCEEDED'), (8, 's_05', 2, 'REFUND_FEE', 'SUCCEEDED'), (9, 's_05', 3, 'VOID_TICKET', 'COMPENSATED');",
+              userSql, "a new saga appears, and COMPENSATED steps are skipped",
+              [["s_05", 2, "REFUND_FEE"], ["s_05", 1, "FREE_SEAT"], ["s_30", 1, "UNLOCK_FUNDS"]]));
             return { passed: checks.every((c) => c.passed), checks };
           } catch (err) {
             checks.push({ label: "Query executes cleanly", passed: false, detail: err.message });
@@ -777,7 +814,7 @@ ORDER BY group_id ASC;`,
         questionHtml: "Your PostgreSQL <code>events</code> table hit 1.8&nbsp;TB on a 64-vCPU primary. Your team considers PostgreSQL declarative monthly partitioning (<code>PARTITION BY RANGE (created_at)</code>). Which benefit will partitioning <strong>NOT</strong> give you?",
         options: [
           {
-            labelHtml: "Instant archival via <code>DETACH PARTITION CONCURRENTLY</code> + <code>DROP TABLE</code> without <code>VACUUM</code> bloat",
+            labelHtml: "Fast archival via <code>DETACH PARTITION CONCURRENTLY</code> + <code>DROP TABLE</code> without <code>VACUUM</code> bloat",
             correct: false,
             whyHtml: "Dropping an entire detached partition table is actually one of the biggest operational wins of time-range partitioning."
           },
@@ -789,7 +826,7 @@ ORDER BY group_id ASC;`,
           {
             labelHtml: "Faster index maintenance and localized autovacuum runs on smaller hot partitions",
             correct: false,
-            whyHtml: "Smaller per-partition indexes stay warmer in RAM and autovacuum finishes far faster on individual partitions."
+            whyHtml: "Old partitions stop changing, so autovacuum works mostly on the small current one, whose indexes fit in RAM more easily."
           },
           {
             labelHtml: "Multiplying total cluster write throughput and RAM across independent database nodes",
@@ -815,7 +852,7 @@ ORDER BY group_id ASC;`,
           {
             labelHtml: "The router converts range sharding into hash sharding under heavy load",
             correct: false,
-            whyHtml: "Databases never silently rewrite your shard key distribution strategy on the fly."
+            whyHtml: "The shard key strategy is your design choice; the router does not switch it under load."
           },
           {
             labelHtml: "Cross-shard <code>JOIN</code> queries execute faster than single-node local table joins",
@@ -826,12 +863,12 @@ ORDER BY group_id ASC;`,
       },
       "quiz-3": {
         tag: "Distributed Transactions",
-        questionHtml: "Why do modern distributed architectures prefer the <strong>Saga pattern</strong> over Two-Phase Commit (2PC) across microservices or independent database shards?",
+        questionHtml: "Why do many teams prefer the <strong>Saga pattern</strong> over Two-Phase Commit (2PC) for a workflow that crosses several microservices?",
         options: [
           {
             labelHtml: "2PC holds distributed locks and blocks on crashes; Sagas use compensating actions",
             correct: true,
-            whyHtml: "Sagas trade strict isolation (intermediate states are briefly visible) for high availability and zero cross-network lock contention, relying on idempotent reverse compensations if a later step fails."
+            whyHtml: "Sagas give up isolation (intermediate states are visible) so that no locks are held across services, and they rely on idempotent compensations if a later step fails. 2PC is still common <em>inside</em> databases: Citus, CockroachDB, and Spanner use forms of it for cross-shard transactions."
           },
           {
             labelHtml: "2PC fails to guarantee commit atomicity even when all participant nodes stay healthy",
@@ -857,12 +894,12 @@ ORDER BY group_id ASC;`,
           {
             labelHtml: "<code>PA / EL</code>: chooses availability during partitions and low-latency async writes when healthy",
             correct: false,
-            whyHtml: "<code>PA/EL</code> describes eventual-consistency AP systems like Cassandra or DynamoDB default async replication."
+            whyHtml: "<code>PA/EL</code> describes systems that favor availability and speed, such as Cassandra with its default settings."
           },
           {
             labelHtml: "<code>PC / EL</code>: enforces consistency during partitions but skips replication latency when healthy",
             correct: false,
-            whyHtml: "Skipping replication when healthy would violate consistency as soon as a node crashes."
+            whyHtml: "<code>PC/EL</code> systems do exist (the PACELC paper lists Yahoo's PNUTS), but Spanner and CockroachDB wait for a majority on every write, even when healthy."
           },
           {
             labelHtml: "<code>PC / EC</code>: rejects minority writes on partitions and pays consensus RTT when healthy",
@@ -872,7 +909,7 @@ ORDER BY group_id ASC;`,
           {
             labelHtml: "<code>PA / EC</code>: accepts minority writes on partitions yet blocks for consensus when healthy",
             correct: false,
-            whyHtml: "<code>PA / EC</code> describes systems that stay available during partitions via conflict resolution yet pay coordination latency when healthy, not Spanner/CockroachDB."
+            whyHtml: "In Spanner and CockroachDB, the side without a majority cannot accept writes, so they are not <code>PA</code>."
           }
         ]
       },
@@ -888,7 +925,7 @@ ORDER BY group_id ASC;`,
           {
             labelHtml: "A 4-node Raft cluster tolerates up to 3 simultaneous node hardware failures",
             correct: false,
-            whyHtml: "With 3 failures, only 1 node remains, which cannot form a majority quorum of 3."
+            whyHtml: "With 3 failures, only 1 node remains, but a majority of 4 is 3."
           },
           {
             labelHtml: "Raft requires a 100% unanimous vote from all 4 cluster nodes per commit",
@@ -898,23 +935,23 @@ ORDER BY group_id ASC;`,
           {
             labelHtml: "Quorum is 3, so it still tolerates only 1 failure with split-tie risk",
             correct: true,
-            whyHtml: "Majority quorum is <code>floor(N/2) + 1</code>. For <code>N=3</code>, quorum is 2 (tolerates 1 failure). For <code>N=4</code>, quorum is 3 (still tolerates only 1 failure!). Always pick odd counts (3 or 5)."
+            whyHtml: "Majority quorum is <code>floor(N/2) + 1</code>. For <code>N=3</code>, quorum is 2 (tolerates 1 failure). For <code>N=4</code>, quorum is 3 (still tolerates only 1 failure!). A 2&ndash;2 network split also leaves neither side with a majority. Pick odd counts (3 or 5)."
           }
         ]
       },
       "quiz-6": {
         tag: "PostgreSQL Partitioning Trap",
-        questionHtml: "You partition <code>orders</code> by <code>RANGE (created_at)</code> across 36 monthly child tables. Suddenly an API endpoint running <code>SELECT * FROM orders WHERE id = $1</code> slows down dramatically. Why?",
+        questionHtml: "You partition <code>orders</code> by <code>RANGE (created_at)</code> across 36 monthly child tables. Now an API endpoint running <code>SELECT * FROM orders WHERE id = $1</code> slows down dramatically. Why?",
         options: [
           {
             labelHtml: "<code>PARTITION BY RANGE</code> disables primary key B-tree indexes on all child tables",
             correct: false,
-            whyHtml: "Each child partition has its own B-tree index on <code>(created_at, id)</code> (or secondary index on <code>id</code>)."
+            whyHtml: "Each child partition keeps its own B-tree for the primary key <code>(created_at, id)</code>, plus any other indexes you define."
           },
           {
             labelHtml: "Without <code>created_at</code> in <code>WHERE</code>, PostgreSQL cannot prune and probes all 36 tables",
             correct: true,
-            whyHtml: "Without the partition key in the predicate (e.g., partitioning directly by time-ordered <code>UUIDv7</code> or including <code>created_at</code> in the <code>WHERE</code> clause), the planner executes an <code>Append</code> across all 36 partition indexes."
+            whyHtml: "Without the partition key in the predicate, the planner builds an <code>Append</code> over all 36 partitions. Fixes: pass <code>created_at</code> together with <code>id</code>, or partition by a time-ordered key that the API already has, such as a <code>UUIDv7</code> id."
           },
           {
             labelHtml: "PostgreSQL forbids querying partitioned tables by non-partition keys like <code>id = $1</code>",

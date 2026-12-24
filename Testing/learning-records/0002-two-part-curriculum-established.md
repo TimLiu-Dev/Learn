@@ -1,3 +1,7 @@
+---
+Status: study order and target level superseded by LR-0004
+---
+
 # Two-Part Career Track & Full Curriculum Built
 
 The learning track was structured into two resume-ready stages matching the user's requested career progression from Junior Android Developer:

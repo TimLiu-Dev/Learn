@@ -26,7 +26,7 @@ The scheduler uses **unique** work, so ten quick edits do not pile up ten upload
 
 ## iOS
 
-Three pieces must match, or nothing happens and no error appears:
+Three pieces must match. If one is missing, nothing happens, so FieldNotes prints the error that iOS returns:
 
 1. `Info.plist` lists the identifier and the `fetch` background mode.
 2. Swift registers a handler for the same identifier.
@@ -34,7 +34,11 @@ Three pieces must match, or nothing happens and no error appears:
 
 :::file 2-mid-fieldnotes/iosApp/iosApp/iOSApp.swift | var body: some Scene | }
 
-When time runs out, iOS cancels the Swift task, and the Kotlin coroutine is cancelled with it. Because `sync()` saves after each note, whatever is finished stays finished.
+When time runs out, iOS cancels the Swift task. That does **not** stop the Kotlin coroutine ([lesson 29](L29)), and an app that keeps working too long may be closed. So the Kotlin side stops by itself after 25 seconds:
+
+:::file 2-mid-fieldnotes/shared/src/iosMain/kotlin/dev/fieldnotes/platform/IosPlatform.kt | suspend fun runBackgroundSync | }
+
+Because `sync()` saves after each note, whatever is finished stays finished.
 
 :::note Test it without waiting for hours
 Run on a real phone and edit a note, so that a request is submitted. Pause in the debugger, run Apple's documented command, then **resume**: `e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"dev.fieldnotes.refresh"]`

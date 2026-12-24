@@ -6,9 +6,12 @@ import dev.pulse.model.Severity.*
 import dev.pulse.realtime.FeedState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.io.IOException
@@ -76,5 +79,31 @@ class M2IncidentStoreTest {
         assertEquals("db", store.state.value.failedId)
         answer = CompletableDeferred(true); store.acknowledge("db"); runCurrent()
         assertNull(store.state.value.failedId); assertEquals(ACKNOWLEDGED, store.only().incident.status); assertEquals(2, calls.size)
+    }
+
+    @Test fun a_reopened_incident_does_not_stay_hidden() = runTest {
+        val store = store(); answer.complete(true)
+        store.acknowledge("db"); runCurrent()
+        feed.value = FeedState(listOf(db), isLive = false) // offline, and somebody reopens it meanwhile
+        advanceTimeBy(60_000); assertEquals(ACKNOWLEDGED, store.only().incident.status)
+        feed.value = FeedState(listOf(db), isLive = true); runCurrent()
+        assertEquals(OPEN, store.only().incident.status)
+    }
+
+    @Test fun coming_back_to_the_screen_keeps_the_list_and_the_pending_tap() = runTest {
+        val live = CompletableDeferred<Unit>()
+        var starts = 0
+        val restarting = flow {
+            emit(FeedState())
+            if (starts++ > 0) live.await()
+            emit(FeedState(listOf(db), true)); awaitCancellation()
+        }
+        val store = IncidentStore(restarting, { calls += it; answer.await() }, backgroundScope)
+        val screen = backgroundScope.launch { store.state.collect {} }; runCurrent()
+        store.acknowledge("db"); runCurrent(); screen.cancel(); advanceTimeBy(6_000)
+        backgroundScope.launch { store.state.collect {} }; runCurrent()
+        assertTrue(store.only().isSaving); assertFalse(store.state.value.isLive)
+        live.complete(Unit); runCurrent(); store.acknowledge("db"); runCurrent()
+        assertTrue(store.only().isSaving); assertEquals(listOf("db"), calls)
     }
 }

@@ -35,10 +35,11 @@ An access token lives for minutes. A refresh token gets new ones. Ktor's `Auth` 
 
 :::file 2-mid-fieldnotes/shared/src/solutions/kotlin/dev/fieldnotes/remote/M1KtorNotesRemote.kt | install(Auth) { | else -> throw IOException
 
-There are three traps in those few lines:
+There are four traps in those few lines:
 
 - **Ten requests, ten refreshes.** The plugin lets one refresh run and the others wait. If you write your own, you need a `Mutex` for that.
 - **No connection while refreshing.** This must not sign the user out. Only the server saying 401 may do that.
+- **The user leaves during the refresh.** Many servers replace the refresh token each time. If the request is cancelled before you save the new one, the old one no longer works. `nonCancellableRefresh` prevents that.
 - **Tokens are cached in memory.** After sign-out or a new login, call `client.clearAuthTokens()`, or the next user sends the previous user's token.
 
 :::drill Build the client with one refresh for many requests, and translate every outcome into a type.

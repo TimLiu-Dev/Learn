@@ -9,9 +9,11 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.webSocket
 import io.ktor.websocket.send
+import kotlin.test.*
+import kotlin.test.assertFailsWith
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
-import kotlin.test.*
+import kotlinx.io.IOException
 
 class WebSocketTransportTest {
     @Test fun reads_messages_from_a_real_socket() = runBlocking {
@@ -20,6 +22,7 @@ class WebSocketTransportTest {
             routing {
                 webSocket("/feed") {
                     send("""{"type":"snapshot","seq":1,"incidents":[{"id":"db","title":"Slow","severity":"HIGH","status":"OPEN","newField":1}]}""")
+                    send("""{"type":"poll","seq":1}""") // from a newer server
                     send("""{"type":"heartbeat","seq":1}""")
                 }
             }
@@ -34,6 +37,10 @@ class WebSocketTransportTest {
                 ),
                 WebSocketTransport(client, "ws://localhost:$port/feed").connect().toList(),
             )
+            assertFailsWith<IOException>("A refused connection must be retried, not crash") {
+                WebSocketTransport(client, "ws://localhost:$port/nothing-here").connect().toList()
+            }
         } finally { client.close(); server.stop(0, 0) }
+        Unit
     }
 }

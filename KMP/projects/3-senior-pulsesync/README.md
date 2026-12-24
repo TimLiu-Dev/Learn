@@ -37,13 +37,15 @@ Each module has its own `src/milestones`.
 
 `./gradlew jvmTest -Psolutions` runs the reference for all of them.
 
+To run the reference on an iPhone, or from the Run button, add the line `solutions=true` to `gradle.properties`. Remove it before you go back to your own code.
+
 ### The public API check
 
-`pulse-sdk/api` holds the public API as text.
+The three modules that Swift sees each hold their public API as text, in `api/`.
 
 ```bash
-./gradlew :pulse-sdk:checkKotlinAbi    # does the code still match?
-./gradlew :pulse-sdk:updateKotlinAbi   # yes, this change was intended
+./gradlew checkKotlinAbi    # does the code still match?
+./gradlew updateKotlinAbi   # yes, this change was intended
 ```
 
 Add a parameter to `acknowledge`, run the check, and read what it says.

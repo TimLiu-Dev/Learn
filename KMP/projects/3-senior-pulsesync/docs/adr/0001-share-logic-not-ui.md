@@ -14,7 +14,7 @@ We share the connection, the rules and the state. Android keeps Jetpack Compose,
 
 - Each screen is built twice. We accept this because there are only a few.
 - Shared code reaches iOS as a framework. iOS developers need a JDK, and their first build is slow.
-- Every change to `PulseSdk` can break the iOS app, so the API is checked in CI.
+- Every change to `PulseSdk` can break the iOS app, so `./gradlew checkKotlinAbi` must pass before a merge.
 
 ## We will think again when
 

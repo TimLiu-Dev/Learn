@@ -85,9 +85,9 @@
         <div class="callout trap">
           <div class="callout-title">The 3-Way OLTP Meltdown from Ad-Hoc Analytics</div>
           <ol style="margin:0.3rem 0 0;padding-left:1.25rem;">
-            <li><strong>Buffer Pool Eviction:</strong> A sequential scan of 100M cold rows flushes hot user/session pages out of Postgres <code>shared_buffers</code>, causing sudden 10x latency spikes across <em>every</em> checkout API call.</li>
-            <li><strong>IOPS &amp; CPU Saturation:</strong> Parallel hash joins and disk sorts consume 100% of EBS/NVMe bandwidth.</li>
-            <li><strong>MVCC Vacuum Pinning:</strong> Long-running analytical transactions pin old row versions (<code>xmin</code> horizon), blocking <code>VACUUM</code> from reclaiming dead tuples and causing rapid table bloat.</li>
+            <li><strong>Buffer Pool Eviction:</strong> Reading 80&nbsp;GB of cold data pushes hot user/session pages out of memory. PostgreSQL limits the damage of one large sequential scan inside <code>shared_buffers</code> (it reuses a small <a href="https://github.com/postgres/postgres/blob/master/src/backend/storage/buffer/README" target="_blank" rel="noopener">ring of buffers</a>), but the operating system cache and large index scans have no such protection. Checkout calls then wait for disk.</li>
+            <li><strong>IOPS &amp; CPU Saturation:</strong> Parallel hash joins and sorts that spill to disk can use up the disk bandwidth and CPU that checkout needs.</li>
+            <li><strong>MVCC Vacuum Pinning:</strong> Long-running analytical transactions pin old row versions (<code>xmin</code> horizon), so <code>VACUUM</code> cannot remove dead tuples newer than that snapshot, and busy tables bloat.</li>
           </ol>
         </div>
       </section>
@@ -101,22 +101,22 @@
             <h4>Row-Oriented Storage (PostgreSQL, SQLite)</h4>
             <p style="font-size:0.88rem;color:var(--text-muted);margin:0;">
               Stores all columns of Row&nbsp;1 together on an 8&nbsp;KB page, then Row&nbsp;2, etc.
-              <strong>Ideal for OLTP:</strong> inserting a complete order or fetching 1 customer row takes a single page read.
-              <strong>Slow for OLAP:</strong> summing just 1 column (<code>amount_cents</code>) forces reading <em>every</em> wide text/JSON column on the page off disk!
+              <strong>Ideal for OLTP:</strong> inserting a complete order or fetching 1 customer row touches only a few pages.
+              <strong>Slow for OLAP:</strong> summing just 1 column (<code>amount_cents</code>) still reads whole pages, with every other column on them. (Very large text/JSON values are the exception: PostgreSQL stores them in a separate TOAST table.)
             </p>
           </div>
           <div class="mini-card">
             <h4>Columnar Storage (DuckDB, ClickHouse, Parquet)</h4>
             <p style="font-size:0.88rem;color:var(--text-muted);margin:0;">
               Stores all values of <code>amount_cents</code> contiguously, all values of <code>country</code> contiguously, etc.
-              <strong>Ideal for OLAP:</strong> queries read <em>only</em> needed columns; identical types compress <strong>5x&ndash;15x</strong> via Run-Length Encoding (RLE), Dictionary, and Delta encoding; <strong>Zone Maps</strong> (min/max per row group) skip 95% of chunks; and CPU <strong>SIMD vectorized execution</strong> scans millions of values per core per millisecond.
+              <strong>Ideal for OLAP:</strong> queries read <em>only</em> needed columns; similar values stored together compress well (often several times smaller) via Run-Length Encoding (RLE), Dictionary, and Delta encoding; <strong>Zone Maps</strong> (min/max per row group, a block of rows) skip chunks that cannot match, which works best when data is sorted by the filter column; and <strong>vectorized execution</strong> processes values in batches with SIMD (one CPU instruction on many values).
             </p>
           </div>
         </div>
 
         <div class="callout postgres">
           <div class="callout-title">2027 Analytics Stack: DuckDB + Parquet vs ClickHouse</div>
-          <pre style="margin:0.4rem 0 0;"><code>-- DuckDB queries S3 Parquet files directly with zero ETL server overhead (in-process OLAP!):
+          <pre style="margin:0.4rem 0 0;"><code>-- DuckDB queries S3 Parquet files directly from inside your process, with no server to run (S3 needs credentials):
 SELECT
   date_trunc('month', order_ts) AS month,
   country,
@@ -181,6 +181,7 @@ ORDER BY rg_id;</textarea>
           <strong>The SCD Type 2 Trap:</strong> Suppose Customer Maya was in tier <code>'free'</code> in January (spending $50), then upgraded to <code>'enterprise'</code> in March (spending $2,000).
           If you overwrite Maya&rsquo;s row in place (<strong>SCD Type 1</strong>), your Q1 report suddenly claims a <em>free</em>-tier customer never bought anything and attributes January&rsquo;s $50 to <code>'enterprise'</code>!
           <strong>SCD Type 2</strong> preserves historical truth by inserting a new version row with <code>valid_from</code> and <code>valid_to</code> (<code>NULL</code> for current) and joining facts on the order&rsquo;s timestamp.
+          In a real warehouse the load job does this date lookup once and stores the version&rsquo;s <strong>surrogate key</strong> (an id the warehouse generates per version) in the fact row, so reports need only a plain join (<a href="https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/type-2/" target="_blank" rel="noopener">Kimball: Type 2</a>).
         </p>
 
         <div class="code-demo" data-demo-id="demo-scd2">
@@ -235,7 +236,7 @@ ORDER BY total_revenue_cents DESC;</textarea>
       <section id="cdc-outbox" class="section-card">
         <h2><span class="badge badge-amber">Data Pipelines</span> 4. Transactional Outbox &amp; Change Data Capture (Debezium)</h2>
         <p>
-          How do OLTP mutations reach Kafka, ClickHouse, or Iceberg/Parquet without losing events or slowing down checkout?
+          How do OLTP changes reach Kafka (a durable, shared event log), ClickHouse, or Iceberg/Parquet without losing events or slowing down checkout?
         </p>
         <div class="callout trap">
           <div class="callout-title">Never Dual-Write to Postgres and Kafka in App Code!</div>
@@ -244,9 +245,9 @@ ORDER BY total_revenue_cents DESC;</textarea>
           </p>
         </div>
         <ul>
-          <li><strong>Pattern 1 &mdash; Transactional Outbox:</strong> Write the business row (<code>orders</code>) <em>and</em> the event row (<code>outbox_events</code>) inside the <strong>exact same ACID transaction</strong>. A background relay (or Debezium) forwards outbox rows reliably.</li>
-          <li><strong>Pattern 2 &mdash; WAL-Based CDC (Debezium):</strong> Debezium connects as a PostgreSQL logical replication consumer (<code>pgoutput</code>), tailing the Write-Ahead Log asynchronously with near-zero query overhead on OLTP tables and streaming <code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code> frames to Kafka &rarr; OLAP.</li>
-          <li><strong>WAL Retention Trap:</strong> If Debezium goes down for days and its PostgreSQL <em>replication slot</em> stays open, Postgres cannot recycle WAL segments and <strong>will fill the primary disk until the DB crashes!</strong> Always configure <code>max_slot_wal_keep_size</code> + lag alerts.</li>
+          <li><strong>Pattern 1 &mdash; Transactional Outbox:</strong> Write the business row (<code>orders</code>) <em>and</em> the event row (<code>outbox_events</code>) inside the <strong>exact same ACID transaction</strong>. A background relay (or Debezium) forwards outbox rows. If it crashes after sending but before marking a row as sent, it sends that row again. Delivery is <strong>at least once</strong>, so consumers must be idempotent (processing the same event twice changes nothing).</li>
+          <li><strong>Pattern 2 &mdash; WAL-Based CDC (Debezium):</strong> Debezium connects as a PostgreSQL logical replication consumer (<code>pgoutput</code>), reading the Write-Ahead Log asynchronously and streaming <code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code> events to Kafka &rarr; OLAP. It normally runs no queries on your tables after the first snapshot, but it does cost some CPU, network and extra WAL. It needs <code>wal_level = logical</code>; PostgreSQL 19+ can switch logical decoding on when needed with the default <code>replica</code>.</li>
+          <li><strong>WAL Retention Trap:</strong> If Debezium goes down for days and its PostgreSQL <em>replication slot</em> stays open, Postgres cannot recycle WAL segments and <strong>can fill the primary disk until the DB stops!</strong> A replication slot is a bookmark that tells Postgres which WAL a consumer still needs. Set <code>max_slot_wal_keep_size</code> (default <code>-1</code> = no limit) and alert on slot lag. The tradeoff: past the limit the slot is invalidated and Debezium needs a new snapshot. PostgreSQL 18+ also has <code>idle_replication_slot_timeout</code>. See the <a href="https://www.postgresql.org/docs/current/runtime-config-replication.html" target="_blank" rel="noopener">replication settings</a>.</li>
         </ul>
 
         <div class="code-demo" data-demo-id="demo-outbox-cdc">
@@ -279,7 +280,9 @@ ORDER BY total_revenue_cents DESC;</textarea>
               last_lsn INTEGER NOT NULL
             ) STRICT;
           </script>
-          <textarea class="sql-editor" spellcheck="false">-- 1. Single ACID OLTP transaction writes domain row + outbox event together:
+          <textarea class="sql-editor" spellcheck="false">-- LSN = log sequence number, a position in the WAL. A higher LSN means a later change.
+-- In production the app cannot know it: Debezium adds it. We type 10042 by hand to keep the demo small.
+-- 1. Single ACID OLTP transaction writes domain row + outbox event together:
 BEGIN;
   INSERT INTO oltp_orders VALUES (501, 12900, 'PAID');
   INSERT INTO outbox_events VALUES ('evt_501_1', 501, 'OrderPaid', '{"order_id":501,"amount_cents":12900,"status":"PAID"}', 10042);
@@ -309,9 +312,9 @@ SELECT * FROM olap_orders_mirror;</textarea>
         <div class="callout postgres">
           <div class="callout-title">2027 Lakehouse &amp; Columnar Engines: Apache Iceberg, ClickHouse &amp; Debezium Ops</div>
           <ul style="margin:0.35rem 0 0;padding-left:1.25rem;">
-            <li><strong>Apache Iceberg / Delta Lake over Raw Parquet:</strong> Raw Parquet files on S3 lack transactions and safe schema evolution. Modern 2027 pipelines write Parquet inside an <strong>Apache Iceberg</strong> table format (ACID snapshot manifests, time travel, hidden partitioning, safe column renames) queried directly by DuckDB, Trino, or Spark.</li>
+            <li><strong>Apache Iceberg / Delta Lake over Raw Parquet:</strong> Raw Parquet files on S3 lack transactions and safe schema evolution. Many 2027 pipelines write Parquet inside an <strong>Apache Iceberg</strong> table format (ACID snapshot manifests, time travel, hidden partitioning, safe column renames) queried directly by DuckDB, Trino, or Spark.</li>
             <li><strong>ClickHouse <code>MergeTree</code> / <code>ReplacingMergeTree</code>:</strong> High-ingest OLAP stores sort data in immutable parts and merge asynchronously in the background; dedup happens during merges (use <code>FINAL</code> or <code>argMax()</code> when querying CDC feeds).</li>
-            <li><strong>Debezium &amp; Outbox Maintenance:</strong> Partition <code>outbox_events</code> by day/week so processed rows are dropped cleanly without VACUUM bloat, and note Debezium&rsquo;s initial snapshot reads tables safely via incremental chunked watermarking.</li>
+            <li><strong>Debezium &amp; Outbox Maintenance:</strong> Partition <code>outbox_events</code> by day/week so processed rows are dropped cleanly without VACUUM bloat, Debezium&rsquo;s <em>initial</em> snapshot reads the tables in one long consistent transaction (which also holds back <code>VACUUM</code>). For big tables, its separate <em>incremental</em> snapshot reads in small chunks while streaming continues (<a href="https://debezium.io/documentation/reference/stable/connectors/postgresql.html" target="_blank" rel="noopener">Debezium PostgreSQL docs</a>).</li>
           </ul>
         </div>
       </section>
@@ -372,11 +375,18 @@ ORDER BY gross_margin_cents DESC;</textarea>
         <h2><span class="badge badge-blue">Summary</span> 8. Lesson 16 Senior Engineering Checklist</h2>
         <ul>
           <li>Keep heavy analytical scans off your OLTP primary (use columnar OLAP like DuckDB/Parquet or ClickHouse fed by CDC).</li>
-          <li>Never write <code>SELECT *</code> on columnar tables&mdash;projection pushdown only reads requested columns.</li>
+          <li>Avoid <code>SELECT *</code> on columnar tables&mdash;projection pushdown only reads requested columns.</li>
           <li>Use <strong>SCD Type 2</strong> (<code>valid_from</code> / <code>valid_to</code>) for dimensions whose attributes change over time so historical facts stay accurate.</li>
-          <li>Eliminate dual-write race conditions with the <strong>Transactional Outbox</strong> or WAL-based <strong>CDC (Debezium)</strong>.</li>
-          <li>Always set <code>max_slot_wal_keep_size</code> on PostgreSQL logical replication slots to prevent disk-full outages when CDC consumers pause.</li>
+          <li>Eliminate dual-write race conditions with the <strong>Transactional Outbox</strong> or WAL-based <strong>CDC (Debezium)</strong>, and make consumers idempotent.</li>
+          <li>Set <code>max_slot_wal_keep_size</code> (a server setting that covers all slots) and alert on slot lag to prevent disk-full outages when CDC consumers pause.</li>
         </ul>
+        <div class="callout senior">
+          <div class="callout-title">Primary Source &amp; Follow-Up Questions</div>
+          <p style="margin:0;">
+            <strong>Primary Source:</strong> <a href="https://duckdb.org/docs/stable/data/parquet/overview" target="_blank" rel="noopener">DuckDB Docs &mdash; Parquet</a>, <a href="https://microservices.io/patterns/data/transactional-outbox.html" target="_blank" rel="noopener">Transactional Outbox Pattern</a> &amp; <a href="https://dataintensive.net/" target="_blank" rel="noopener"><em>Designing Data-Intensive Applications</em>, 2nd edition</a> (the analytics and stream processing chapters).
+            <strong>Ask your AI teacher</strong> about any step or quiz option that is still unclear.
+          </p>
+        </div>
         <div style="margin-top:1.25rem;display:flex;gap:0.75rem;flex-wrap:wrap;">
           <a class="btn" href="lesson-15.html">&larr; Lesson 15</a>
           <a class="btn" href="master-plan.html">Master Plan</a>
@@ -387,6 +397,25 @@ ORDER BY gross_margin_cents DESC;</textarea>
   </div>
 
   <script>
+    // Runs the learner's SQL and the reference SQL on a changed copy of the data, so hard-coded rows cannot pass.
+    function sameOnOtherData(SQL, setupSql, changeSql, userSql, labId) {
+      const run = (sql) => {
+        const db = new SQL.Database();
+        try {
+          db.run(setupSql);
+          db.run(changeSql);
+          const res = db.exec(sql);
+          return res.length ? res[res.length - 1].values : [];
+        } finally {
+          db.close();
+        }
+      };
+      const got = run(userSql);
+      const want = run(window.COURSE_LABS[labId].solutionSql);
+      const same = (a, b) => (typeof a === "number" && typeof b === "number" ? Math.abs(a - b) < 5e-5 : a === b);
+      return got.length === want.length && want.every((row, i) => row.length === got[i].length && row.every((v, j) => same(v, got[i][j])));
+    }
+
     window.COURSE_LABS = {
       "lab-1": {
         title: "Lab 1: SCD Type 2 Point-in-Time Regional Revenue Attribution",
@@ -460,6 +489,7 @@ ORDER BY total_revenue_cents DESC;`,
             ];
             const rowsOk = JSON.stringify(last.values) === JSON.stringify(expected);
             checks.push({ label: "Correctly attributes regional revenue without double-counting", passed: rowsOk, detail: `Got: ${JSON.stringify(last.values)}` });
+            checks.push({ label: "Also correct on a second hidden dataset (no hard-coded rows)", passed: sameOnOtherData(SQL, setupSql, "INSERT INTO fact_orders VALUES (105, 88, '2027-03-01', 40000);", userSql, "lab-1") });
             return { passed: checks.every((c) => c.passed), checks };
           } catch (err) {
             checks.push({ label: "Query executes cleanly", passed: false, detail: err.message });
@@ -528,6 +558,7 @@ CROSS JOIN query_window q;`,
             const expected = [[2, 3, 2300, 2400]];
             const rowsOk = JSON.stringify(last.values) === JSON.stringify(expected);
             checks.push({ label: "Exact zone-map pruning summary [2, 3, 2300, 2400]", passed: rowsOk, detail: `Got: ${JSON.stringify(last.values)}` });
+            checks.push({ label: "Also correct on a second hidden dataset (no hard-coded rows)", passed: sameOnOtherData(SQL, setupSql, "UPDATE query_window SET q_start = '2027-04-30', q_end = '2027-05-10';", userSql, "lab-2") });
             return { passed: checks.every((c) => c.passed), checks };
           } catch (err) {
             checks.push({ label: "Query executes cleanly", passed: false, detail: err.message });
@@ -545,7 +576,7 @@ CROSS JOIN query_window q;`,
           <p>A Debezium CDC stream delivered WAL events in <code>cdc_events (event_id, lsn, order_id, op, amount_cents, status)</code> where <code>op</code> is <code>'c'</code> (create), <code>'u'</code> (update), or <code>'d'</code> (delete), including duplicate/out-of-order replays.</p>
           <ul>
             <li>Find the latest event per <code>order_id</code> by highest <code>lsn</code> (using <code>ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY lsn DESC)</code>).</li>
-            <li>Exclude orders whose latest operation is a tombstone delete (<code>op = 'd'</code>).</li>
+            <li>Exclude orders whose latest operation is a delete (<code>op = 'd'</code>).</li>
             <li>Return exact columns: <code>order_id, amount_cents, status</code> ordered by <code>order_id ASC</code>.</li>
           </ul>
         `,
@@ -563,7 +594,7 @@ CROSS JOIN query_window q;`,
             (2, 105, 10, 'u', 5000, 'PAID'),
             (3, 100, 10, 'c', 5000, 'PENDING'),  -- duplicate replay of older LSN!
             (4, 110, 20, 'c', 9000, 'PENDING'),
-            (5, 115, 20, 'd', 9000, 'DELETED'),  -- tombstoned delete!
+            (5, 115, 20, 'd', 9000, 'DELETED'),  -- order 20 was deleted!
             (6, 120, 30, 'c', 7500, 'PAID');
         `,
         starterSql: `-- Deduplicate CDC stream by highest LSN per order_id and filter out op = 'd'\nSELECT order_id, amount_cents, status\nFROM cdc_events;\n`,
@@ -587,7 +618,7 @@ WHERE rn = 1
   AND op != 'd'
 ORDER BY order_id ASC;`,
         solutionExplanationHtml: `
-          <p>Ordering by <code>lsn DESC</code> picks the authoritative latest WAL state (<code>lsn = 105</code> <code>PAID</code> for order 10, ignoring the duplicate <code>lsn = 100</code> replay) and excludes order 20 because its latest LSN (115) is a delete.</p>
+          <p>Ordering by <code>lsn DESC</code> picks the authoritative latest WAL state (<code>lsn = 105</code> <code>PAID</code> for order 10, ignoring the duplicate <code>lsn = 100</code> replay) and excludes order 20 because its latest LSN (115) is a delete. In real Debezium, a <em>tombstone</em> is a separate message with an empty value, sent after the <code>'d'</code> event so Kafka can clean up that key.</p>
         `,
         verify: function (SQL, userSql, setupSql) {
           const checks = [];
@@ -606,6 +637,7 @@ ORDER BY order_id ASC;`,
             ];
             const rowsOk = JSON.stringify(last.values) === JSON.stringify(expected);
             checks.push({ label: "Materializes exact live deduplicated orders", passed: rowsOk, detail: `Got: ${JSON.stringify(last.values)}` });
+            checks.push({ label: "Also correct on a second hidden dataset (no hard-coded rows)", passed: sameOnOtherData(SQL, setupSql, "INSERT INTO cdc_events VALUES (7, 130, 30, 'u', 8000, 'REFUNDED'), (8, 140, 40, 'c', 100, 'PENDING');", userSql, "lab-3") });
             return { passed: checks.every((c) => c.passed), checks };
           } catch (err) {
             checks.push({ label: "Query executes cleanly", passed: false, detail: err.message });
@@ -676,6 +708,7 @@ ORDER BY d.fiscal_quarter ASC, gross_margin_cents DESC;`,
             ];
             const rowsOk = JSON.stringify(last.values) === JSON.stringify(expected);
             checks.push({ label: "Quarterly category rollups & margins match exactly", passed: rowsOk, detail: `Got: ${JSON.stringify(last.values)}` });
+            checks.push({ label: "Also correct on a second hidden dataset (no hard-coded rows)", passed: sameOnOtherData(SQL, setupSql, "INSERT INTO fact_sales VALUES (4, 20270405, 2, 3, 20000);", userSql, "lab-4") });
             return { passed: checks.every((c) => c.passed), checks };
           } catch (err) {
             checks.push({ label: "Query executes cleanly", passed: false, detail: err.message });
@@ -695,12 +728,12 @@ ORDER BY d.fiscal_quarter ASC, gross_margin_cents DESC;`,
           {
             labelHtml: "PostgreSQL switches the entire primary cluster into read-only mode during <code>SELECT</code>",
             correct: false,
-            whyHtml: "In MVCC, <code>SELECT</code> does not block normal writes or take table locks."
+            whyHtml: "There is no such switch. A plain <code>SELECT</code> takes only an <code>ACCESS SHARE</code> table lock, which does not block reads or writes (it does conflict with DDL such as most <code>ALTER TABLE</code> forms)."
           },
           {
             labelHtml: "It evicts hot OLTP pages, saturates disk IOPS/CPU, and pins <code>VACUUM</code>&rsquo;s <code>xmin</code>",
             correct: true,
-            whyHtml: "Cache thrashing + I/O contention + holding back vacuum cleanup starves concurrent OLTP traffic even without lock blocking."
+            whyHtml: "Lost cache (mostly the operating system cache), I/O contention and held-back vacuum cleanup slow down OLTP traffic even though no lock blocks it."
           },
           {
             labelHtml: "Large <code>GROUP BY</code> scans permanently disable B-tree indexes across the table",
@@ -710,7 +743,7 @@ ORDER BY d.fiscal_quarter ASC, gross_margin_cents DESC;`,
           {
             labelHtml: "PostgreSQL serializes all client sessions to execute one SQL query at a time",
             correct: false,
-            whyHtml: "PostgreSQL handles thousands of concurrent queries simultaneously."
+            whyHtml: "Each session has its own server process, and many sessions run queries at the same time."
           }
         ]
       },
@@ -736,7 +769,7 @@ ORDER BY d.fiscal_quarter ASC, gross_margin_cents DESC;`,
           {
             labelHtml: "Columnar engines must read and decompress every column block instead of just two",
             correct: true,
-            whyHtml: "Columnar storage shines via projection pushdown: selecting 2 of 60 columns cuts I/O and decompression by 95%+. <code>SELECT *</code> forces reading all 60 columns and stitching rows back together."
+            whyHtml: "Columnar storage shines via projection pushdown: selecting 2 of 60 columns reads only those 2 (about 97% less data if all columns have the same size). <code>SELECT *</code> forces reading all 60 columns and stitching rows back together."
           }
         ]
       },
@@ -783,7 +816,7 @@ ORDER BY d.fiscal_quarter ASC, gross_margin_cents DESC;`,
           {
             labelHtml: "Dual-writes are non-atomic: crashes or timeouts between commit and produce lose events",
             correct: true,
-            whyHtml: "Two separate network systems cannot commit atomically via app code alone. Writing an <code>outbox_events</code> row inside the same DB transaction (or tailing Postgres WAL via Debezium CDC) guarantees zero lost events."
+            whyHtml: "Two separate network systems cannot commit atomically via app code alone. Writing an <code>outbox_events</code> row inside the same DB transaction (or reading the Postgres WAL via Debezium CDC) means no committed event is lost. It can arrive twice, so the consumer must be idempotent."
           },
           {
             labelHtml: "PostgreSQL <code>COMMIT</code> defaults to asynchronous disk durability under heavy load",
@@ -804,7 +837,7 @@ ORDER BY d.fiscal_quarter ASC, gross_margin_cents DESC;`,
           {
             labelHtml: "Postgres retains unconsumed WAL segments indefinitely unless <code>max_slot_wal_keep_size</code> is set",
             correct: true,
-            whyHtml: "An unconsumed replication slot prevents Postgres from recycling old WAL files in <code>pg_wal/</code>. Always set <code>max_slot_wal_keep_size</code> and alert on replication slot lag."
+            whyHtml: "An unconsumed replication slot prevents Postgres from recycling old WAL files in <code>pg_wal/</code>. Set <code>max_slot_wal_keep_size</code> and alert on replication slot lag; past the limit the slot is invalidated and Debezium must take a new snapshot."
           },
           {
             labelHtml: "Logical replication slots double the disk footprint of B-tree indexes every day",
@@ -840,7 +873,7 @@ ORDER BY d.fiscal_quarter ASC, gross_margin_cents DESC;`,
           {
             labelHtml: "Vectorized analytics on GB&ndash;TB Parquet/CSV data inside a worker with zero cluster ops",
             correct: true,
-            whyHtml: "DuckDB embeds directly in-process (like SQLite for OLAP!), reading Parquet from S3/disk with SIMD speed and zero idle server bills."
+            whyHtml: "DuckDB embeds directly in-process (like SQLite for OLAP!), reading Parquet from S3/disk with vectorized execution and no idle server to pay for."
           }
         ]
       }

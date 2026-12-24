@@ -3,6 +3,7 @@
 
   const STORAGE_KEY = "db_mastery_progress_v1";
   const THEME_KEY = "db_mastery_theme";
+  const DRAFT_KEY = "db_mastery_drafts_v1";
 
   let sqlEnginePromise = null;
 
@@ -27,6 +28,25 @@
   function saveProgress(data) {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    } catch (_) {
+      // Ignore storage quota errors
+    }
+  }
+
+  function getDrafts() {
+    try {
+      return JSON.parse(localStorage.getItem(DRAFT_KEY)) || {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function saveDraft(key, sql) {
+    const drafts = getDrafts();
+    if (sql === null) delete drafts[key];
+    else drafts[key] = sql;
+    try {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify(drafts));
     } catch (_) {
       // Ignore storage quota errors
     }
@@ -217,7 +237,16 @@
         db.run(setupSql);
       }
       const t0 = performance.now();
-      const results = db.exec(userSql);
+      // db.exec() drops result sets with 0 rows, so step through the statements to keep them
+      const results = [];
+      for (const stmt of db.iterateStatements(userSql)) {
+        const columns = stmt.getColumnNames();
+        const values = [];
+        while (stmt.step()) values.push(stmt.get());
+        if (values.length > 0 || (columns.length > 0 && !/^\s*PRAGMA\b/i.test(stmt.getNormalizedSQL()))) {
+          results.push({ columns, values });
+        }
+      }
       const elapsed = performance.now() - t0;
       const modified = db.getRowsModified();
       return { results, elapsed, modified };
@@ -320,6 +349,12 @@
       const hintBtn = card.querySelector("[data-action='hint-lab']");
       const solvedBadge = card.querySelector("[data-role='solved-badge']");
 
+      // Keep unfinished answers across page reloads
+      const draftKey = `${lessonId}/${labId}`;
+      const draft = getDrafts()[draftKey];
+      if (draft !== undefined) editor.value = draft;
+      editor.addEventListener("input", () => saveDraft(draftKey, editor.value));
+
       // Restore solved state if already passed
       const progress = getProgress();
       if (
@@ -354,7 +389,7 @@
           const SQL = await getSqlEngine();
           const report = spec.verify(SQL, editor.value, spec.setupSql || "");
           let html = report.passed
-            ? `<div class="output-ok">All checks passed! Senior-grade solution verified.</div>`
+            ? `<div class="output-ok">All checks passed.</div>`
             : `<div class="output-error">Some checks did not pass yet. Inspect the diagnostics below.</div>`;
 
           html += `<ul class="check-list">`;
@@ -422,11 +457,13 @@
           .querySelector("[data-action='load-solution']")
           .addEventListener("click", () => {
             editor.value = spec.solutionSql;
+            saveDraft(draftKey, editor.value);
           });
       });
 
       card.querySelector("[data-action='reset-lab']").addEventListener("click", () => {
         editor.value = spec.starterSql || "";
+        saveDraft(draftKey, null);
         outputPane.classList.add("hidden");
         outputPane.innerHTML = "";
       });

@@ -15,6 +15,8 @@ Your shared module has customers: the Android team and the iOS team. They judge 
 
 No `Flow`, no `CoroutineScope`, no Ktor type. An iOS developer understands it in a minute. You can replace everything behind it.
 
+It is called `PulseSubscription` because Apple's Combine framework already has a `Subscription`. Check your names against Apple's.
+
 `explicitApi()` in the build makes you write `public` or `internal` on every declaration. It is a little annoying, and that is its job.
 
 ## Clear promises

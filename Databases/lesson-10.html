@@ -78,14 +78,14 @@
       <section id="room-bridge" class="section-card">
         <h2><span class="badge badge-purple">Room Bridge</span> 1. Concurrency Without <code>SQLITE_BUSY</code> or Deadlock Cascades</h2>
         <p>
-          In Android Room, if two background workers (say <code>WorkManager</code> + a foreground ViewModel) try to write simultaneously without WAL or <code>busy_timeout</code>, SQLite throws <code>SQLiteDatabaseLockedException (SQLITE_BUSY)</code>.
+          SQLite allows one writer at a time. Inside one Room database object, writers simply take turns. But if a second process or a second database object holds the write lock longer than the busy timeout, SQLite throws <code>SQLiteDatabaseLockedException (SQLITE_BUSY)</code>. WAL mode does not change this: it helps readers, not a second writer.
           On PostgreSQL, you don&rsquo;t get a whole-file lock error&mdash;instead, transactions acquire <strong>fine-grained row-level locks</strong>.
         </p>
 
         <div class="callout room">
           <div class="callout-title">Why Fine-Grained Row Locks Create New Failure Modes</div>
           <p style="margin:0;">
-            With fine-grained row locks, two transactions touching different rows never block each other.
+            With fine-grained row locks, two transactions updating different rows normally do not block each other.
             However, if Transaction A locks row <code>1</code> and then waits on row <code>2</code>, while Transaction B locked row <code>2</code> and waits on row <code>1</code>, they form a <strong>deadlock cycle</strong>.
             And if 40 workers run <code>SELECT * FROM jobs WHERE status = 'queued' LIMIT 1 FOR UPDATE</code> without <code>SKIP LOCKED</code>, 39 workers stall waiting on the exact same first row!
           </p>
@@ -104,8 +104,9 @@
             <h4>Pessimistic Locking (PostgreSQL)</h4>
             <ul style="margin:0.4rem 0 0;padding-left:1.2rem;font-size:0.9rem;color:var(--text-muted);">
               <li><code>SELECT ... FOR UPDATE</code>: exclusive row lock until <code>COMMIT</code>/<code>ROLLBACK</code>.</li>
-              <li><code>SELECT ... FOR SHARE</code>: shared lock; blocks writers, allows other readers with <code>FOR SHARE</code>.</li>
-              <li><code>NOWAIT</code>: fail immediately with lock-not-available instead of blocking HTTP threads.</li>
+              <li><code>SELECT ... FOR SHARE</code>: shared lock; blocks writers, allows others to take <code>FOR SHARE</code> too.</li>
+              <li>A plain <code>SELECT</code> is not blocked by any of these row locks.</li>
+              <li><code>NOWAIT</code>: fail immediately with an error (<code>55P03</code>) instead of blocking HTTP threads.</li>
               <li><code>SKIP LOCKED</code>: skip rows locked by other transactions (perfect for queues!).</li>
             </ul>
           </div>
@@ -165,7 +166,7 @@ SELECT id, title, body, version FROM documents;</textarea>
         <div class="callout trap">
           <div class="callout-title">Senior Trap: Using OCC on Hot Contention Rows (Flash Sales)</div>
           <p style="margin:0;">
-            OCC shines when conflicts are rare (editing profiles, tickets, documents). If 5,000 users try to buy the last 10 concert tickets on <code>sku = 'VIP'</code> simultaneously, OCC causes a 99.8% retry storm! On hot rows, use atomic SQL (<code>WHERE stock &gt;= 1</code>), pessimistic <code>FOR UPDATE</code>, or sharded inventory buckets.
+            OCC shines when conflicts are rare (editing profiles, tickets, documents). If 5,000 users try to buy the last 10 concert tickets on <code>sku = 'VIP'</code> simultaneously, almost every attempt fails its version check and retries, which adds even more load! On hot rows, use atomic SQL (<code>WHERE stock &gt;= 1</code>), pessimistic <code>FOR UPDATE</code>, or sharded inventory buckets.
           </p>
         </div>
       </section>
@@ -179,10 +180,10 @@ SELECT id, title, body, version FROM documents;</textarea>
         <ul>
           <li><strong>Tx A</strong> (Transfer <code>1 &rarr; 2</code>): locks account <code>1</code>, then tries to lock account <code>2</code>.</li>
           <li><strong>Tx B</strong> (Transfer <code>2 &rarr; 1</code>): locks account <code>2</code>, then tries to lock account <code>1</code>.</li>
-          <li>PostgreSQL&rsquo;s deadlock detector wakes up after <code>deadlock_timeout</code> (default <code>1s</code>), aborts one victim with SQLSTATE <code>40P01</code>, and lets the other proceed.</li>
+          <li>After a transaction has waited <code>deadlock_timeout</code> (default <code>1s</code>), PostgreSQL checks for a cycle, aborts one victim with SQLSTATE <code>40P01</code>, and lets the other proceed.</li>
         </ul>
         <p>
-          <strong>The Mathematical Cure: Deterministic Lock Ordering.</strong> If every transaction ALWAYS acquires locks in sorted primary-key order (<code>MIN(from_id, to_id)</code> first, <code>MAX(from_id, to_id)</code> second), a cycle in the Wait-For Graph is <em>mathematically impossible</em>!
+          <strong>The Mathematical Cure: Deterministic Lock Ordering.</strong> If every transaction ALWAYS acquires locks in sorted primary-key order (<code>MIN(from_id, to_id)</code> first, <code>MAX(from_id, to_id)</code> second), these locks cannot form a cycle. The rule must cover <em>every</em> code path and table that locks these rows. Keep a retry for <code>40P01</code> anyway: foreign keys, triggers and bulk updates also take locks you may not have ordered.
         </p>
 
         <div class="code-demo" data-demo-id="demo-lock-order">
@@ -232,7 +233,7 @@ ORDER BY tx_id;</textarea>
 
         <h3>Pattern A: PostgreSQL Job Queue with <code>FOR UPDATE SKIP LOCKED</code></h3>
         <p>
-          Need a reliable transactional job queue without deploying Kafka on day 1? PostgreSQL&rsquo;s <code>SKIP LOCKED</code> lets 100 concurrent workers claim distinct jobs with zero blocking and zero duplicate execution:
+          Need a reliable transactional job queue without deploying Kafka on day 1? PostgreSQL&rsquo;s <code>SKIP LOCKED</code> lets 100 concurrent workers claim distinct jobs without waiting for each other. No two workers claim the same row at once, but a job can still <em>run</em> twice if a worker crashes halfway and the job is retried, so make job handlers idempotent (safe to run twice):
         </p>
         <pre><code>-- PostgreSQL Production Worker Claim (runs inside a single atomic CTE):
 WITH next_job AS (
@@ -299,7 +300,7 @@ RETURNING id, queue, priority, status, worker_id, attempts;</textarea>
 
         <h3>Pattern B: Idempotency Keys (Stopping Double Charges on Network Retries)</h3>
         <p>
-          Mobile clients lose Wi-Fi mid-checkout and retry <code>POST /charge</code> with the same <code>Idempotency-Key</code> UUID. Store an <code>idempotency_keys</code> table with a <code>UNIQUE</code> key and insert into it <strong>inside the exact same DB transaction</strong> using <code>ON CONFLICT DO NOTHING RETURNING ...</code>.
+          Mobile clients lose Wi-Fi mid-checkout and retry <code>POST /charge</code> with the same <code>Idempotency-Key</code> UUID. Store an <code>idempotency_keys</code> table with a <code>UNIQUE</code> key and insert into it <strong>inside the exact same DB transaction</strong> using <code>ON CONFLICT DO NOTHING RETURNING ...</code>. A returned row means &ldquo;new request&rdquo;; no row means &ldquo;already handled&rdquo;, so read and return the stored result. PostgreSQL 19+ can do both in one statement with <a href="https://www.postgresql.org/docs/current/sql-insert.html" target="_blank" rel="noopener"><code>ON CONFLICT (idem_key) DO SELECT RETURNING ...</code></a>, which returns the existing row.
         </p>
 
         <div class="code-demo" data-demo-id="demo-idempotency">
@@ -329,7 +330,7 @@ INSERT INTO idempotency_keys (idem_key, status)
 VALUES ('req-abc-123', 'applied')
 ON CONFLICT (idem_key) DO NOTHING;
 
--- Only apply charge if changes() = 1 (we check via INSERT ... WHERE NOT EXISTS on charges):
+-- Only insert the charge if this key has no charge yet:
 INSERT INTO charges (idem_key, account_id, amount_cents)
 SELECT 'req-abc-123', 1, 2500
 WHERE EXISTS (SELECT 1 FROM idempotency_keys WHERE idem_key = 'req-abc-123')
@@ -351,20 +352,23 @@ SELECT id, idem_key, account_id, amount_cents FROM charges;</textarea>
 
         <h3>Pattern C: PostgreSQL Advisory Locks</h3>
         <p>
-          Need a distributed mutex across 20 backend pods without standing up ZooKeeper or Redis Redlock? PostgreSQL provides RAM-only <strong>Advisory Locks</strong> keyed by 64-bit integer:
+          Need a distributed mutex across 20 backend pods without standing up ZooKeeper or Redis Redlock? PostgreSQL provides <strong><a href="https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS" target="_blank" rel="noopener">Advisory Locks</a></strong>: locks on a number you choose (64-bit), kept in memory and not tied to any row. PostgreSQL does not enforce them; they only work if every pod asks for the same number:
         </p>
         <pre><code>-- Transaction-scoped advisory lock (automatically released on COMMIT or ROLLBACK!):
 BEGIN;
   SELECT pg_try_advisory_xact_lock(hashtext('nightly-billing-cron'));
-  -- Returns true on the single winning pod, false immediately on the other 19 pods!
+  -- true on one pod, false at once on pods that ask while the lock is held.
+  -- Do the work HERE, before COMMIT. A pod that asks after COMMIT also gets true,
+  -- so record the run too, e.g. INSERT INTO cron_runs (job, run_date) with a UNIQUE key.
 COMMIT;</code></pre>
 
         <div class="callout trap">
           <div class="callout-title">Production Queue &amp; Lock Hardening (Lease Recovery, <code>FOR NO KEY UPDATE</code> &amp; Diagnostics)</div>
           <ul style="margin:0.35rem 0 0;padding-left:1.25rem;">
             <li><strong>Crashed-Worker Lease Reaper:</strong> If a worker holding a job crashes after marking <code>status = 'running'</code>, that job stays stuck forever unless you stamp <code>lease_expires_at = now() + interval '30 seconds'</code> and run a reaper (or claim <code>WHERE status = 'queued' OR (status = 'running' AND lease_expires_at &lt; now())</code>) up to <code>max_attempts</code> before moving to <code>DEAD_LETTER</code>.</li>
-            <li><strong>Advisory Lock Collisions:</strong> <code>hashtext()</code> is 32-bit (~65k birthday collision risk); use two-argument <code>pg_try_advisory_xact_lock(namespace_int, entity_id)</code> or 64-bit <code>hashtextextended(..., 0)</code> for per-tenant/per-entity locks.</li>
-            <li><strong>Parent/Child Lock Strength:</strong> Use <code>FOR NO KEY UPDATE</code> (instead of <code>FOR UPDATE</code>) when updating non-PK columns so child tables taking <code>FOR KEY SHARE</code> FK checks aren&rsquo;t blocked, and always index FK columns! Inspect live production lock queues via <code>SELECT pid, pg_blocking_pids(pid), wait_event FROM pg_stat_activity;</code>.</li>
+            <li><strong>Advisory Lock Collisions:</strong> <code>hashtext()</code> is only 32-bit: with about 77,000 different keys, there is a 50% chance that two share a number and block each other. Use two-argument <code>pg_try_advisory_xact_lock(namespace_int, entity_id)</code> (both 32-bit integers) or 64-bit <code>hashtextextended(..., 0)</code> for per-tenant/per-entity locks.</li>
+            <li><strong>Parent/Child Lock Strength:</strong> Inserting a child row takes <code>FOR KEY SHARE</code> on its parent row. An explicit <code>FOR UPDATE</code> on the parent blocks that; <code>FOR NO KEY UPDATE</code> does not, so use it when you will only change non-key columns. Also index FK columns, or deleting a parent scans the whole child table.</li>
+            <li><strong>Who Blocks Whom:</strong> <code>SELECT pid, pg_blocking_pids(pid), wait_event, query FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) &gt; 0;</code> lists every waiting session and its blockers. PostgreSQL 19 also logs waits longer than <code>deadlock_timeout</code> by default (<code>log_lock_waits = on</code>).</li>
           </ul>
         </div>
       </section>
@@ -442,11 +446,22 @@ SELECT * FROM jobs ORDER BY priority DESC, id ASC;</textarea>
         <h2><span class="badge badge-blue">Summary</span> 8. Lesson 10 Senior Engineering Checklist</h2>
         <ul>
           <li>Use Optimistic Concurrency Control (<code>version = version + 1 WHERE id = ? AND version = ?</code>) for low-contention edits and user forms with think-time.</li>
-          <li>Eliminate deadlocks permanently by acquiring multi-row locks in deterministic sorted ID order (<code>ORDER BY id ASC</code> or <code>LEAST(a,b)</code>/<code>GREATEST(a,b)</code>).</li>
+          <li>Prevent deadlocks by acquiring multi-row locks in deterministic sorted ID order (<code>ORDER BY id ASC</code> or <code>LEAST(a,b)</code>/<code>GREATEST(a,b)</code>), and still retry on <code>40P01</code>.</li>
           <li>Never build a DB worker queue with plain <code>FOR UPDATE</code>&mdash;always add <code>SKIP LOCKED</code> so workers never queue up behind each other.</li>
           <li>Always store <code>idempotency_keys</code> in the same atomic transaction as financial/order mutations using <code>ON CONFLICT DO NOTHING</code>.</li>
           <li>Prefer transaction-scoped advisory locks (<code>pg_try_advisory_xact_lock</code>) over session-scoped ones (especially behind PgBouncer!).</li>
         </ul>
+        <div class="callout senior">
+          <div class="callout-title">Primary Source &amp; Follow-Up Questions</div>
+          <p style="margin:0;">
+            <strong>Primary Source:</strong> <a href="https://www.postgresql.org/docs/current/explicit-locking.html" target="_blank" rel="noopener">PostgreSQL Docs &mdash; Explicit Locking</a>, <a href="https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE" target="_blank" rel="noopener">PostgreSQL Docs &mdash; FOR UPDATE, NOWAIT &amp; SKIP LOCKED</a> &amp; <a href="https://docs.stripe.com/api/idempotent_requests" target="_blank" rel="noopener">Stripe API &mdash; Idempotent Requests</a>.
+            <strong>Ask your AI teacher</strong> about any step or quiz option that is still unclear.
+          </p>
+        </div>
+        <div class="callout postgres">
+          <div class="callout-title">Now Do It for Real</div>
+          <p style="margin:0;"><a href="practice/index.html#p4">Practice 4</a>: race conditions between real connections, on a PostgreSQL server on your own machine. Do it before the next lesson.</p>
+        </div>
         <div style="margin-top:1.25rem;display:flex;gap:0.75rem;flex-wrap:wrap;">
           <a class="btn" href="lesson-09.html">&larr; Lesson 9</a>
           <a class="btn" href="master-plan.html">Master Plan</a>
@@ -472,7 +487,7 @@ SELECT * FROM jobs ORDER BY priority DESC, id ASC;</textarea>
             <li>Reserve <code>2</code> units of <code>'SKU-GPU'</code> expecting <code>version = 3</code> (incrementing <code>version</code> to <code>4</code> and reducing <code>stock</code> to <code>3</code>).</li>
             <li>Attempt to reserve <code>1</code> unit of <code>'SKU-SSD'</code> using a <strong>stale</strong> expectation <code>version = 0</code> (this must match <code>0</code> rows and leave <code>'SKU-SSD'</code> untouched at <code>stock = 10, version = 1</code>!).</li>
           </ol>
-          <p><em>Note:</em> Always include both <code>AND version = ...</code> and <code>AND stock &gt;= ...</code> in your <code>WHERE</code> clause&mdash;the grader also verifies a version mismatch on <code>'SKU-GPU'</code> won&rsquo;t silently overwrite!</p>
+          <p><em>Note:</em> Always include both <code>AND version = ...</code> and <code>AND stock &gt;= ...</code> in your <code>WHERE</code> clause&mdash;the grader also replays your SQL after another request changed the version or sold most of the stock.</p>
         `,
         setupSql: `
           CREATE TABLE inventory (
@@ -529,6 +544,21 @@ WHERE sku = 'SKU-SSD' AND version = 0 AND stock >= 1;`,
               label: "Concurrency test: skips SKU-GPU update when version changed to 99",
               passed: raceOk,
               detail: raceOk ? "CAS rejected stale version=3 when DB was at version=99." : `Expected (5, 99), got ${JSON.stringify(raceGpu)}`
+            });
+
+            // Same script when only 1 GPU is left, and when SKU-SSD really is at version 0
+            dbRace.run("UPDATE inventory SET stock = 1, version = 3 WHERE sku = 'SKU-GPU'; UPDATE inventory SET stock = 10, version = 0 WHERE sku = 'SKU-SSD';");
+            let after = "CHECK error";
+            try {
+              dbRace.run(userSql);
+              after = JSON.stringify(dbRace.exec("SELECT sku, stock, version FROM inventory ORDER BY sku;")[0].values);
+            } catch (_) {
+              // an unguarded reservation violates CHECK (stock >= 0)
+            }
+            checks.push({
+              label: "Guard test: skips SKU-GPU when only 1 is left, and SKU-SSD succeeds when its version really is 0",
+              passed: after === JSON.stringify([["SKU-GPU", 1, 3], ["SKU-SSD", 9, 1]]),
+              detail: `Got: ${after}`
             });
 
             return { passed: checks.every((c) => c.passed), checks };
@@ -815,7 +845,7 @@ ON CONFLICT (idem_key) DO NOTHING;
 
 COMMIT;`,
         solutionExplanationHtml: `
-          <p>Combining <code>ON CONFLICT DO NOTHING</code> on the unique <code>idem_key</code> with a guarded debit before recording the ledger entry guarantees exactly-once balance mutation even if the same request arrives 10 times.</p>
+          <p>Combining <code>ON CONFLICT DO NOTHING</code> on the unique <code>idem_key</code> with a guarded debit before recording the ledger entry changes the balance only once, even if the same request arrives 10 times. In a real service, also check that the debit touched 1 row: with too little money it touches 0, and you must <code>ROLLBACK</code> instead of writing the ledger entry.</p>
         `,
         verify: function (SQL, userSql, setupSql) {
           const checks = [];
@@ -893,7 +923,7 @@ COMMIT;`,
 
       "quiz-2": {
         tag: "Deadlock Prevention",
-        questionHtml: "Two services frequently transfer money between accounts: Request 1 moves $50 from Account <code>10</code> to <code>20</code>; Request 2 moves $30 from Account <code>20</code> to <code>10</code>. How do you eliminate deadlocks completely?",
+        questionHtml: "Two services frequently transfer money between accounts: Request 1 moves $50 from Account <code>10</code> to <code>20</code>; Request 2 moves $30 from Account <code>20</code> to <code>10</code>. How do you stop these two from deadlocking each other?",
         options: [
           {
             labelHtml: "Lower the session isolation level to <code>READ UNCOMMITTED</code> for transfer transactions.",
@@ -947,7 +977,7 @@ COMMIT;`,
 
       "quiz-4": {
         tag: "Idempotency Keys",
-        questionHtml: "Where must you insert the row into <code>idempotency_keys</code> to guarantee a retried payment request cannot charge a customer twice?",
+        questionHtml: "The charge is a row in your own database. Where must you insert the <code>idempotency_keys</code> row so that a retry never charges twice, and a crashed first attempt can still be retried?",
         options: [
           {
             labelHtml: "In Redis only, right after the payment database transaction commits.",
@@ -992,9 +1022,9 @@ COMMIT;`,
             whyHtml: "<code>PRAGMA busy_timeout</code> is SQLite syntax for whole-database write locks, not PostgreSQL row-level locking."
           },
           {
-            labelHtml: "<code>SELECT ... FROM tickets FOR UPDATE NOWAIT</code>",
+            labelHtml: "<code>SELECT ... FROM tickets WHERE id=$1 FOR UPDATE NOWAIT</code>",
             correct: true,
-            whyHtml: "<code>NOWAIT</code> instructs PostgreSQL to throw lock-not-available (<code>55P03</code>) immediately if the target row is already locked, instead of blocking the worker thread."
+            whyHtml: "<code>NOWAIT</code> instructs PostgreSQL to throw lock-not-available (<code>55P03</code>) immediately if the target row is already locked, instead of blocking. The lock lasts only until <code>COMMIT</code>, so also store <code>claimed_by</code> on the ticket and check it."
           }
         ]
       },
@@ -1011,7 +1041,7 @@ COMMIT;`,
           {
             labelHtml: "Because it auto-releases on <code>COMMIT</code>/<code>ROLLBACK</code> and works with PgBouncer.",
             correct: true,
-            whyHtml: "Session-level advisory locks stay pinned to a backend connection even after a transaction ends&mdash;causing leaked locks if an app crashes before unlocking or if PgBouncer transaction pooling hands that backend connection to another client!"
+            whyHtml: "Session-level advisory locks stay pinned to a backend connection even after a transaction ends&mdash;so the lock leaks if your code throws before unlocking and the connection goes back to the pool, or if PgBouncer transaction pooling hands that connection to another client!"
           },
           {
             labelHtml: "Because session advisory locks block concurrent <code>SELECT</code> queries on tables.",

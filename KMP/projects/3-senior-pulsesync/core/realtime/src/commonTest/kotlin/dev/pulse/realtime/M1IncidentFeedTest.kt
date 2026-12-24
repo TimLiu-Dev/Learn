@@ -60,6 +60,13 @@ class M1IncidentFeedTest {
         advanceTimeBy(10); assertEquals(FeedState(listOf(api), true), seen.last())
     }
 
+    @Test fun a_server_that_stays_behind_does_not_cause_a_tight_loop() = runTest {
+        // Every snapshot is older than the heartbeat after it.
+        start(*Array(50) { { emit(Snapshot(5, listOf(db))); emit(Heartbeat(6)); awaitCancellation() } })
+        advanceTimeBy(5_500)
+        assertTrue(connectedAt.size in 2..8, "Connected ${connectedAt.size} times in 5 seconds")
+    }
+
     @Test fun losing_the_connection_keeps_the_list() = runTest {
         start({ emit(Snapshot(5, listOf(db))); throw IOException("lost") })
         runCurrent()

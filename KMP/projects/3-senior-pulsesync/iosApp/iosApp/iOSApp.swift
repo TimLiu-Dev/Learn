@@ -15,7 +15,7 @@ struct iOSApp: App {
 final class IncidentsModel {
     private(set) var state: IncidentsState
     @ObservationIgnored private let sdk: PulseSdk
-    @ObservationIgnored private var subscription: Subscription?
+    @ObservationIgnored private var subscription: PulseSubscription?
 
     init() {
         let sdk = PulseSdk.companion.demo()

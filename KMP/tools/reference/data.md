@@ -25,9 +25,9 @@ Repeat a write only if it carries an id made on the phone.
 ## Sync in ten lines
 
 1. The screen reads only from the database.
-2. An edit changes the row, sets `dirty`, and raises `localRevision`.
+2. An edit changes the row and sets `dirty`. Store each change in `sentJson` before sending it; no answer means send the same again.
 3. Push: send the fields and the `version` they are based on.
-4. Accepted: store the new version. Clear `dirty` only if `localRevision` did not move.
+4. Accepted: store the new version. Clear `dirty` only if the note still says what you sent.
 5. Conflict: merge base, local and remote, field by field. Then push again.
 6. If both changed the same text, the server's wins and yours is kept to show.
 7. A delete is a mark until the server confirms it.
