@@ -122,7 +122,7 @@
 
             <label for="sim-arch">Denoiser Family</label>
             <select id="sim-arch">
-              <option value="flow">Rectified Flow (FLUX.2 / Wan 2.2)</option>
+              <option value="flow">Rectified flow (FLUX, Z-Image)</option>
               <option value="ddpm">Classic Diffusion (SDXL / SD 1.5)</option>
             </select>
 
@@ -140,7 +140,7 @@
             <div class="sim-canvas-row">
               <div class="sim-canvas-box">
                 <canvas id="canvas-latent" width="48" height="48"></canvas>
-                <div class="sim-caption"><strong>1. Latent Space</strong><br/><span id="latent-shape">16 &times; 64 &times; 64</span></div>
+                <div class="sim-caption"><strong>1. Latent Space</strong><br/><span id="latent-shape">32 &times; 64 &times; 64</span></div>
               </div>
               <div class="sim-canvas-box">
                 <canvas id="canvas-pixel" width="160" height="160"></canvas>
@@ -181,7 +181,7 @@
       valSteps.textContent = String(steps);
       valT.textContent = `${currentStep} / ${steps}`;
       valCfg.textContent = cfg.toFixed(1);
-      latentShapeEl.textContent = arch === "flow" ? "16 × 64 × 64 (FLUX/Wan VAE)" : "4 × 64 × 64 (SDXL VAE)";
+      latentShapeEl.textContent = arch === "flow" ? "32 × 64 × 64 (FLUX.2 / FLUX 3 VAE)" : "4 × 64 × 64 (SDXL VAE)";
 
       // Rectified Flow reaches structure faster in fewer steps than classic DDPM
       const rawRatio = steps === 0 ? 0 : currentStep / steps;

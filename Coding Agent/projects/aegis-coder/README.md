@@ -22,7 +22,7 @@ python aegis.py run ../micro-coder/tasks/bookings/project "Two guests got the sa
 python aegis.py resume runs/20270301-101500                    # after a stop or a crash. Needs milestone 6
 ```
 
-`aegis.py` works on a copy and writes every step to `log.sqlite` before it goes on. Stop it in the middle with `kill -9` and continue. Before milestone 6 is finished, add `--no-log`. To see milestone 3 at work, add `--compact 4000 --no-log`.
+`aegis.py` works on a copy and writes every step to `log.sqlite` before it goes on. Stop it in the middle with `kill -9` and continue. Before milestone 6 is finished, add `--no-log`. To see milestone 3 at work, use the task `cart-total` with `--compact 4000 --no-log`. The smaller tasks do not reach this limit.
 
 ## The report
 

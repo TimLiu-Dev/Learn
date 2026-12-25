@@ -1,12 +1,42 @@
-# Working Notes & Learner Preferences
+# Working notes
 
-- **Background:** Junior Android developer (2026) targeting Senior AI Photo & Video Generation practitioner and engineer in 2027.
-- **Confirmed Hardware (Dual 128GB Unified Memory):**
-  - **MacBook Pro M5 Max (128GB Unified Memory):** Apple Silicon MPS (`PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0`, use GGUF `Q4_K_M`/`Q5_K_M`/`Q8_0` or native BF16 on M5 Max, avoid FP8 on MPS and avoid blind `--force-fp16` on FLUX/Wan to prevent NaNs, disable BlockSwap, use step-distilled LoRAs like LightX2V/Wan-Lightning for Wan 2.2).
-  - **ASUS ROG Flow Z13 (AMD Ryzen AI Max+ 395 / Strix Halo, Radeon 8060S `gfx1151`, 128GB Unified Memory):** Carve 96GB–112GB VRAM in BIOS/Adrenalin, ROCm 7.x / custom Strix Halo ComfyUI setups, FP8/GGUF quants. Great for local Windows/Linux ComfyUI & private unrestricted local workflows.
-- **Confirmed Subscriptions:** Google AI Pro (consumer web/Gemini/Veo access; clarify Google AI Studio / Vertex AI API key billing separately when writing Python SDK code). Open to adding other APIs/subscriptions as needed.
-- **Confirmed Capstones:**
-  - Disregard building an Android/Web software app capstone.
-  - **Public Portfolio Capstones (Packs 1–3):** (1) LinkedIn photos, (2) Tinder dating photos, (3) Multi-shot Cat photos & videos.
-  - **Private Optional Side Track (Appendix):** (4) Private uncensored/NSFW local photos & videos (kept strictly offline/encrypted, outside public recruiter repos).
-- **Curriculum Structure:** 17 core lessons (Modules 0–6) + 1 isolated Appendix lesson (`appendix-01-uncensored-local-workflows.html`), each paired with runnable code/configs, hands-on verification labs, and 4–5 diagnostic multiple-choice quizzes.
+## Learner
+- Junior Android developer. Has not started the lessons (as of 2026-12-25).
+- Prefers short HTML lessons, "do it now" labs, and quizzes that explain each option.
+- Phone: another course's notes mention a Galaxy S25 Ultra. Confirm before giving phone-specific advice.
+
+## Machines
+- **MacBook Pro M5 Max, 128 GB** (checked 2026-12-25): macOS 27.3, system Python 3.9.6 (too old), Homebrew Python 3.11, no `uv`. Comfy Desktop installed, ComfyUI 0.46.4 (newest was 0.50.0), shared models in `~/ComfyUI-Shared`. Existing models are mostly SDXL/Pony, InstantID and Wan 2.1.
+- **ROG Flow Z13, 128 GB** (from the learner, not checked): Windows can give up to 96 GB to graphics.
+- Google AI Pro covers the Gemini app. API use is billed separately.
+
+## Course design
+- Four tracks: Photos 01-14, Video 15-19, Senior professional 20-25, Private studio 26 (optional). Profile photos come first.
+- Fast route: 01, 02, 03, 14. Part C (09-11) only if likeness drifts, or for the professional track.
+- The learner asked to remove nothing. The first version is in `archive/` with a warning banner.
+- Private studio: setup, licences, safety and law only. No sexual prompts, workflows or images.
+- `rank_likeness.py` uses InsightFace models: personal use only, never in paid work.
+- Quiz rule: four options, equal word counts, varied correct position.
+
+## Tested on 2026-12-25 (on the Mac)
+- `prep_photos.py`, `export_photos.py`, `face_mask.py`, `rank_likeness.py`: ran on sample images.
+- `comfy_sweep.py`: ran against a small fake ComfyUI server, including previews and an error.
+- `hosted_edit.py`: request format checked against a fake server.
+- `mflux` command options exist in the current release, and the Lesson 11 training settings pass `mflux-train --dry-run`. No model was downloaded or run.
+- `sharpness_gate` node and `comfy_sweep.py`: ran in the installed ComfyUI 0.46 on the CPU, with a separate data folder.
+- `job_server.py`: ran against real ComfyUI. Checked retries, a reused key, bad input, the daily limit, a failing job, a refused webhook and restart recovery.
+- `blind_ab.py`: clicked through in Chrome and scored. `join_clips.sh`: joined clips of different sizes, one without sound.
+- All pages opened in Chrome at desktop and phone width; quizzes and sliders respond.
+
+## Not tested: check together when the learner gets there
+- Paid calls to Google, OpenAI and Black Forest Labs.
+- Real `mflux` generation, ComfyUI workflows, LoRA training (Mac and rented GPU), RunPod steps, all Z13 steps.
+- Everything that needs a video model: `ltx-2-mlx`, Wan, Wan Animate 2, SCAIL-2, LongCat, MiniMax H3. Commands and settings come from their documentation and ComfyUI's templates.
+- FaceFusion, Comfy API deployment, RunPod Serverless, `gitleaks`, the encrypted disk image steps.
+- The full text of the FLUX Kommunity licence (behind the model page sign-in).
+- Quality of any model on the learner's face. I found no independent test of likeness for the current hosted models.
+
+## Recheck in 2027
+- LongCat avatar: has built-in ComfyUI support arrived? LTX-2.5 on the Mac: newer `ltx-2-mlx` release?
+- `gpt-image-2` ends 2027-02-10; `gemini-2.5-flash-image` ends 2027-03-15.
+- Recheck model lists at Lessons 03, 07, 15 and 16, licences at 23, prices at 03 and 10, Tinder and LinkedIn rules at 01.

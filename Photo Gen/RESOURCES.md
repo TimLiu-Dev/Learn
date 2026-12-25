@@ -1,56 +1,54 @@
-# AI Photo & Video Generation Resources
+# Resources: AI photo and video studio
+
+All links checked 2026-12-25.
 
 ## Knowledge
 
-### Core Architecture & Code (Python / Diffusers)
-- [Hugging Face Diffusers Documentation](https://huggingface.co/docs/diffusers)
-  Primary Python library and conceptual reference for diffusion pipelines, schedulers, VAEs, LoRA loading, and memory optimization. Use for: Lessons 01–02 and all Python inference scripts.
-- [Hugging Face Diffusers GitHub](https://github.com/huggingface/diffusers)
-  Source code for modern pipelines (FLUX, SDXL, SD 3.5, Wan, HunyuanVideo). Use for: inspecting exact pipeline signatures and scheduler implementations.
+### Rules and evidence
+- [LinkedIn: profile photo rules](https://www.linkedin.com/help/linkedin/answer/a1377087) and [photo sizes](https://www.linkedin.com/help/linkedin/answer/a549049). Use for: Lessons 01, 14.
+- [Tinder Terms of Use](https://policies.tinder.com/terms/us/en/). Use for: responsibility for AI content.
+- [Tinder Face Check announcement](https://www.prnewswire.com/news-releases/tinder-to-expand-facial-verification-feature-across-the-us-setting-a-new-standard-for-dating-safety-302590842.html). Use for: why photos must match your face.
+- [White, Sutherland & Burton 2017](https://pmc.ncbi.nlm.nih.gov/articles/PMC5391387). Strangers choose better profile photos of you than you do. Use for: Lesson 14.
+- [Ward et al. 2018](https://pmc.ncbi.nlm.nih.gov/articles/PMC5876805). Selfie distance and nose size. Use for: Lesson 02.
 
-### Commercial APIs (Late 2026 Current Standards)
-- [Google Gemini API — Imagen 4, Gemini Flash Image & Veo 3.1 Docs](https://ai.google.dev/gemini-api/docs)
-  Official `google-genai` SDK documentation covering `imagen-4.0-generate-001`, `gemini-3.1-flash-image` (Nano Banana 2), `veo-3.1-generate-001`, and `gemini-omni-1.2-flash`. Use for: Module 1 commercial image/video APIs.
-- [OpenAI Platform — Images & Responses API Docs](https://platform.openai.com/docs/guides/images)
-  Current reference for GPT-Image-2.6 (`gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`) conversational and programmatic image editing (note: `gpt-image-1` and Sora APIs were retired in 2026). Use for: Module 1 OpenAI image pipelines.
-- [ByteDance Seed / Seedance API Gateways (fal.ai)](https://www.fal.ai/)
-  Primary developer gateway for Seedance 2.0 / 2.5 (joint audio-video, multi-reference up to 50 assets, 30s clips) and Seedream image models. Use for: Module 1 & Cat Video API projects.
+### Hosted models
+- [Google: image generation](https://ai.google.dev/gemini-api/docs/image-generation), [prices](https://ai.google.dev/gemini-api/docs/pricing), [shutdown dates](https://ai.google.dev/gemini-api/docs/deprecations).
+- [OpenAI: image generation](https://developers.openai.com/api/docs/guides/image-generation), [shutdown dates](https://developers.openai.com/api/docs/deprecations).
+- [FLUX 3.1 image editing](https://docs.bfl.ml/flux_3_1/flux31_image_edit.md). Use for: masks that lock the face.
 
-### Open-Weight Models, ComfyUI & Node Workflows
-- [ComfyUI Official Documentation](https://docs.comfy.org)
-  Official manual for ComfyUI node graphs, headless JSON/WebSocket API execution, custom nodes, and memory management. Use for: Modules 2–6 local/cloud node pipelines.
-- [ComfyUI Core Repository (Comfy-Org)](https://github.com/Comfy-Org/ComfyUI)
-  Primary codebase and release tracker for native FLUX.2, Wan 2.2 MoE, HunyuanVideo, and GGUF/FP8 support. Use for: installation, troubleshooting, and API automation.
-- [ComfyUI-Manager](https://github.com/ltdrdata/ComfyUI-Manager)
-  Standard package manager for installing custom node packs (`ComfyUI-GGUF`, `ComfyUI-Impact-Pack`, `ComfyUI-VideoHelperSuite`, `ComfyUI-KJNodes`, `ComfyUI-MMAudio`).
-- [Black Forest Labs — FLUX.2 Documentation](https://docs.bfl.ml/)
-  Official technical docs for FLUX.2 (`pro`, `max`, `flex`, `dev` 32B open-weight, and `klein` 4B/9B distilled/base) unified generation and multi-reference editing. Use for: Module 2 & LinkedIn/Tinder photorealistic portrait workflows.
-- [Wan-Video Official Organization (Alibaba)](https://github.com/Wan-Video)
-  Official open-weight Wan 2.1 / 2.2 (A14B MoE & TI2V-5B) text-to-video and image-to-video repositories and tooling. Use for: Module 5 open-weight cat video and hybrid keyframe-to-video pipelines.
+### Local models and tools
+- [FLUX 3 Image Klein](https://docs.bfl.ml/flux_3/flux3_image_klein.md) and its [LoRA guide](https://docs.bfl.ml/flux_3/flux3_image_klein_lora_guide.md) (trains a style, not a person).
+- [Z-Image model card](https://huggingface.co/Tongyi-MAI/Z-Image).
+- [mflux](https://github.com/mflux-community/mflux). Image models on Apple silicon.
+- [ComfyUI documentation](https://docs.comfy.org).
+- [ai-toolkit](https://github.com/ostris/ai-toolkit). LoRA training on NVIDIA GPUs.
+- [InsightFace](https://github.com/deepinsight/insightface). Likeness scores; models are for non-commercial research.
+- [RunPod documentation](https://docs.runpod.io/).
+- [Strix Halo wiki](https://strixhalo.wiki/). Community notes for the Z13's chip.
 
-### Custom Training, Local 128GB Hardware, Evals & Deployment
-- [Ostris AI-Toolkit (`ostris/ai-toolkit`)](https://github.com/ostris/ai-toolkit)
-  De facto standard YAML-driven training suite for FLUX.1 / FLUX.2 (`klein` & `dev`) and Wan video LoRAs with on-the-fly quantization. Use for: Module 3 & 4 identity/pet LoRA training.
-- [Kohya_ss (`kohya-ss/sd-scripts`)](https://github.com/kohya-ss/sd-scripts)
-  Canonical trainer for SDXL, Pony V6 XL, and Illustrious LoRAs.
-- [Strix Halo Wiki — Ryzen AI Max+ 395 Local AI](https://strixhalo.wiki/)
-  Community hardware/software reference for `gfx1151` Radeon 8060S UMA VRAM allocation, ROCm 7.x, and FP8/GGUF ComfyUI tuning. Use for: ROG Flow Z13 local setup.
-- [RunPod Documentation](https://docs.runpod.io/)
-  Cloud GPU pod templates, network volumes, `runpodctl`, and serverless endpoint deployment. Use for: Module 3 fast cloud LoRA training and Module 6 serverless inference.
-- [InsightFace (`deepinsight/insightface`)](https://github.com/deepinsight/insightface)
-  Standard ArcFace face embedding toolkit (`buffalo_l`) for automated cosine-similarity identity evaluation across portrait sweeps.
+### Video
+- [Gemini Omni guide](https://ai.google.dev/gemini-api/docs/omni). Use for: Lesson 15.
+- [LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5), its [licence](https://github.com/Lightricks/LTX-2/blob/main/LICENSE-2_x) and the [Mac port ltx-2-mlx](https://github.com/dgrauet/ltx-2-mlx). Use for: Lesson 16.
+- [Wan 2.2](https://huggingface.co/Wan-AI/Wan2.2-I2V-A14B) and [Wan Animate 2](https://huggingface.co/Comfy-Org/Wan-Animate-2). Use for: Lessons 16, 18.
+- [MiniMax H3](https://huggingface.co/MiniMaxAI/MiniMax-H3). Check the country limits in its licence first.
+- [LongCat-Video-Avatar](https://huggingface.co/meituan-longcat/LongCat-Video-Avatar). Use for: talking clips, Lesson 18.
+- [SCAIL-2](https://huggingface.co/zai-org/SCAIL-2) and [FaceFusion](https://docs.facefusion.io/). Use for: Lesson 19.
 
-## Wisdom (Communities)
-- [r/StableDiffusion](https://www.reddit.com/r/StableDiffusion/)
-  Broad practitioner subreddit for model comparisons, LoRA training recipes, hardware benchmarks, and workflow critiques.
-- [r/ComfyUI](https://www.reddit.com/r/ComfyUI/)
-  Focused troubleshooting and node-graph sharing community for ComfyUI workflows, Wan 2.2 MoE templates, VRAM tuning, and custom nodes.
-- [Banodoco (GitHub & Community)](https://github.com/banodoco)
-  High-signal open-source AI video & creative tooling collective. Use for: open-weight AI video craft, consistency tricks, and practitioner wisdom.
-- [Civitai](https://civitai.com/)
-  Central community hub for open-weight SDXL, Pony/Illustrious, FLUX, and Wan checkpoints, LoRAs, and shared ComfyUI workflows (filter strictly to `.safetensors`).
+### Professional work
+- ComfyUI: [custom node walkthrough](https://docs.comfy.org/custom-nodes/walkthrough), [V3 nodes](https://docs.comfy.org/custom-nodes/v3_migration), [snapshots](https://docs.comfy.org/installation/desktop/usage/build-snapshots), [deployment](https://docs.comfy.org/development/deploy/overview). Use for: Lessons 20, 22.
+- [RunPod requests](https://docs.runpod.io/serverless/endpoints/send-requests). How long results are kept. Use for: Lesson 22.
+- [Wilson score interval](https://en.wikipedia.org/wiki/Binomial_proportion_confidence_interval#Wilson_score_interval). Use for: Lesson 21.
 
-## Confirmed Learner Environment
-- **Local Hardware:** MacBook Pro M5 Max (128GB UMA) + ASUS ROG Flow Z13 Ryzen AI Max+ 395 / Strix Halo (128GB UMA).
-- **Cloud Compute:** On-demand RunPod / Vast.ai (e.g., L40S 48GB or H100 80GB) for rapid LoRA backpropagation and batch rendering.
-- **Target Capstones:** (1) LinkedIn Headshots, (2) Tinder Lifestyle Photos, (3) Multi-Shot Cat Photos & Videos, plus (Appendix) Private Uncensored Local Sandbox.
+### Law and labels
+- [US Take It Down Act](https://www.congress.gov/119/plaws/publ12/PLAW-119publ12.htm), [EU AI Act Article 50](https://artificialintelligenceact.eu/article/50/), [EU AI Omnibus](https://digital-strategy.ec.europa.eu/en/news/ai-omnibus-enters-force), [Taiwan Criminal Code](https://law.moj.gov.tw/ENG/LawClass/LawAll.aspx?pcode=C0000001) (Article 319-4).
+- [YouTube: AI labels](https://support.google.com/youtube/answer/14328491).
+- [StopNCII.org](https://stopncii.org) and [takeitdown.ftc.gov](https://takeitdown.ftc.gov). Help when someone's intimate pictures are shared.
+
+### Small likeness tests (by companies, two people each: hints, not proof)
+- [Omnichar](https://www.omnichar.org/research/character-lora-training), [MesmerTools](https://mesmer.tools/blog/best-base-model-for-lora-training-2026).
+
+## Wisdom (communities)
+- [Banodoco knowledge base](https://nathanshipley.github.io/banodoco-kb). Searchable notes from an open-source AI video Discord. Use for: Lessons 16-19.
+- [Photofeeler](https://www.photofeeler.com/). Strangers rate your photo for business or dating.
+- [r/StableDiffusion](https://www.reddit.com/r/StableDiffusion/) and [r/ComfyUI](https://www.reddit.com/r/ComfyUI/). Model news and workflow help. Don't post your LoRA or raw photos.
+- A local photography club or a friend who takes good pictures: the fastest way to improve Lesson 02.

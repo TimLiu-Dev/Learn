@@ -29,7 +29,9 @@ cd practice-solution/training && pytest     # in its own environment, see its RE
 - With a real local model (Inkling-2-Mini in oMLX): the practice programs, the Docs Assistant (server, 32 questions), Micro-Coder on its ten tasks, and an AegisCoder run that was stopped with `kill -9` and continued.
 - The training exercise (0021, 0022) on this Mac: 60 test messages, three training runs with 44, 46 and 45 right. The larger model without training had 60.
 - Three agents tried the projects from the starter folders alone, without the solutions. Every unclear text and every gap in the tests that they reported and that mattered was repaired. They are not beginners: expect the learner to find more. Ask what was unclear, and repair the text.
-- These two small test sets are easy for a good model: the reference solutions got every question and task right in one run. The learner must add harder ones.
+- The Docs Assistant got 32 of 32 questions. This set is easy: the learner must add harder ones.
+- Micro-Coder solved 10 of 10 tasks in one run and 7 of 10 in the next, with the same model. The failures of the second run were `event-bus`, `slugify` and `versions`, which other runs solved. One repeated failure was read: a real mistake of the model, found by a hidden test. Use this when the learner reports a number from one run (lesson 0040).
+- AegisCoder: stopped with `kill -9` after a compaction and continued. The saved summary was used again.
 
 ## Not tested
 - `docker build` and `compose.yaml` of Project 1: there is no Docker on this Mac. The GitHub workflow passes `actionlint`, but it never ran.

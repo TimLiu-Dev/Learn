@@ -1,22 +1,22 @@
-# Mission: Senior AI Photo & Video Generation Engineer (2027)
+# Mission: My own AI photo and video studio (2027)
 
 ## Why
-Transition from a junior Android developer in late 2026 to a senior-level AI photo and video generation practitioner and engineer by 2027—capable of producing studio-grade, identity-consistent photos and videos end-to-end across commercial APIs, custom local 128GB unified-memory setups, and rented cloud GPUs.
+I want excellent LinkedIn and Tinder photos that still look like me. Then I want to make videos of my cat and people, learn the technology behind it properly, and be able to work with it professionally. I use my own devices and the best current models.
 
 ## Success looks like
-- **Capstone 1 — Professional LinkedIn Photos:** Identity-locked, studio-lit headshots and environmental business portraits with realistic skin texture, natural catchlights, and zero "plastic AI" artifacts.
-- **Capstone 2 — Tinder Dating Photos:** Candid, natural-light lifestyle, hobby, and full-body portraits across varied scenes that preserve exact facial and body proportions.
-- **Capstone 3 — Cat Photos & Videos:** Custom pet LoRA + FLUX/SDXL keyframes + commercial (Veo 3.1 / Seedance 2.5) and open-weight (Wan 2.2 / HunyuanVideo) multi-shot cat videos with synchronized audio.
-- **Capstone 4 (Optional) — Local Uncensored / NSFW Photos & Videos:** Private, offline-capable local ComfyUI workflows (SDXL/Pony/Illustrious, FLUX unlock LoRAs, local Wan I2V) with full technical mastery and strict ethical/consent boundaries.
-- **Infrastructure Mastery:** Run ComfyUI + heavy open-weight models smoothly on both **M5 Max 128GB** and **ROG Flow Z13 AI Max+ 395 (128GB)**, and spin up **RunPod / Vast.ai** cloud GPUs when high-speed LoRA training (`ai-toolkit`, `kohya_ss`) beats local throughput.
+1. **Photos (first):** one LinkedIn photo that people who don't know me well prefer over my old one, and six varied Tinder photos, at least four of them real or lightly edited.
+2. **Video:** a 12-second cat film with matching markings, and a labelled clip of me that friends accept as me. I can explain when a face swap is the right tool and when to refuse.
+3. **Professional:** a custom ComfyUI node, a measured model test, a job server, one real client job and three public cases. Senior level is a later goal that needs real projects.
+4. **Optional:** a private, offline studio with clear limits.
+- I choose models by testing them, not from rankings.
 
 ## Constraints
-- Current background: Junior Android developer (comfortable with code, JSON, APIs, CLI, and debugging; new to diffusion pipelines and GPU workflows).
-- Local hardware: MacBook Pro M5 Max (128GB UMA) + ASUS ROG Flow Z13 Ryzen AI Max+ 395 (128GB UMA). Massive VRAM capacity, moderate memory bandwidth vs. discrete H100/RTX 5090—so use local 128GB for private inference/experimentation and cloud GPUs for rapid LoRA training.
-- Subscriptions: Google AI Pro (plus willingness to add API credits/other plans where high leverage).
-- Interactive learning style: short Tufte-style HTML lessons with code multiple-choice quizzes explaining why every answer is right or wrong.
+- Devices: MacBook Pro M5 Max (128 GB), ASUS ROG Flow Z13 Ryzen AI Max+ 395 (128 GB), my phone. Rented GPU only if needed.
+- Google AI Pro subscription; paid API credits where they clearly help.
+- Junior Android developer: comfortable with code and the terminal, new to image models.
+- Short, interactive HTML lessons with quizzes that explain every answer.
 
 ## Out of scope
-- Building a separate Android or Web SaaS application for the capstone (focus stays 100% on mastering photo/video generation, LoRA training, ComfyUI workflows, and producing the four visual capstones).
-- Training foundational multi-billion-parameter diffusion models from scratch.
-- Non-consensual imagery or deepfakes of other real people without explicit consent.
+- Dating photos of events, places, friends or a body that aren't mine. AI video or swaps in a dating profile.
+- Pictures or videos of real people without their consent.
+- Sexual images of real people without consent, or of anyone who is or looks under 18. The course itself has no sexual prompts or examples.
