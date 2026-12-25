@@ -72,7 +72,7 @@ The open tests are already in the files as `test.fixme(...)`. They show up as sk
 k6 run -e DURATION=10s perf-k6/checkout-load.js       # terminal 2, a short try
 ```
 - [ ] run it, write down p95 and p99, and choose limits you can defend
-- [ ] make it fail on purpose: raise `rate` until a threshold breaks. What breaks first, and why?
+- [ ] make it fail on purpose: raise `rate` (10, 200, 1000) until a threshold breaks. What breaks first, and why?
 
 **Android** (`maestro/checkout_smoke.yaml`, lesson 0017)
 ```bash
@@ -95,7 +95,8 @@ and copy the file to `.github/workflows/ci.yml` there. The `backend` job stays r
 - [ ] a pull request with a deliberate mistake is stopped by it
 - [ ] optional: a nightly job with an Android emulator and the Maestro flow
 
-**Optional extensions:** Pact contract (0014), Appium instead of Maestro (0017), AI evaluation (0022). Only add one if the jobs you want ask for it.
+**From the other projects:** the Pact contract (0014) and the API, Selenium and Appium tests in [`../shop-tests-kotlin`](../shop-tests-kotlin/README.md) are part of the
+capstone too. Add at least the contract and the API tests to the pipeline. AI evaluation (0022) is optional.
 
 ## Bug hunt
 
@@ -130,5 +131,6 @@ Say that the apps were given. Do not claim production traffic, numbers of users,
 ## What was checked when this project was written (2026-12-23, macOS)
 
 - Run: Playwright (given and model tests, sharding, merged report), type check, actionlint on the workflow, bugs 02, 04, 05 and 11.
-- **Not run, because the tools were not installed:** k6, Maestro, Docker. The k6 script was only type-checked and the Maestro flow only
-  compared with the ids in the Android code. The workflow has never run on GitHub. If something does not work there, fixing it is real CI work.
+- Run on 2026-12-24: the k6 test (full length, and with a rate of 1000 until a threshold broke), the Maestro flow on an Android 14 emulator,
+  and the Testcontainers test with Docker.
+- **Not run:** the workflow on GitHub itself. If something does not work there, fixing it is real CI work.

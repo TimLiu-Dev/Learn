@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vector search in PostgreSQL</title>
+  <link rel="stylesheet" href="../assets/course.css">
+  <script src="../assets/course-map.js"></script>
+  <script src="../assets/course.js"></script>
+</head>
+<body data-lesson="0010" data-ask="When do I need a separate vector database instead of PostgreSQL?">
+<main>
+  <h1>Vector search in PostgreSQL</h1>
+  <p class="lead">Your chunks need a home. If you already have PostgreSQL, one extension is enough: text, vectors and permissions in one place.</p>
+  <div class="win"><p><strong>After this lesson</strong> you can store vectors in a real database, search them with the user's permissions, and check whether a fast index still finds the right rows.</p></div>
+
+  <h2>A table with a vector column</h2>
+  <p>PostgreSQL is a database server. The extension <strong>pgvector</strong> adds a type for vectors and operators for distance.</p>
+  <pre><code>CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE chunks (
+    id         bigserial PRIMARY KEY,
+    source     text NOT NULL,          -- file and heading
+    body       text NOT NULL,
+    groups     text[] NOT NULL,        -- who may read it
+    embedding  vector(384) NOT NULL    -- must match your model
+);</code></pre>
+  <p>The operator <code>&lt;=&gt;</code> gives the cosine <em>distance</em>: 1 minus the similarity. So small is good, and you sort upwards.</p>
+  <pre><code>SELECT id, source, body, embedding &lt;=&gt; %(query)s AS distance
+FROM chunks
+WHERE groups &amp;&amp; %(groups)s              -- at least one common group
+ORDER BY embedding &lt;=&gt; %(query)s
+LIMIT 5;</code></pre>
+  <p>The values are passed as parameters, as in Room. Never build SQL by joining strings with user text.</p>
+
+  <h2>Permissions belong in the query</h2>
+  <p>Look at the <code>WHERE</code> line. Two other designs are common, and both are wrong:</p>
+  <ul>
+    <li><strong>“The prompt says: do not reveal salaries.”</strong> The model has already read them. A clever question can bring them out.</li>
+    <li><strong>Search first, remove forbidden rows afterwards.</strong> If the best five rows are all forbidden, the user gets nothing, although the sixth row was allowed and good.</li>
+  </ul>
+  <p>A row that the user may not read must never reach your Python code, the model or the log. Take the groups from the login on your server, never from the request text.</p>
+
+  <h2>Exact first, index later</h2>
+  <p>Without an index, PostgreSQL compares the question with <em>every</em> allowed row. This is <strong>exact</strong>: the result is always right. For a handbook with some thousand chunks this is usually fast enough. Measure with <code>EXPLAIN ANALYZE</code> before you add anything.</p>
+  <p>With many rows you add an <strong>HNSW</strong> index. It connects each vector with some neighbours in several layers. A search jumps from neighbour to neighbour toward the question, like changing from a motorway to small streets. It does not look at everything, so it is fast, and it can miss a good row. It is <strong>approximate</strong>.</p>
+  <pre><code>CREATE INDEX ON chunks USING hnsw (embedding vector_cosine_ops);
+SET hnsw.ef_search = 100;   -- look at more candidates: slower, finds more</code></pre>
+  <p>Three settings, with the defaults from the pgvector manual: <code>m</code> (16) is the number of connections of each vector, <code>ef_construction</code> (64) is the care while building, and <code>ef_search</code> (40) is the care while searching. Change <code>ef_search</code> first, because it needs no new index.</p>
+
+  <h2>Recall: what did the shortcut miss?</h2>
+  <p><strong>Recall@k</strong> compares the fast result with the exact one. If the exact search returns ten rows, and the index finds nine of these, recall@10 is 0.9. You measure it by running the same questions with and without the index. Do it after each change of the data or the settings.</p>
+  <p>This says only how good the <em>index</em> is. Whether the exact result answers the question is another matter. That is the topic of the next lesson.</p>
+
+  <h2>Index and filter together</h2>
+  <p>An approximate index first collects candidates, about as many as <code>ef_search</code>, and the filter is applied after that. If a user may see only a small part of the table, few or no rows remain. Ways out:</p>
+  <ul>
+    <li>Newer versions of pgvector continue to search when too few rows remain (<em>iterative scan</em>). Since version 1.0 this is the default for HNSW. In some older versions you must switch it on, and very old ones do not have it. The version in your practice database is 0.6.2, so you can see the problem yourself.</li>
+    <li>A normal index on the filter column, so that PostgreSQL can search a small group exactly.</li>
+    <li>Separate tables or partitions, if there are few large groups.</li>
+  </ul>
+
+  <section class="lab" id="lab-recall">
+    <h2>Lab: exact, approximate, filtered</h2>
+    <p>A small model of the database in plain Python. The “index” is given: it is a list of candidate ids, best first.</p>
+    <script type="text/x-python" class="starter">
+import math
+
+def distance(a, b):
+    """Cosine distance: 0 is the same direction."""
+    return 1 - sum(x * y for x, y in zip(a, b)) / (math.hypot(*a) * math.hypot(*b))
+
+def exact_search(rows, query, groups, k):
+    """rows: [{"id", "groups", "vector"}]. groups: the groups of the user.
+    1. Look only at rows that share a group with the user.
+    2. Return the ids of the k nearest, nearest first. Equal: smaller id first.
+    """
+    raise NotImplementedError("exact_search")
+
+def index_search(candidates, rows, groups, k):
+    """3. Take the candidates in their order, drop forbidden rows,
+    and return at most k ids. This is an index with a filter behind it."""
+    raise NotImplementedError("index_search")
+
+def recall(found, exact):
+    """4. The part of the exact result that was found: 0.0 to 1.0.
+    If the exact result is empty, nothing was missed: 1.0."""
+    raise NotImplementedError("recall")
+
+def smallest_ef(candidates, rows, query, groups, k, goal):
+    """5. Return the smallest number of candidates (the first n of the list)
+    with which index_search reaches the recall goal, or None."""
+    raise NotImplementedError("smallest_ef")
+</script>
+    <script type="text/x-python" class="solution">
+import math
+
+def distance(a, b):
+    return 1 - sum(x * y for x, y in zip(a, b)) / (math.hypot(*a) * math.hypot(*b))
+
+def allowed(row, groups):
+    return bool(set(row["groups"]) & set(groups))
+
+def exact_search(rows, query, groups, k):
+    visible = [row for row in rows if allowed(row, groups)]
+    visible.sort(key=lambda row: (distance(row["vector"], query), row["id"]))
+    return [row["id"] for row in visible[:k]]
+
+def index_search(candidates, rows, groups, k):
+    by_id = {row["id"]: row for row in rows}
+    return [id for id in candidates if allowed(by_id[id], groups)][:k]
+
+def recall(found, exact):
+    if not exact:
+        return 1.0
+    return len(set(found) & set(exact)) / len(exact)
+
+def smallest_ef(candidates, rows, query, groups, k, goal):
+    exact = exact_search(rows, query, groups, k)
+    for n in range(len(candidates) + 1):
+        if recall(index_search(candidates[:n], rows, groups, k), exact) >= goal:
+            return n
+    return None
+</script>
+    <script type="text/x-python" class="tests">
+_rows = [
+    {"id": 1, "groups": ["finance"], "vector": [1, 0]},
+    {"id": 2, "groups": ["finance"], "vector": [1, 0.1]},
+    {"id": 3, "groups": ["finance", "all"], "vector": [1, 0.2]},
+    {"id": 4, "groups": ["all"], "vector": [1, 0.5]},
+    {"id": 5, "groups": ["all"], "vector": [0, 1]},
+]
+_order = [1, 2, 3, 4, 5]
+
+def test_exact():
+    """The nearest allowed rows, nearest first"""
+    r = exact_search(_rows, [1, 0], ["all"], 2)
+    assert r == [3, 4], r
+
+def test_no_leak():
+    """A user without groups sees nothing, and other groups stay hidden"""
+    assert exact_search(_rows, [1, 0], [], 5) == []
+    assert not {1, 2} & set(exact_search(_rows, [1, 0], ["all"], 5))
+
+def test_filter_after():
+    """Two candidates and a filter behind them: an employee gets nothing"""
+    assert index_search(_order[:2], _rows, ["all"], 2) == []
+    assert index_search(_order, _rows, ["all"], 2) == [3, 4]
+
+def test_recall():
+    """Recall is the found part of the exact result, in any order"""
+    assert recall([4, 9], [3, 4]) == 0.5
+    assert recall([4, 3], [3, 4]) == 1.0
+    assert recall([], [3]) == 0.0
+
+def test_recall_empty():
+    """If there was nothing to find, nothing was missed"""
+    assert recall([], []) == 1.0
+
+def test_ef():
+    """A user with few allowed rows needs more candidates"""
+    assert smallest_ef(_order, _rows, [1, 0], ["finance"], 2, 1.0) == 2
+    assert smallest_ef(_order, _rows, [1, 0], ["all"], 2, 1.0) == 4
+    assert smallest_ef(_order, _rows, [1, 0], ["all"], 2, 0.5) == 3
+
+def test_ef_none():
+    """If the index does not contain the row, no setting helps"""
+    assert smallest_ef([1, 2, 4], _rows, [1, 0], ["all"], 2, 1.0) is None
+</script>
+    <ol class="hints">
+      <li>Two groups lists share something if <code>set(a) &amp; set(b)</code> is not empty. Write this as a small function, because you need it twice.</li>
+      <li>In <code>exact_search</code>, filter first and sort after that. Sort with the key <code>(distance, id)</code>.</li>
+      <li>In <code>index_search</code>, build a dictionary from id to row. Keep the order of the candidates.</li>
+      <li>In <code>smallest_ef</code>, calculate the exact result once. Then try <code>candidates[:n]</code> for growing n.</li>
+    </ol>
+  </section>
+
+  <div class="source"><p><strong>Read next:</strong> the <a href="https://github.com/pgvector/pgvector">pgvector manual</a>, especially the parts about HNSW, filtering and monitoring recall. The original paper on <a href="https://arxiv.org/abs/1603.09320">HNSW</a> has good pictures of the layers.</p></div>
+
+  <section class="quiz">
+    <script type="application/json">
+[
+  {
+    "q": "Your handbook has 3,000 chunks. A colleague wants an HNSW index on the first day. What do you say?",
+    "options": [
+      "Measure the exact search first, because it misses nothing",
+      "Build it now, because vectors cannot be searched otherwise",
+      "Build it now, because it also improves the answers",
+      "Buy a vector database first, because PostgreSQL needs one"
+    ],
+    "answer": 0,
+    "why": [
+      "For so few rows the exact search is probably fast enough, and you avoid a source of errors.",
+      "Without an index PostgreSQL compares all rows. That works and is exact.",
+      "An index can only make search faster. At best it finds the same rows.",
+      "The extension makes PostgreSQL able to store and search vectors itself."
+    ]
+  },
+  {
+    "q": "Interns get empty results from the index, although pages for them exist. What is the likely cause?",
+    "options": [
+      "The interns write questions that are far too short",
+      "The filter removes all of the few candidates found",
+      "The pages for interns have vectors with other lengths",
+      "The model refuses to answer people without a contract"
+    ],
+    "answer": 1,
+    "why": [
+      "Short questions give weaker results, but not empty ones.",
+      "The index delivered only forbidden rows. Raise `ef_search`, use an iterative scan, or search a small group exactly.",
+      "The column has a fixed length. Other lengths would be refused when saving.",
+      "The model is not part of the search."
+    ]
+  },
+  {
+    "q": "Where do the groups for the `WHERE` line come from?",
+    "options": [
+      "From the question, where users name their own team",
+      "From the model, which guesses the role from text",
+      "From the login, which your server has already checked",
+      "From the app, which sends them with every question"
+    ],
+    "answer": 2,
+    "why": [
+      "Then everybody could write “I am from finance”.",
+      "A guess is no permission, and the text can lie.",
+      "Only the checked login says who is asking.",
+      "An app can be changed by its user. Your server must look the groups up itself."
+    ]
+  }
+]
+    </script>
+  </section>
+
+  <section class="practice">
+    <h2>The real task</h2>
+    <p><strong>Project 1, milestone M2</strong>: write <code>store.py</code> until <code>pytest tests/test_m2.py</code> passes. It starts a real PostgreSQL, so you do not need Docker. The library <code>psycopg</code> talks to the database, and the text of each function shows the calls that you need. Then load the handbook with <code>python -m assistant.ingest</code>, and ask the same question as two users:</p>
+    <pre><code>python -m assistant.store "What does level 3 earn?" all
+python -m assistant.store "What does level 3 earn?" all finance</code></pre>
+    <p>Compare the pages. Below them, the program prints the result of <code>EXPLAIN ANALYZE</code>. Find the time, and the word that says that every row was read.</p>
+  </section>
+</main>
+</body>
+</html>

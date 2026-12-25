@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,10 +33,16 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
-	poolCfg := pool.DefaultProductionSettings()
-	if err := pool.ValidatePoolConfig(poolCfg, 2.0); err != nil {
-		logger.Error("invalid pgx pool configuration", slog.String("error", err.Error()))
+	if err := run(logger); err != nil {
+		logger.Error("service stopped", slog.String("error", err.Error()))
 		os.Exit(1)
+	}
+}
+
+func run(logger *slog.Logger) error {
+	// maxReplicas in k8s/deployment.yaml, then PostgreSQL's default max_connections.
+	if err := pool.ValidatePoolConfig(pool.DefaultProductionSettings(), 10, 100); err != nil {
+		return fmt.Errorf("pool config: %w", err)
 	}
 
 	engine := domain.NewLedgerEngine()
@@ -48,18 +55,24 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// The worker has its own context so it keeps publishing while HTTP requests drain.
+	workerCtx, stopWorker := context.WithCancel(context.Background())
+	defer stopWorker()
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_ = processor.Run(ctx)
-	}()
+	wg.Go(func() { _ = processor.Run(workerCtx) })
+
+	var ready atomic.Bool
+	ready.Store(true)
 
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("POST /v1/ledger/transfer", func(w http.ResponseWriter, r *http.Request) {
 		var req transferRequest
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 			http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+			return
+		}
+		if req.IdempotencyKey == "" {
+			http.Error(w, "idempotency_key is required", http.StatusBadRequest)
 			return
 		}
 		tx := domain.Transaction{
@@ -91,6 +104,10 @@ func main() {
 		_, _ = w.Write([]byte("ok"))
 	})
 	metricsMux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !ready.Load() {
+			http.Error(w, "draining", http.StatusServiceUnavailable)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ready"))
 	})
@@ -101,30 +118,52 @@ func main() {
 			engine.TotalTransactionsProcessed(), pub, fail)
 	})
 
-	apiSrv := &http.Server{Addr: ":8080", Handler: apiMux, ReadHeaderTimeout: 5 * time.Second}
-	metricsSrv := &http.Server{Addr: ":9090", Handler: metricsMux, ReadHeaderTimeout: 5 * time.Second}
+	apiSrv := newServer(":8080", apiMux)
+	metricsSrv := newServer(":9090", metricsMux)
 
-	go func() {
-		if err := apiSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("api server failed", slog.String("error", err.Error()))
-		}
-	}()
-	go func() {
-		if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("metrics server failed", slog.String("error", err.Error()))
-		}
-	}()
-
+	serveErr := make(chan error, 2)
+	for _, srv := range []*http.Server{apiSrv, metricsSrv} {
+		go func() {
+			if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+				serveErr <- fmt.Errorf("listen on %s: %w", srv.Addr, err)
+			}
+		}()
+	}
 	logger.Info("CloudScale Ledger booted",
 		slog.String("version", version),
 		slog.Int("gomaxprocs", runtime.GOMAXPROCS(0)),
 	)
 
-	<-ctx.Done()
-	logger.Info("Shutting down gracefully")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	select {
+	case err := <-serveErr:
+		return err
+	case <-ctx.Done():
+	}
+
+	// Order matters: stop new traffic, finish requests, publish their events, then exit.
+	logger.Info("shutting down")
+	ready.Store(false)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	_ = apiSrv.Shutdown(shutdownCtx)
-	_ = metricsSrv.Shutdown(shutdownCtx)
+	err := apiSrv.Shutdown(shutdownCtx)
+	stopWorker()
 	wg.Wait()
+	for {
+		n, drainErr := processor.ProcessBatch(shutdownCtx)
+		if err = errors.Join(err, drainErr); n == 0 || drainErr != nil {
+			break
+		}
+	}
+	return errors.Join(err, metricsSrv.Shutdown(shutdownCtx))
+}
+
+func newServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 }

@@ -1,0 +1,252 @@
+diff --git a/Makefile b/Makefile
+index f96effc..57069fc 100644
+--- a/Makefile
++++ b/Makefile
+@@ -34,6 +34,8 @@ ARM_OBJS = \
+ 	build/vfs.o \
+ 	build/io_ring.o \
+ 	build/string.o \
++	build/timer.o \
++	build/task.o \
+ 	build/main.o
+ 
+ .PHONY: all test-host check-arm64 build-arm64 run debug test-qemu clean
+@@ -62,6 +64,8 @@ check-arm64: build
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/vfs.c -o build/vfs.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/io_ring.c -o build/io_ring.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -fno-builtin -c kernel/string.c -o build/string.o
++	$(ARM_CC) $(ARM_CFLAGS) -c kernel/timer.c -o build/timer.o
++	$(ARM_CC) $(ARM_CFLAGS) -c kernel/task.c -o build/task.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/main.c -o build/main.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -c user/init.c -o build/user_init.o
+ 
+diff --git a/arch/arm64/switch.S b/arch/arm64/switch.S
+index 25e0e8f..b398046 100644
+--- a/arch/arm64/switch.S
++++ b/arch/arm64/switch.S
+@@ -27,3 +27,13 @@ cpu_switch_to:
+   ldp x29, x30, [sp, #16 * 5]
+   add sp, sp, #96
+   ret
++
++/* First code of a new task. IRQs are still masked here, because the switch
++ * happened inside the interrupt handler. */
++.global task_entry
++task_entry:
++  msr daifclr, #2
++  blr x19
++1:
++  wfe
++  b 1b
+diff --git a/arch/arm64/vectors.S b/arch/arm64/vectors.S
+index d6af2e7..2201814 100644
+--- a/arch/arm64/vectors.S
++++ b/arch/arm64/vectors.S
+@@ -1,6 +1,7 @@
+ .section .text
+ .extern el0_sync_handler
+ .extern trap_panic
++.extern irq_handler
+ 
+ .macro SAVE_PT_REGS
+   sub sp, sp, #272
+@@ -69,13 +70,13 @@ vectors:
+ 
+   /* 0x200: Current EL with SPx (the kernel itself) */
+   VECTOR exc_unhandled      /* 0x200 sync: a bug in kernel code */
+-  VECTOR exc_unhandled      /* 0x280 IRQ: Milestone 1 goes here */
++  VECTOR irq_entry          /* 0x280 IRQ */
+   VECTOR exc_unhandled
+   VECTOR exc_unhandled
+ 
+   /* 0x400: Lower EL using AArch64 (user space) */
+   VECTOR el0_sync           /* 0x400 sync: SVC #0 and user faults */
+-  VECTOR exc_unhandled      /* 0x480 IRQ: Milestone 1 goes here */
++  VECTOR irq_entry          /* 0x480 IRQ */
+   VECTOR exc_unhandled
+   VECTOR exc_unhandled
+ 
+@@ -92,6 +93,12 @@ el0_sync:
+   RESTORE_PT_REGS
+   eret
+ 
++irq_entry:
++  SAVE_PT_REGS
++  bl irq_handler
++  RESTORE_PT_REGS
++  eret
++
+ /* Print the fault registers and stop. Never returns. */
+ exc_unhandled:
+   SAVE_PT_REGS
+diff --git a/include/aegis/kernel.h b/include/aegis/kernel.h
+index 43cbf03..e343053 100644
+--- a/include/aegis/kernel.h
++++ b/include/aegis/kernel.h
+@@ -79,6 +79,13 @@ int  sched_add_task(struct eevdf_rq *rq, uint32_t pid, uint32_t weight, uint64_t
+ int  sched_pick_next(struct eevdf_rq *rq);
+ void sched_tick(struct eevdf_rq *rq, uint64_t delta_ns);
+ 
++/* ---------------- Tasks & Timer (Milestone 1) ---------------- */
++void task_init(void);
++int  task_create(uint32_t pid, uint32_t weight, void (*fn)(void));
++void task_tick(uint64_t delta_ns);
++void task_start(void);
++void timer_init(void);
++
+ /* ---------------- Futex ---------------- */
+ #define FUTEX_WAIT 0
+ #define FUTEX_WAKE 1
+diff --git a/kernel/main.c b/kernel/main.c
+index 675c178..a08ec75 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -17,6 +17,33 @@ static int64_t sys_write_uart_impl(uint64_t fd, uint64_t buf_ptr, uint64_t len)
+   return (int64_t)n;
+ }
+ 
++static volatile uint32_t g_rounds[2];
++
++/* Neither task ever yields: only the timer can take the CPU away from them.
++ * The sum is held in registers for a long time, so a bad save or restore
++ * in the interrupt path changes it. */
++static void worker(uint32_t id) {
++  for (;;) {
++    uint64_t sum = 0;
++    for (uint64_t i = 1; i <= 1000000ULL; i++) {
++      __asm__ volatile("" : "+r"(sum)); /* keep the loop */
++      sum += i;
++    }
++    if (sum != 500000500000ULL) {
++      uart_puts("M1_FAIL registers were corrupted\n");
++      for (;;) {}
++    }
++    uart_putc(id == 0 ? 'A' : 'B');
++    g_rounds[id]++;
++    if (id == 0 && g_rounds[0] >= 40 && g_rounds[1] >= 40) {
++      uart_puts("\nM1_PASS\n");
++      for (;;) {}
++    }
++  }
++}
++static void task_a(void) { worker(0); }
++static void task_b(void) { worker(1); }
++
+ void kmain(void) {
+   uart_init();
+   uart_puts("\n=== AegisOS-64 (ARM64) Booted ===\n");
+@@ -61,4 +88,10 @@ void kmain(void) {
+   }
+ 
+   uart_puts("AEGIS_BOOT_SELF_CHECK_PASS\n");
++
++  task_init();
++  task_create(1, 1024, task_a);
++  task_create(2, 1024, task_b);
++  timer_init();
++  task_start();
+ }
+diff --git a/kernel/task.c b/kernel/task.c
+new file mode 100644
+index 0000000..52d2cb3
+--- /dev/null
++++ b/kernel/task.c
+@@ -0,0 +1,38 @@
++#include "aegis/kernel.h"
++
++#define STACK_BYTES 8192U
++#define SWITCH_FRAME_WORDS 12U /* x19..x30, the layout of cpu_switch_to */
++
++extern void cpu_switch_to(uint64_t *prev_sp_slot, uint64_t next_sp);
++extern void task_entry(void);
++
++static struct eevdf_rq g_rq;
++static uint64_t g_sp[AEGIS_MAX_TASKS];
++static uint8_t g_stack[AEGIS_MAX_TASKS][STACK_BYTES] __attribute__((aligned(16)));
++
++void task_init(void) { sched_init(&g_rq); }
++
++int task_create(uint32_t pid, uint32_t weight, void (*fn)(void)) {
++  int slot = sched_add_task(&g_rq, pid, weight, 4000000ULL);
++  if (slot < 0) return slot;
++  /* Build the frame that cpu_switch_to will pop the first time */
++  uint64_t *frame = (uint64_t *)(uintptr_t)(g_stack[slot] + STACK_BYTES) - SWITCH_FRAME_WORDS;
++  for (uint32_t i = 0; i < SWITCH_FRAME_WORDS; i++) frame[i] = 0;
++  frame[0] = (uint64_t)(uintptr_t)fn;          /* x19: read by task_entry */
++  frame[11] = (uint64_t)(uintptr_t)task_entry; /* x30: where "ret" goes */
++  g_sp[slot] = (uint64_t)(uintptr_t)frame;
++  return slot;
++}
++
++void task_tick(uint64_t delta_ns) {
++  int prev = g_rq.current_idx;
++  sched_tick(&g_rq, delta_ns);
++  int next = sched_pick_next(&g_rq);
++  if (next >= 0 && next != prev) cpu_switch_to(&g_sp[prev], g_sp[next]);
++}
++
++void task_start(void) {
++  uint64_t boot_sp = 0; /* the boot stack is never used again */
++  int first = sched_pick_next(&g_rq);
++  cpu_switch_to(&boot_sp, g_sp[first]);
++}
+diff --git a/kernel/timer.c b/kernel/timer.c
+new file mode 100644
+index 0000000..524e9df
+--- /dev/null
++++ b/kernel/timer.c
+@@ -0,0 +1,54 @@
++#include "aegis/kernel.h"
++
++/* GICv3 addresses on the QEMU virt machine */
++#define GICD_CTLR       (*(volatile uint32_t *)0x08000000ULL)
++#define GICR_WAKER      (*(volatile uint32_t *)0x080A0014ULL)
++#define GICR_IGROUPR0   (*(volatile uint32_t *)0x080B0080ULL)
++#define GICR_ISENABLER0 (*(volatile uint32_t *)0x080B0100ULL)
++#define GICR_IPRIORITY  ((volatile uint8_t *)0x080B0400ULL)
++
++#define TIMER_INTID 30U /* EL1 physical timer, a private interrupt (PPI) */
++#define TICK_HZ     1000U
++#define TICK_NS     1000000ULL
++
++static void timer_arm(void) {
++  uint64_t freq = 0;
++  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
++  __asm__ volatile("msr cntp_tval_el0, %0" : : "r"(freq / TICK_HZ));
++}
++
++void timer_init(void) {
++  /* 1. Distributor: affinity routing (bit 4) and Group 1 (bit 1) */
++  GICD_CTLR = (1U << 4) | (1U << 1);
++
++  /* 2. Redistributor: wake it up and wait until it is awake */
++  GICR_WAKER &= ~(1U << 1);
++  while (GICR_WAKER & (1U << 2)) {}
++
++  /* 3. Put the timer interrupt in Group 1, give it a priority, enable it */
++  GICR_IGROUPR0 |= 1U << TIMER_INTID;
++  GICR_IPRIORITY[TIMER_INTID] = 0x80;
++  GICR_ISENABLER0 = 1U << TIMER_INTID;
++
++  /* 4. CPU interface: system registers on, accept all priorities, Group 1 on */
++  uint64_t sre = 0;
++  __asm__ volatile("mrs %0, icc_sre_el1" : "=r"(sre));
++  __asm__ volatile("msr icc_sre_el1, %0\n isb" : : "r"(sre | 1ULL));
++  __asm__ volatile("msr icc_pmr_el1, %0" : : "r"(0xFFULL));
++  __asm__ volatile("msr icc_igrpen1_el1, %0\n isb" : : "r"(1ULL));
++
++  /* 5. Start the timer: ENABLE = 1, IMASK = 0 */
++  timer_arm();
++  __asm__ volatile("msr cntp_ctl_el0, %0\n isb" : : "r"(1ULL));
++}
++
++void irq_handler(void) {
++  uint64_t intid = 0;
++  __asm__ volatile("mrs %0, icc_iar1_el1" : "=r"(intid));
++  if (intid >= 1020U) return; /* spurious: nothing to acknowledge */
++  if (intid == TIMER_INTID) timer_arm();
++
++  /* EOI before the switch: the next task must be able to get interrupts */
++  __asm__ volatile("msr icc_eoir1_el1, %0\n isb" : : "r"(intid));
++  if (intid == TIMER_INTID) task_tick(TICK_NS);
++}

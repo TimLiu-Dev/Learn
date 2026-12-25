@@ -14,10 +14,10 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 
 /**
  * GIVEN: the same kind of test with Testcontainers, the usual choice at work (lesson 0028).
- * Run it with ./gradlew dockerTest. Without Docker it is reported as skipped.
+ * Run it with ./gradlew dockerTest. Without Docker it fails, on purpose: a test that skips itself keeps CI green and checks nothing.
  */
 @Tag("docker")
-@Testcontainers(disabledWithoutDocker = true)
+@Testcontainers
 @DataJpaTest
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 class PostgresContainerTest {

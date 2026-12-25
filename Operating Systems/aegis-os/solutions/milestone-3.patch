@@ -1,0 +1,870 @@
+diff --git a/Makefile b/Makefile
+index 57069fc..7be88f0 100644
+--- a/Makefile
++++ b/Makefile
+@@ -36,6 +36,9 @@ ARM_OBJS = \
+ 	build/string.o \
+ 	build/timer.o \
+ 	build/task.o \
++	build/mmu.o \
++	build/proc.o \
++	build/user_image.o \
+ 	build/main.o
+ 
+ .PHONY: all test-host check-arm64 build-arm64 run debug test-qemu clean
+@@ -66,11 +69,16 @@ check-arm64: build
+ 	$(ARM_CC) $(ARM_CFLAGS) -fno-builtin -c kernel/string.c -o build/string.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/timer.c -o build/timer.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/task.c -o build/task.o
++	$(ARM_CC) $(ARM_CFLAGS) -c kernel/mmu.c -o build/mmu.o
++	$(ARM_CC) $(ARM_CFLAGS) -c kernel/proc.c -o build/proc.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/main.c -o build/main.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -c user/init.c -o build/user_init.o
++	$(ARM_CC) -c user/start.S -o build/user_start.o
+ 
+ # Link full QEMU ELF binary (requires lld / aarch64-elf-ld)
+ build-arm64: check-arm64
++	$(ARM_LD) -T user/user.ld --oformat binary -o build/init.bin build/user_start.o build/user_init.o
++	$(ARM_CC) -c arch/arm64/user_image.S -o build/user_image.o
+ 	$(ARM_LD) -T arch/arm64/linker.ld -o build/aegis.elf $(ARM_OBJS)
+ 
+ # Quit QEMU with Ctrl-A, then X
+diff --git a/arch/arm64/user_image.S b/arch/arm64/user_image.S
+new file mode 100644
+index 0000000..1405ff7
+--- /dev/null
++++ b/arch/arm64/user_image.S
+@@ -0,0 +1,8 @@
++/* The first user program, inside the kernel. Milestone 4 reads it from a disk. */
++.section .rodata
++.global user_image_start
++.global user_image_end
++.balign 4096
++user_image_start:
++  .incbin "build/init.bin"
++user_image_end:
+diff --git a/arch/arm64/vectors.S b/arch/arm64/vectors.S
+index 2201814..5e3b327 100644
+--- a/arch/arm64/vectors.S
++++ b/arch/arm64/vectors.S
+@@ -2,6 +2,7 @@
+ .extern el0_sync_handler
+ .extern trap_panic
+ .extern irq_handler
++.extern el1_sync_handler
+ 
+ .macro SAVE_PT_REGS
+   sub sp, sp, #272
+@@ -22,13 +23,15 @@
+   stp x28, x29, [sp, #16 * 14]
+   mrs x21, elr_el1
+   mrs x22, spsr_el1
++  mrs x23, sp_el0
+   stp x30, x21, [sp, #16 * 15]
+-  str x22,      [sp, #16 * 16]
++  stp x22, x23, [sp, #16 * 16]
+ .endm
+ 
+ .macro RESTORE_PT_REGS
+-  ldr x22,      [sp, #16 * 16]
++  ldp x22, x23, [sp, #16 * 16]
+   ldp x30, x21, [sp, #16 * 15]
++  msr sp_el0,   x23
+   msr spsr_el1, x22
+   msr elr_el1,  x21
+   ldp x28, x29, [sp, #16 * 14]
+@@ -69,7 +72,7 @@ vectors:
+   VECTOR exc_unhandled
+ 
+   /* 0x200: Current EL with SPx (the kernel itself) */
+-  VECTOR exc_unhandled      /* 0x200 sync: a bug in kernel code */
++  VECTOR el1_sync           /* 0x200 sync: a user page is missing, or a bug in kernel code */
+   VECTOR irq_entry          /* 0x280 IRQ */
+   VECTOR exc_unhandled
+   VECTOR exc_unhandled
+@@ -90,6 +93,15 @@ el0_sync:
+   SAVE_PT_REGS
+   mov x0, sp
+   bl el0_sync_handler
++.global ret_to_user
++ret_to_user:
++  RESTORE_PT_REGS
++  eret
++
++el1_sync:
++  SAVE_PT_REGS
++  mov x0, sp
++  bl el1_sync_handler
+   RESTORE_PT_REGS
+   eret
+ 
+diff --git a/include/aegis/kernel.h b/include/aegis/kernel.h
+index 14443a6..81c452c 100644
+--- a/include/aegis/kernel.h
++++ b/include/aegis/kernel.h
+@@ -12,17 +12,21 @@ void uart_put_hex(uint64_t val);
+ /* ---------------- Trap & Syscalls ---------------- */
+ #define SYS_WRITE       64
+ #define SYS_EXIT        93
++#define SYS_WAIT        95
+ #define SYS_FUTEX       98
+ #define SYS_GETPID      172
+ #define SYS_IPC_SEND    200
+ #define SYS_IPC_RECV    201
+ #define SYS_IO_RING_SUB 202
++#define SYS_COW_COUNT   203
++#define SYS_FORK        220
+ #define AEGIS_MAX_SYSCALLS 256
+ 
+ struct pt_regs {
+   uint64_t regs[31];
+   uint64_t elr;
+   uint64_t spsr;
++  uint64_t sp_el0; /* the stack pointer of the user program */
+ };
+ 
+ struct aegis_uaccess_region {
+@@ -49,6 +53,7 @@ int copy_to_user_checked(uintptr_t uaddr, const void *ksrc, size_t len,
+ int64_t dispatch_syscall(const struct aegis_task_seccomp *sc, uint64_t nr,
+                          uint64_t a0, uint64_t a1, uint64_t a2);
+ void el0_sync_handler(struct pt_regs *regs);
++void el1_sync_handler(struct pt_regs *regs);
+ void trap_panic(struct pt_regs *regs); /* prints ESR/ELR/FAR, never returns */
+ 
+ /* ---------------- EEVDF-lite Scheduler ---------------- */
+@@ -105,6 +110,50 @@ int  task_futex_wait(volatile uint32_t *word, uint32_t expected);
+ int  task_futex_wake(volatile uint32_t *word, int max_wake);
+ void task_exit(void);
+ 
++/* ---------------- Processes & MMU (Milestone 3) ---------------- */
++#define USER_BASE        0x100000000ULL /* 4 GB: far away from devices and RAM */
++#define USER_DATA        0x100010000ULL
++#define USER_STACK_TOP   0x140000000ULL
++#define USER_STACK_BYTES 0x10000ULL
++#define PROC_MAX_REGIONS 4
++
++/* A part of the address space. Bytes behind file_len are zero. */
++struct vm_region {
++  uint64_t start;
++  uint64_t end; /* start == end: unused */
++  const uint8_t *file;
++  uint64_t file_len;
++  bool write;
++  bool exec;
++};
++
++int  task_current(void);
++int  task_create_user(uint32_t pid, const struct pt_regs *regs);
++struct pt_regs *task_user_regs(void);
++void task_zombie(void);
++void task_release(int slot);
++
++void      mmu_init(void);
++uint64_t *mmu_new(void);
++void      mmu_switch(uint64_t *l1);
++void     *mmu_frame(uint64_t *l1, uint64_t va);
++int       mmu_map(uint64_t *l1, uint64_t va, void *frame, bool write, bool exec);
++int       mmu_break_cow(uint64_t *l1, uint64_t va);
++int       mmu_fork(uint64_t *parent, uint64_t *child);
++void      mmu_free(uint64_t *l1);
++void     *frame_alloc(void);
++uint32_t  frames_used(void);
++
++int  proc_create(const struct vm_region *regions, uint64_t entry); /* returns the pid */
++int  proc_fork(void);
++void proc_exit(int code);
++int  proc_wait(uint32_t pid, int *code);
++bool proc_fault(uint64_t far, bool write);
++int  proc_copy_from_user(void *kdst, uint64_t uaddr, size_t len);
++uint64_t *proc_table(int slot);
++uint32_t  proc_pid(void);
++uint32_t  proc_cow_copies(void);
++
+ /* ---------------- Futex ---------------- */
+ #define FUTEX_WAIT 0
+ #define FUTEX_WAKE 1
+@@ -125,7 +174,7 @@ int  futex_wait(struct futex_table *ft, volatile uint32_t *word, uint32_t expect
+ int  futex_wake(struct futex_table *ft, uintptr_t word_addr, int max_wake, uint32_t *woken_pids);
+ 
+ /* ---------------- Buddy, Slab & Page Tables (CoW) ---------------- */
+-#define BUDDY_MAX_ORDER 5 /* 1..32 pages */
++#define BUDDY_MAX_ORDER 10 /* 1..1024 pages */
+ #define BUDDY_PAGES     (1U << BUDDY_MAX_ORDER)
+ 
+ struct buddy_alloc {
+diff --git a/kernel/main.c b/kernel/main.c
+index 492a17a..d016074 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -2,21 +2,65 @@
+ 
+ static int64_t sys_getpid_impl(uint64_t a0, uint64_t a1, uint64_t a2) {
+   (void)a0; (void)a1; (void)a2;
+-  return 1;
++  return (int64_t)proc_pid();
+ }
+ 
+ static int64_t sys_write_uart_impl(uint64_t fd, uint64_t buf_ptr, uint64_t len) {
+   if (fd != 1 && fd != 2) return -EBADF;
+   char kbuf[64];
+   size_t n = len < sizeof(kbuf) ? (size_t)len : sizeof(kbuf);
+-  struct aegis_uaccess_region reg = { .base = 0x1000, .len = 0x40000000ULL, .writable = false };
+-  if (copy_from_user_checked(kbuf, (uintptr_t)buf_ptr, n, &reg, 1) != 0) {
+-    return -EFAULT;
+-  }
++  if (proc_copy_from_user(kbuf, buf_ptr, n) != 0) return -EFAULT;
+   for (size_t i = 0; i < n; i++) uart_putc(kbuf[i]);
+   return (int64_t)n;
+ }
+ 
++static int64_t sys_exit_impl(uint64_t code, uint64_t a1, uint64_t a2) {
++  (void)a1; (void)a2;
++  proc_exit((int)code);
++  return 0; /* never reached */
++}
++
++static int64_t sys_wait_impl(uint64_t pid, uint64_t a1, uint64_t a2) {
++  (void)a1; (void)a2;
++  int code = 0;
++  int r = proc_wait((uint32_t)pid, &code);
++  return r < 0 ? r : code;
++}
++
++static int64_t sys_fork_impl(uint64_t a0, uint64_t a1, uint64_t a2) {
++  (void)a0; (void)a1; (void)a2;
++  return proc_fork();
++}
++
++static int64_t sys_cow_count_impl(uint64_t a0, uint64_t a1, uint64_t a2) {
++  (void)a0; (void)a1; (void)a2;
++  return (int64_t)proc_cow_copies();
++}
++
++/* ---------------- Milestone 3: the first user program ---------------- */
++extern const uint8_t user_image_start[], user_image_end[];
++
++static void m3_task(void) {
++  uint64_t text = USER_DATA - USER_BASE;
++  uint64_t size = (uint64_t)(user_image_end - user_image_start);
++  struct vm_region regions[PROC_MAX_REGIONS] = {
++    { USER_BASE, USER_DATA, user_image_start, text, false, true },
++    { USER_DATA, USER_DATA + 0x100000ULL, user_image_start + text, size - text, true, false },
++    { USER_STACK_TOP - USER_STACK_BYTES, USER_STACK_TOP, NULL, 0, true, false },
++  };
++  uint32_t before = frames_used();
++  int code = -1;
++  int pid = proc_create(regions, USER_BASE);
++  if (pid > 0) proc_wait((uint32_t)pid, &code);
++  if (code == 0 && frames_used() == before) {
++    uart_puts("M3_PASS\n");
++  } else {
++    uart_puts("M3_FAIL exit code or leaked frames: ");
++    uart_put_hex((uint64_t)(code ? code : (int)(frames_used() - before)));
++    uart_puts("\n");
++  }
++}
++
+ /* ---------------- Milestone 2: 100,000 messages ---------------- */
+ #define M2_MESSAGES 100000U
+ 
+@@ -46,6 +90,7 @@ static void consumer(void) {
+     ipc_free(&g_consumer_port, &tx);
+   }
+   uart_puts("\nM2_PASS\n");
++  task_create(5, 1024, m3_task);
+ }
+ 
+ static void m2_start(void) {
+@@ -95,6 +140,10 @@ void kmain(void) {
+   trap_init();
+   trap_register_syscall(SYS_GETPID, sys_getpid_impl);
+   trap_register_syscall(SYS_WRITE, sys_write_uart_impl);
++  trap_register_syscall(SYS_EXIT, sys_exit_impl);
++  trap_register_syscall(SYS_WAIT, sys_wait_impl);
++  trap_register_syscall(SYS_FORK, sys_fork_impl);
++  trap_register_syscall(SYS_COW_COUNT, sys_cow_count_impl);
+ 
+   struct buddy_alloc buddy;
+   buddy_init(&buddy);
+@@ -133,6 +182,7 @@ void kmain(void) {
+ 
+   uart_puts("AEGIS_BOOT_SELF_CHECK_PASS\n");
+ 
++  mmu_init();
+   task_init();
+   task_create(1, 1024, task_a);
+   task_create(2, 1024, task_b);
+diff --git a/kernel/mmu.c b/kernel/mmu.c
+new file mode 100644
+index 0000000..0f646ac
+--- /dev/null
++++ b/kernel/mmu.c
+@@ -0,0 +1,193 @@
++#include "aegis/kernel.h"
++
++/* 4 KB pages, 39-bit addresses, three levels. One level 1 entry covers 1 GB:
++ *   entry 0: devices (GIC, UART, VirtIO)     kernel only
++ *   entry 1: RAM, mapped at its own address  kernel only
++ *   entry 4: the memory of the process       different in every table
++ * Entries 0 and 1 are the same in all tables, so the kernel keeps running when
++ * the table changes. */
++#define USER_L1 (USER_BASE >> 30)
++
++#define DESC_VALID   (1ULL << 0)
++#define DESC_TABLE   (3ULL << 0) /* also the type of a level 3 page */
++#define DESC_BLOCK   (1ULL << 0)
++#define ATTR_DEVICE  (0ULL << 2) /* index into MAIR_EL1 */
++#define ATTR_NORMAL  (1ULL << 2)
++#define AP_USER      (1ULL << 6)
++#define AP_READ_ONLY (1ULL << 7)
++#define SH_INNER     (3ULL << 8)
++#define AF           (1ULL << 10)
++#define NOT_GLOBAL   (1ULL << 11)
++#define PXN          (1ULL << 53)
++#define UXN          (1ULL << 54)
++#define SOFT_COW     (1ULL << 55) /* ignored by the hardware */
++#define ADDR_MASK    0x0000FFFFFFFFF000ULL
++
++/* ---------------- Physical frames with a reference count ---------------- */
++static struct buddy_alloc g_buddy;
++static uint8_t  g_frames[BUDDY_PAGES][AEGIS_PAGE_SIZE] __attribute__((aligned(4096)));
++static uint16_t g_refs[BUDDY_PAGES];
++static uint32_t g_used;
++
++static uint32_t frame_index(const void *frame) {
++  return (uint32_t)(((uintptr_t)frame - (uintptr_t)g_frames) / AEGIS_PAGE_SIZE);
++}
++
++void *frame_alloc(void) {
++  int pfn = buddy_alloc_pages(&g_buddy, 0);
++  if (pfn < 0) return NULL;
++  g_refs[pfn] = 1;
++  g_used++;
++  uint64_t *words = (uint64_t *)(uintptr_t)g_frames[pfn];
++  for (uint32_t i = 0; i < AEGIS_PAGE_SIZE / 8U; i++) words[i] = 0;
++  return g_frames[pfn];
++}
++
++static void frame_put(void *frame) {
++  uint32_t pfn = frame_index(frame);
++  if (--g_refs[pfn] > 0) return;
++  buddy_free_pages(&g_buddy, pfn, 0);
++  g_used--;
++}
++
++uint32_t frames_used(void) { return g_used; }
++
++/* ---------------- Tables ---------------- */
++static uint64_t g_kernel_l1[512] __attribute__((aligned(4096)));
++
++/* No ASIDs here, so a change of the table must drop all old translations. */
++static void tlb_flush(void) {
++  __asm__ volatile("dsb ishst\n tlbi vmalle1\n dsb ish\n isb" : : : "memory");
++}
++
++void mmu_init(void) {
++  buddy_init(&g_buddy);
++  g_kernel_l1[0] = 0x00000000ULL | DESC_BLOCK | ATTR_DEVICE | AF | PXN | UXN;
++  g_kernel_l1[1] = 0x40000000ULL | DESC_BLOCK | ATTR_NORMAL | AF | SH_INNER | UXN;
++
++  uint64_t mair = 0xFF00ULL; /* index 0: Device-nGnRnE, index 1: normal write-back */
++  uint64_t tcr = 25ULL           /* T0SZ: 64 - 25 = 39 bits */
++               | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) /* walks use the cache */
++               | (1ULL << 23)    /* EPD1: TTBR1 is not used */
++               | (2ULL << 32);   /* 40-bit physical addresses */
++  __asm__ volatile("msr mair_el1, %0\n msr tcr_el1, %1\n msr ttbr0_el1, %2\n isb"
++                   : : "r"(mair), "r"(tcr), "r"((uint64_t)(uintptr_t)g_kernel_l1));
++  tlb_flush();
++
++  uint64_t sctlr = 0;
++  __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
++  sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12); /* MMU, data cache, instruction cache */
++  __asm__ volatile("msr sctlr_el1, %0\n isb" : : "r"(sctlr));
++}
++
++void mmu_switch(uint64_t *l1) {
++  if (!l1) l1 = g_kernel_l1;
++  uint64_t old = 0;
++  __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(old));
++  if (old == (uint64_t)(uintptr_t)l1) return;
++  __asm__ volatile("msr ttbr0_el1, %0\n isb" : : "r"((uint64_t)(uintptr_t)l1));
++  tlb_flush();
++}
++
++uint64_t *mmu_new(void) {
++  uint64_t *l1 = frame_alloc();
++  if (!l1) return NULL;
++  l1[0] = g_kernel_l1[0];
++  l1[1] = g_kernel_l1[1];
++  return l1;
++}
++
++static uint64_t *table_of(uint64_t desc) { return (uint64_t *)(uintptr_t)(desc & ADDR_MASK); }
++
++/* The next table behind *entry. Creates it if it is missing. */
++static uint64_t *next_table(uint64_t *entry) {
++  if (!(*entry & DESC_VALID)) {
++    uint64_t *table = frame_alloc();
++    if (!table) return NULL;
++    *entry = (uint64_t)(uintptr_t)table | DESC_TABLE;
++  }
++  return table_of(*entry);
++}
++
++static uint64_t *walk(uint64_t *l1, uint64_t va) {
++  uint64_t *l2 = next_table(&l1[va >> 30]);
++  uint64_t *l3 = l2 ? next_table(&l2[(va >> 21) & 511U]) : NULL;
++  return l3 ? &l3[(va >> 12) & 511U] : NULL;
++}
++
++void *mmu_frame(uint64_t *l1, uint64_t va) {
++  uint64_t *pte = walk(l1, va);
++  return pte && (*pte & DESC_VALID) ? table_of(*pte) : NULL;
++}
++
++int mmu_map(uint64_t *l1, uint64_t va, void *frame, bool write, bool exec) {
++  uint64_t *pte = walk(l1, va);
++  if (!pte) return -ENOMEM;
++  if (exec) {
++    /* The bytes were written as data. Make them visible as instructions. */
++    for (uint64_t a = (uint64_t)(uintptr_t)frame, end = a + AEGIS_PAGE_SIZE; a < end; a += 16) {
++      __asm__ volatile("dc cvau, %0" : : "r"(a));
++    }
++    __asm__ volatile("dsb ish\n ic ialluis\n dsb ish\n isb");
++  }
++  *pte = (uint64_t)(uintptr_t)frame | DESC_TABLE | ATTR_NORMAL | SH_INNER | AF | NOT_GLOBAL | AP_USER | PXN
++       | (write ? 0 : AP_READ_ONLY) | (exec ? 0 : UXN);
++  tlb_flush();
++  return 0;
++}
++
++/* First write after fork(). 1: page copied, 0: we were the last owner, < 0: error */
++int mmu_break_cow(uint64_t *l1, uint64_t va) {
++  uint64_t *pte = walk(l1, va);
++  if (!pte || !(*pte & DESC_VALID) || !(*pte & SOFT_COW)) return -EFAULT;
++  uint64_t *old = table_of(*pte);
++  int copied = 0;
++  if (g_refs[frame_index(old)] > 1) {
++    uint64_t *copy = frame_alloc();
++    if (!copy) return -ENOMEM;
++    for (uint32_t i = 0; i < AEGIS_PAGE_SIZE / 8U; i++) copy[i] = old[i];
++    frame_put(old);
++    *pte = (*pte & ~ADDR_MASK) | (uint64_t)(uintptr_t)copy;
++    copied = 1;
++  }
++  *pte &= ~(SOFT_COW | AP_READ_ONLY);
++  tlb_flush();
++  return copied;
++}
++
++/* Both processes get the same frames. Writable pages become read-only in both. */
++int mmu_fork(uint64_t *parent, uint64_t *child) {
++  if (!(parent[USER_L1] & DESC_VALID)) return 0;
++  uint64_t *l2 = table_of(parent[USER_L1]);
++  for (uint64_t i = 0; i < 512; i++) {
++    if (!(l2[i] & DESC_VALID)) continue;
++    uint64_t *l3 = table_of(l2[i]);
++    for (uint64_t j = 0; j < 512; j++) {
++      if (!(l3[j] & DESC_VALID)) continue;
++      uint64_t *pte = walk(child, USER_BASE + (i << 21) + (j << 12));
++      if (!pte) return -ENOMEM;
++      if (!(l3[j] & AP_READ_ONLY)) l3[j] |= AP_READ_ONLY | SOFT_COW;
++      *pte = l3[j];
++      g_refs[frame_index(table_of(l3[j]))]++;
++    }
++  }
++  tlb_flush(); /* the parent may still have writable entries in the TLB */
++  return 0;
++}
++
++/* Frees the user pages and all tables. The table must not be in use. */
++void mmu_free(uint64_t *l1) {
++  if (l1[USER_L1] & DESC_VALID) {
++    uint64_t *l2 = table_of(l1[USER_L1]);
++    for (uint32_t i = 0; i < 512; i++) {
++      if (!(l2[i] & DESC_VALID)) continue;
++      uint64_t *l3 = table_of(l2[i]);
++      for (uint32_t j = 0; j < 512; j++) {
++        if (l3[j] & DESC_VALID) frame_put(table_of(l3[j]));
++      }
++      frame_put(l3);
++    }
++    frame_put(l2);
++  }
++  frame_put(l1);
++}
+diff --git a/kernel/proc.c b/kernel/proc.c
+new file mode 100644
+index 0000000..9dbc923
+--- /dev/null
++++ b/kernel/proc.c
+@@ -0,0 +1,125 @@
++#include "aegis/kernel.h"
++
++struct proc {
++  uint64_t *l1; /* page table, NULL for a kernel task */
++  struct vm_region regions[PROC_MAX_REGIONS];
++  uint32_t pid;
++  uint32_t cow_copies;
++  int exit_code;
++  volatile uint32_t done; /* futex word: 1 after exit */
++};
++
++static struct proc g_proc[AEGIS_MAX_TASKS]; /* same index as the scheduler slot */
++static uint32_t g_next_pid = 100;
++
++static struct proc *current(void) { return &g_proc[task_current()]; }
++
++uint64_t *proc_table(int slot) { return g_proc[slot].l1; }
++uint32_t proc_pid(void) { return current()->pid; }
++uint32_t proc_cow_copies(void) { return current()->cow_copies; }
++
++static int start(uint64_t *l1, const struct vm_region *regions, const struct pt_regs *regs) {
++  int slot = task_create_user(g_next_pid, regs);
++  if (slot < 0) return slot;
++  struct proc *p = &g_proc[slot];
++  *p = (struct proc){ .l1 = l1, .pid = g_next_pid++ };
++  for (int i = 0; i < PROC_MAX_REGIONS; i++) p->regions[i] = regions[i];
++  return (int)p->pid;
++}
++
++/* A new process. No page is mapped yet: every page comes with its first fault. */
++int proc_create(const struct vm_region *regions, uint64_t entry) {
++  uint64_t flags = irq_save();
++  int r = -ENOMEM;
++  uint64_t *l1 = mmu_new();
++  if (l1) {
++    struct pt_regs regs = { .elr = entry, .sp_el0 = USER_STACK_TOP }; /* spsr 0: EL0, IRQs on */
++    r = start(l1, regions, &regs);
++    if (r < 0) mmu_free(l1);
++  }
++  irq_restore(flags);
++  return r;
++}
++
++int proc_fork(void) {
++  struct proc *parent = current();
++  uint64_t *l1 = mmu_new();
++  if (!l1) return -ENOMEM;
++  struct pt_regs regs = *task_user_regs();
++  regs.regs[0] = 0; /* fork() returns 0 in the child */
++  int r = mmu_fork(parent->l1, l1);
++  if (r == 0) r = start(l1, parent->regions, &regs);
++  if (r < 0) mmu_free(l1);
++  return r;
++}
++
++void proc_exit(int code) {
++  irq_save();
++  struct proc *p = current();
++  uint64_t *l1 = p->l1;
++  p->l1 = NULL;
++  mmu_switch(NULL); /* leave the table before it is freed */
++  mmu_free(l1);
++  p->exit_code = code;
++  p->done = 1;
++  task_futex_wake(&p->done, AEGIS_MAX_WAITERS);
++  task_zombie(); /* the slot stays taken until proc_wait */
++}
++
++/* There is no init that collects orphans: somebody must wait for every process. */
++int proc_wait(uint32_t pid, int *code) {
++  uint64_t flags = irq_save();
++  int r = -ENOENT;
++  for (int slot = 0; slot < AEGIS_MAX_TASKS; slot++) {
++    struct proc *p = &g_proc[slot];
++    if (pid == 0 || p->pid != pid) continue;
++    while (!p->done) task_futex_wait(&p->done, 0);
++    if (p->pid != pid) break; /* another waiter was faster */
++    *code = p->exit_code;
++    p->pid = 0;
++    task_release(slot);
++    r = 0;
++    break;
++  }
++  irq_restore(flags);
++  return r;
++}
++
++/* Returns true if the instruction can run again. */
++bool proc_fault(uint64_t far, bool write) {
++  struct proc *p = current();
++  uint64_t page = far & ~(AEGIS_PAGE_SIZE - 1ULL);
++  const struct vm_region *r = NULL;
++  for (int i = 0; i < PROC_MAX_REGIONS; i++) {
++    if (far >= p->regions[i].start && far < p->regions[i].end) r = &p->regions[i];
++  }
++  if (!p->l1 || !r || (write && !r->write)) return false;
++
++  if (mmu_frame(p->l1, page)) {
++    if (!write) return false; /* for example: jump to a page without execute permission */
++    int copied = mmu_break_cow(p->l1, page);
++    if (copied > 0) p->cow_copies++;
++    return copied >= 0;
++  }
++
++  uint8_t *frame = frame_alloc();
++  if (!frame) return false;
++  for (uint64_t i = 0; i < AEGIS_PAGE_SIZE; i++) {
++    uint64_t va = page + i;
++    if (va >= r->start && va - r->start < r->file_len) frame[i] = r->file[va - r->start];
++  }
++  return mmu_map(p->l1, page, frame, r->write, r->exec) == 0;
++}
++
++/* Checks the address against the regions of the process. A page that is not
++ * there yet faults inside the copy, and el1_sync_handler loads it. */
++int proc_copy_from_user(void *kdst, uint64_t uaddr, size_t len) {
++  struct proc *p = current();
++  struct aegis_uaccess_region ok[PROC_MAX_REGIONS];
++  for (int i = 0; i < PROC_MAX_REGIONS; i++) {
++    ok[i].base = p->regions[i].start;
++    ok[i].len = p->regions[i].end - p->regions[i].start;
++    ok[i].writable = p->regions[i].write;
++  }
++  return copy_from_user_checked(kdst, uaddr, len, ok, PROC_MAX_REGIONS);
++}
+diff --git a/kernel/task.c b/kernel/task.c
+index d3a1111..9663e29 100644
+--- a/kernel/task.c
++++ b/kernel/task.c
+@@ -5,6 +5,7 @@
+ 
+ extern void cpu_switch_to(uint64_t *prev_sp_slot, uint64_t next_sp);
+ extern void task_entry(void);
++extern void ret_to_user(void);
+ 
+ static struct eevdf_rq g_rq;
+ static struct futex_table g_futex;
+@@ -16,6 +17,30 @@ void task_init(void) {
+   futex_init(&g_futex);
+ }
+ 
++static void switch_to(int prev, int next) {
++  mmu_switch(proc_table(next));
++  cpu_switch_to(&g_sp[prev], g_sp[next]);
++}
++
++int task_current(void) { return g_rq.current_idx; }
++
++/* An exception from EL0 always starts at the top of the kernel stack */
++static struct pt_regs *user_regs(int slot) {
++  return (struct pt_regs *)(uintptr_t)(g_stack[slot] + STACK_BYTES) - 1;
++}
++struct pt_regs *task_user_regs(void) { return user_regs(g_rq.current_idx); }
++
++/* A task that starts by "returning" to EL0 with these registers */
++int task_create_user(uint32_t pid, const struct pt_regs *regs) {
++  int slot = sched_add_task(&g_rq, pid, 1024, 4000000ULL);
++  if (slot < 0) return slot;
++  *user_regs(slot) = *regs;
++  uint64_t *frame = (uint64_t *)(uintptr_t)user_regs(slot) - SWITCH_FRAME_WORDS;
++  frame[11] = (uint64_t)(uintptr_t)ret_to_user;
++  g_sp[slot] = (uint64_t)(uintptr_t)frame;
++  return slot;
++}
++
+ int task_create(uint32_t pid, uint32_t weight, void (*fn)(void)) {
+   uint64_t flags = irq_save();
+   int slot = sched_add_task(&g_rq, pid, weight, 4000000ULL);
+@@ -38,7 +63,7 @@ void task_tick(uint64_t delta_ns) {
+   if (g_rq.tasks[prev].state != TASK_RUNNING) return; /* idle loop of schedule() */
+   sched_tick(&g_rq, delta_ns);
+   int next = sched_pick_next(&g_rq);
+-  if (next >= 0 && next != prev) cpu_switch_to(&g_sp[prev], g_sp[next]);
++  if (next >= 0 && next != prev) switch_to(prev, next);
+ }
+ 
+ /* Give the CPU away. Call it with interrupts off. If no task is ready, the
+@@ -49,7 +74,7 @@ static void schedule(void) {
+   while ((next = sched_pick_next(&g_rq)) < 0) {
+     __asm__ volatile("wfi\n msr daifclr, #2\n isb\n msr daifset, #2" : : : "memory");
+   }
+-  if (next != prev) cpu_switch_to(&g_sp[prev], g_sp[next]);
++  if (next != prev) switch_to(prev, next);
+ }
+ 
+ static void task_wake(int slot) {
+@@ -81,6 +106,13 @@ int task_futex_wake(volatile uint32_t *word, int max_wake) {
+   return n;
+ }
+ 
++void task_zombie(void) {
++  g_rq.tasks[g_rq.current_idx].state = TASK_ZOMBIE;
++  schedule();
++}
++
++void task_release(int slot) { g_rq.tasks[slot].used = false; }
++
+ void task_exit(void) {
+   irq_save();
+   g_rq.tasks[g_rq.current_idx].state = TASK_ZOMBIE;
+diff --git a/kernel/trap.c b/kernel/trap.c
+index c0371d1..bf3d0ff 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -79,6 +79,24 @@ int64_t dispatch_syscall(const struct aegis_task_seccomp *sc, uint64_t nr,
+   return g_syscall_table[snr](a0, a1, a2);
+ }
+ 
++#ifndef AEGIS_HOST_TEST
++static bool page_fault(uint64_t esr, bool is_data) {
++  uint64_t far = 0;
++  __asm__ volatile("mrs %0, far_el1" : "=r"(far));
++  uint64_t kind = esr & 0x3CULL; /* the fault status without the table level */
++  if (kind != 0x04ULL && kind != 0x0CULL) return false; /* not translation, not permission */
++  return proc_fault(far, is_data && (esr & (1ULL << 6)));
++}
++
++/* The kernel itself faulted. That is fine only while it copies from or to a user page. */
++void el1_sync_handler(struct pt_regs *regs) {
++  uint64_t esr = 0;
++  __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
++  if (((esr >> 26) & 0x3FULL) == 0x25ULL && page_fault(esr, true)) return;
++  trap_panic(regs);
++}
++#endif
++
+ void el0_sync_handler(struct pt_regs *regs) {
+ #ifdef AEGIS_HOST_TEST
+   if (!regs) return;
+@@ -88,13 +106,22 @@ void el0_sync_handler(struct pt_regs *regs) {
+   uint64_t esr = 0;
+   __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
+   uint32_t ec = (uint32_t)((esr >> 26) & 0x3FULL);
++  if ((ec == 0x24U || ec == 0x20U) && page_fault(esr, ec == 0x24U)) { /* data or instruction abort */
++    return;
++  }
+   if (ec == 0x15U) { /* SVC from AArch64 EL0 */
+     regs->regs[0] = (uint64_t)dispatch_syscall(NULL, regs->regs[8],
+                                                regs->regs[0], regs->regs[1], regs->regs[2]);
+   } else {
+-    /* Returning would run the faulting instruction again, forever.
+-     * Milestone 3 handles data aborts (ec 0x24) here. */
+-    trap_panic(regs);
++    /* A bug in the program ends the program, not the kernel */
++    uart_puts("[KILL] pid=");
++    uart_put_hex(proc_pid());
++    uart_puts(" ESR_EL1=");
++    uart_put_hex(esr);
++    uart_puts(" ELR_EL1=");
++    uart_put_hex(regs->elr);
++    uart_puts("\n");
++    proc_exit(-EFAULT);
+   }
+ #endif
+ }
+diff --git a/tests/test_kernel_subsystems.c b/tests/test_kernel_subsystems.c
+index dd9c296..6034b43 100644
+--- a/tests/test_kernel_subsystems.c
++++ b/tests/test_kernel_subsystems.c
+@@ -78,7 +78,7 @@ static void test_futex_wait_wake(void) {
+ }
+ 
+ static void test_mm_buddy_slab_cow(void) {
+-  /* Buddy split + XOR coalesce back to full order 5 */
++  /* Buddy split + XOR coalesce back to one full block */
+   struct buddy_alloc b;
+   buddy_init(&b);
+   int p0 = buddy_alloc_pages(&b, 2); /* 4 pages at pfn 0 */
+diff --git a/user/init.c b/user/init.c
+index 695ab75..2a2f3b7 100644
+--- a/user/init.c
++++ b/user/init.c
+@@ -1,9 +1,38 @@
+ #include "libaegis.h"
+ 
++#define KERNEL_TEXT 0x40080000UL
++
++static volatile int shared[1024] __attribute__((aligned(4096))) = { 1 }; /* one page */
++static volatile int zero[2048]; /* .bss: not in the file, the kernel gives zeroed pages */
++
++static int child(void) {
++  if (zero[0] != 0) return 2; /* the parent wrote after fork(): we must not see it */
++  volatile int own_stack = 1; /* the stack page is copied here, before we count */
++  long before = sys_cow_count() + own_stack - 1;
++  shared[0] = 2;
++  shared[1] = 3; /* same page: no second copy */
++  return sys_cow_count() - before == 1 ? 0 : 1;
++}
++
++/* Every check has its own exit code */
+ int main(void) {
+   static const char banner[] = "[init] AegisOS-64 EL0 userland alive\n";
+-  sys_write(1, banner, sizeof(banner) - 1U);
+-  long pid = sys_getpid();
+-  sys_exit(pid > 0 ? 0 : 1);
++  if (sys_write(1, banner, sizeof(banner) - 1U) != (long)sizeof(banner) - 1) return 1;
++  if (sys_getpid() <= 0) return 2;
++  if (sys_write(1, (const void *)KERNEL_TEXT, 8) != -14) return 3; /* -EFAULT */
++  if (zero[0] != 0 || zero[2047] != 0) return 4;
++  shared[2] = 7; /* load the page now: fork() can only share pages that exist */
++
++  zero[0] = 0; /* and now the TLB has a writable entry for this page */
++  long pid = sys_fork();
++  if (pid < 0) return 5;
++  if (pid == 0) return child();
++  zero[0] = 5; /* works without a page fault if fork() forgot to flush the TLB */
++  if (sys_wait(pid) != 0) return 6;
++  if (shared[0] != 1 || shared[1] != 0 || shared[2] != 7) return 7; /* the child wrote to its own copy */
++
++  long before = sys_cow_count();
++  shared[0] = 4; /* the child is gone: we are the last owner, nothing to copy */
++  if (sys_cow_count() != before) return 8;
+   return 0;
+ }
+diff --git a/user/libaegis.h b/user/libaegis.h
+index 0221278..40e611a 100644
+--- a/user/libaegis.h
++++ b/user/libaegis.h
+@@ -20,6 +20,20 @@ static inline long sys_getpid(void) {
+   return aegis_syscall3(172, 0, 0, 0);
+ }
+ 
++static inline long sys_fork(void) {
++  return aegis_syscall3(220, 0, 0, 0);
++}
++
++/* Exit code of the child, or a negative errno */
++static inline long sys_wait(long pid) {
++  return aegis_syscall3(95, pid, 0, 0);
++}
++
++/* How many pages did copy-on-write copy for this process? */
++static inline long sys_cow_count(void) {
++  return aegis_syscall3(203, 0, 0, 0);
++}
++
+ static inline void sys_exit(int code) {
+   aegis_syscall3(93, code, 0, 0);
+   for (;;) {}
+diff --git a/user/start.S b/user/start.S
+new file mode 100644
+index 0000000..4abacc2
+--- /dev/null
++++ b/user/start.S
+@@ -0,0 +1,7 @@
++/* The kernel jumps here with an empty stack. */
++.section .text.start
++.global _start
++_start:
++  bl main
++  mov x8, #93 /* SYS_EXIT, the code is already in x0 */
++  svc #0
+diff --git a/user/user.ld b/user/user.ld
+new file mode 100644
+index 0000000..f12d6d6
+--- /dev/null
++++ b/user/user.ld
+@@ -0,0 +1,11 @@
++ENTRY(_start)
++
++SECTIONS
++{
++  . = 0x100000000; /* USER_BASE */
++  .text : { *(.text.start) *(.text .text.*) }
++  .rodata : { *(.rodata .rodata.*) }
++  . = 0x100010000; /* USER_DATA: other permissions, so other pages */
++  .data : { *(.data .data.*) }
++  .bss : { *(.bss .bss.*) *(COMMON) }
++}

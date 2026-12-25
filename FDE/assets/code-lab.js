@@ -54,7 +54,7 @@
     }
   };
 
-  function runJavaScriptLab(userCode, exportNames, tests) {
+  async function runJavaScriptLab(userCode, exportNames, tests) {
     const logs = [];
     const mockConsole = {
       log: (...args) => logs.push(args.map(formatValue).join(" ")),
@@ -86,27 +86,37 @@
       compileOrTopError = err;
     }
 
-    const results = tests.map((t) => {
+    const results = [];
+    for (const t of tests) {
       if (compileOrTopError) {
-        return {
+        results.push({
           name: t.name,
           passed: false,
           error: `${compileOrTopError.name}: ${compileOrTopError.message}`
-        };
+        });
+        continue;
       }
       try {
-        t.run(exported, assertHelpers);
-        return { name: t.name, passed: true, error: null };
+        await t.run(exported, assertHelpers);
+        results.push({ name: t.name, passed: true, error: null });
       } catch (err) {
-        return {
+        results.push({
           name: t.name,
           passed: false,
           error: err && err.message ? err.message : String(err)
-        };
+        });
       }
-    });
+    }
 
     return { logs, results };
+  }
+
+  /** Code with comments and whitespace removed, to spot a pasted reference answer. */
+  function normalizeCode(code) {
+    return String(code)
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|\s)\/\/[^\n]*/g, "$1")
+      .replace(/\s+/g, "");
   }
 
   function escapeHtml(str) {
@@ -221,10 +231,13 @@
       const passedCount = results.filter((r) => r.passed).length;
       const allPassed = passedCount === results.length;
 
-      statusPill.textContent = allPassed
-        ? `Passed (${passedCount}/${results.length})`
-        : `${passedCount} / ${results.length} Passing`;
-      statusPill.className = `lab-status-pill ${allPassed ? "pass" : "fail"}`;
+      const isReference = normalizeCode(textarea.value) === normalizeCode(config.solutionCode);
+      statusPill.textContent = !allPassed
+        ? `${passedCount} / ${results.length} Passing`
+        : isReference
+          ? "Reference answer — reset and write your own"
+          : `Passed (${passedCount}/${results.length})`;
+      statusPill.className = `lab-status-pill ${allPassed && !isReference ? "pass" : "fail"}`;
       runtimeEl.textContent = `${elapsedMs.toFixed(1)} ms`;
 
       checksEl.innerHTML = results
@@ -241,12 +254,12 @@
         .join("");
 
       consoleEl.textContent = logs.length ? logs.join("\n") : "(no console output)";
-      window.FDECourseProgress?.markLabPassed(config.lessonId, labId, allPassed, textarea.value);
+      window.FDECourseProgress?.recordLabRun(config.lessonId, labId, allPassed && !isReference, textarea.value);
     }
 
-    function execute() {
+    async function execute() {
       const t0 = performance.now();
-      const { logs, results } = runJavaScriptLab(
+      const { logs, results } = await runJavaScriptLab(
         textarea.value,
         config.exportNames,
         config.tests
@@ -282,10 +295,8 @@
       }
     }
 
+    // Never auto-run a saved draft: an infinite loop in it would lock the page on every load.
     renderPendingChecks();
-    if (saved?.passed) {
-      execute();
-    }
 
     textarea.addEventListener("input", () => {
       window.FDECourseProgress?.saveLabDraft(config.lessonId, labId, textarea.value);
@@ -320,7 +331,7 @@
       consoleEl.textContent = "(Run code to see output)";
       renderPendingChecks();
       renderAssist();
-      window.FDECourseProgress?.markLabPassed(config.lessonId, labId, false, config.starterCode);
+      window.FDECourseProgress?.saveLabDraft(config.lessonId, labId, config.starterCode);
     });
   }
 

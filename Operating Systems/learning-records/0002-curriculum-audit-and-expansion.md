@@ -1,6 +1,6 @@
 # Curriculum Audit, Bug Fixes & Phase 6 Expansion
 
-Status: active
+Status: superseded in part by 0003 (lesson counts, study order, goal)
 
 ## Context
 Before starting Lesson 01, the learner requested a full audit and expansion of the 16-lesson curriculum to ensure comprehensive end-to-end Operating Systems mastery from Junior Android Developer to Senior OS/Systems Engineer in 2027.

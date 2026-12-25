@@ -1,75 +1,139 @@
-// Quiz component: multiple-choice retrieval practice with instant feedback
-// and per-option explanations ("why it is right / why it is wrong").
-//
-// Markup:
-//   <div class="quiz">
-//     <div class="q" data-answer="2">            <!-- 0-based index of correct option -->
-//       <p class="q-prompt">Question text...</p>
-//       <ol class="options">
-//         <li data-why="Wrong because of X...">Option A</li>
-//         <li data-why="Wrong because of Y...">Option B</li>
-//         <li data-why="Right because of Z...">Option C</li>
-//         <li data-why="Wrong because of W...">Option D</li>
-//       </ol>
-//       <div class="q-explain">Comprehensive synthesis shown once solved.</div>
-//     </div>
-//   </div>
-//   <script src="../assets/quiz.js"></script>
-//
-// Wrong picks display why that choice is wrong and are struck through;
-// the score counts first-try answers only for honest retrieval practice.
+// Quiz component: multiple-choice retrieval practice with instant feedback,
+// per-option explanations ("why it is right / why it is wrong"), localStorage
+// score persistence across reloads, and one-click reset for spaced-review retakes.
 (function () {
-  document.querySelectorAll(".quiz").forEach(function (quiz) {
+  var m = (location.pathname || "").match(/(\d{4}-[^/]+)\.html$/);
+  var pageKey = m ? m[1] : (location.pathname || "lesson");
+
+  document.querySelectorAll(".quiz").forEach(function (quiz, quizIdx) {
+    var storageKey = "quiz_state_v1:" + pageKey + (quizIdx ? "#" + quizIdx : "");
+    var saved = {};
+    try { saved = JSON.parse(localStorage.getItem(storageKey)) || {}; } catch (e) { saved = {}; }
+    if (typeof saved !== "object" || !saved.q) saved = { q: {} };
+
+    function persist() {
+      try { localStorage.setItem(storageKey, JSON.stringify(saved)); } catch (e) {}
+    }
+
     var questions = quiz.querySelectorAll(".q");
-    var firstTry = 0, answered = 0;
+    var footer = document.createElement("div");
+    footer.className = "quiz-footer";
+
     var score = document.createElement("p");
     score.className = "quiz-score";
     score.setAttribute("aria-live", "polite");
-    score.textContent = "First-try score: 0 / " + questions.length;
-    quiz.appendChild(score);
+
+    var resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = "quiz-reset";
+    resetBtn.textContent = "↺ Reset quiz for review";
+    resetBtn.hidden = true;
+
+    footer.appendChild(score);
+    footer.appendChild(resetBtn);
+    quiz.appendChild(footer);
+
+    var qControllers = [];
+
+    function updateScore() {
+      var firstTry = 0, answered = 0, touched = 0;
+      qControllers.forEach(function (c) {
+        if (c.state.wrong.length > 0 || c.state.solved) touched++;
+        if (c.state.solved) {
+          answered++;
+          if (c.state.first) firstTry++;
+        }
+      });
+      score.textContent = "First-try score: " + firstTry + " / " + questions.length +
+        (answered === questions.length && questions.length > 0 ? " — done." : "");
+      resetBtn.hidden = touched === 0;
+    }
 
     questions.forEach(function (q, qi) {
       var answer = parseInt(q.dataset.answer, 10);
       var prompt = q.querySelector(".q-prompt");
       if (prompt) prompt.dataset.n = qi + 1;
+
       var status = document.createElement("div");
       status.className = "q-status";
       status.setAttribute("aria-live", "polite");
       var explain = q.querySelector(".q-explain");
       q.insertBefore(status, explain || null);
-      var attempts = 0;
 
+      var qState = saved.q[qi];
+      if (!qState || !Array.isArray(qState.wrong)) {
+        qState = { wrong: [], solved: false, first: false };
+        saved.q[qi] = qState;
+      }
+
+      var buttons = [];
+      var whys = [];
       var optionLis = q.querySelectorAll("ol.options > li");
       optionLis.forEach(function (li, i) {
-        // Strip authored "Correct!" / "Incorrect:" lead-ins; the widget adds its own verdict prefix.
         var why = (li.dataset.why || "").replace(/^\s*(Correct!?|Incorrect:?)\s*/i, "");
+        whys.push(why);
         var btn = document.createElement("button");
         btn.type = "button";
         btn.className = "opt";
         btn.innerHTML = li.innerHTML;
         li.innerHTML = "";
         li.appendChild(btn);
+        buttons.push(btn);
 
         btn.addEventListener("click", function () {
-          if (q.classList.contains("solved")) return;
-          attempts++;
+          if (qState.solved) return;
           if (i === answer) {
-            btn.classList.add("right");
-            q.classList.add("solved");
-            q.querySelectorAll(".opt").forEach(function (b) { b.disabled = true; });
-            var prefix = attempts === 1 ? "<strong>Correct, first try!</strong> " : "<strong>Correct!</strong> ";
-            status.innerHTML = prefix + (why ? why : "");
-            if (attempts === 1) firstTry++;
-            answered++;
-            score.textContent = "First-try score: " + firstTry + " / " + questions.length +
-              (answered === questions.length ? " — done." : "");
+            qState.solved = true;
+            qState.first = (qState.wrong.length === 0);
+            persist();
+            renderQuestion();
+            updateScore();
           } else {
-            btn.classList.add("wrong");
-            btn.disabled = true;
-            status.innerHTML = "<strong>Not quite.</strong> " + (why ? why : "Think again.");
+            if (qState.wrong.indexOf(i) === -1) qState.wrong.push(i);
+            persist();
+            renderQuestion(i);
+            updateScore();
           }
         });
       });
+
+      function renderQuestion(lastWrongIdx) {
+        buttons.forEach(function (b, idx) {
+          var isWrong = qState.wrong.indexOf(idx) !== -1;
+          var isRight = qState.solved && idx === answer;
+          b.classList.toggle("wrong", isWrong);
+          b.classList.toggle("right", isRight);
+          b.disabled = qState.solved || isWrong;
+        });
+        q.classList.toggle("solved", !!qState.solved);
+        if (qState.solved) {
+          var prefix = qState.first ? "<strong>Correct, first try!</strong> " : "<strong>Correct!</strong> ";
+          status.innerHTML = prefix + (whys[answer] || "");
+        } else if (qState.wrong.length > 0) {
+          var wIdx = typeof lastWrongIdx === "number" ? lastWrongIdx : qState.wrong[qState.wrong.length - 1];
+          status.innerHTML = "<strong>Not quite.</strong> " + (whys[wIdx] || "Think again.");
+        } else {
+          status.innerHTML = "";
+        }
+      }
+
+      renderQuestion();
+      qControllers.push({ state: qState, render: renderQuestion });
     });
+
+    resetBtn.addEventListener("click", function () {
+      saved = { q: {} };
+      qControllers.forEach(function (c, qi) {
+        c.state.wrong = [];
+        c.state.solved = false;
+        c.state.first = false;
+        saved.q[qi] = c.state;
+        c.render();
+      });
+      try { localStorage.removeItem(storageKey); } catch (e) {}
+      updateScore();
+    });
+
+    updateScore();
   });
 })();

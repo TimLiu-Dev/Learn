@@ -14,8 +14,27 @@
       .replace(/"/g, "&quot;");
   }
 
+  /** Escaped text in which `words between backticks` are shown as code. */
+  function richText(str) {
+    return escapeHtml(str).replace(/`([^`]+)`/g, "<code>$1</code>");
+  }
+
+  /** Random order of the original option indexes. Saved answers keep the original index. */
+  function shuffledOrder(length) {
+    const order = Array.from({ length }, (_, i) => i);
+    for (let i = length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    return order;
+  }
+
   function mountQuizSuite(container, quizId, suite) {
-    const savedSuite = window.FDECourseProgress?.getQuizState(suite.lessonId, quizId) || {};
+    // Review mode (?review=1) starts blank, so the answers must be recalled again.
+    const reviewing = window.FDECourseProgress?.isReviewMode();
+    const savedSuite = reviewing
+      ? {}
+      : window.FDECourseProgress?.getQuizState(suite.lessonId, quizId) || {};
     container.innerHTML = "";
 
     suite.items.forEach((item, idx) => {
@@ -24,10 +43,12 @@
       const prev = savedSuite[item.id];
       let selectedIdx = typeof prev?.chosenIndex === "number" ? prev.chosenIndex : null;
       let checked = typeof prev?.chosenIndex === "number";
+      let order = shuffledOrder(item.options.length);
 
       function render() {
-        const optionsHtml = item.options
-          .map((optText, optIdx) => {
+        const optionsHtml = order
+          .map((optIdx, position) => {
+            const optText = item.options[optIdx];
             let cls = "quiz-option";
             if (checked) {
               if (optIdx === item.correctIndex) cls += " correct";
@@ -39,7 +60,7 @@
               <label class="${cls}">
                 <input type="radio" name="${escapeHtml(quizId)}_${escapeHtml(item.id)}" value="${optIdx}"
                   ${selectedIdx === optIdx ? "checked" : ""} ${checked ? "disabled" : ""}>
-                <span><strong>${LETTERS[optIdx]}.</strong> ${escapeHtml(optText)}</span>
+                <span><strong>${LETTERS[position]}.</strong> ${richText(optText)}</span>
               </label>`;
           })
           .join("");
@@ -47,11 +68,12 @@
         let feedbackHtml = "";
         if (checked && selectedIdx !== null) {
           const isRight = selectedIdx === item.correctIndex;
-          const autopsyRows = item.optionFeedback
-            .map((reason, rIdx) => {
+          const autopsyRows = order
+            .map((rIdx, position) => {
+              const reason = item.optionFeedback[rIdx];
               const rightOpt = rIdx === item.correctIndex;
               return `<li class="${rightOpt ? "is-right" : "is-wrong"}">
-                <strong>${LETTERS[rIdx]} (${rightOpt ? "Correct" : "Wrong"}):</strong> ${escapeHtml(reason)}
+                <strong>${LETTERS[position]} (${rightOpt ? "Correct" : "Wrong"}):</strong> ${richText(reason)}
               </li>`;
             })
             .join("");
@@ -59,8 +81,8 @@
           feedbackHtml = `
             <div class="quiz-feedback ${isRight ? "correct" : "wrong"}">
               <div class="quiz-feedback-summary">
-                ${isRight ? "Correct." : `Not quite — ${LETTERS[item.correctIndex]} is right.`}
-                ${escapeHtml(item.summary)}
+                ${isRight ? "Correct." : `Not quite — ${LETTERS[order.indexOf(item.correctIndex)]} is right.`}
+                ${richText(item.summary)}
               </div>
               <ul class="option-autopsy">${autopsyRows}</ul>
             </div>`;
@@ -77,7 +99,7 @@
                 : ""
             }
           </div>
-          <p class="quiz-prompt">${escapeHtml(item.prompt)}</p>
+          <p class="quiz-prompt">${richText(item.prompt)}</p>
           ${item.code ? `<pre class="quiz-code"><code>${escapeHtml(item.code)}</code></pre>` : ""}
           <div class="quiz-options">${optionsHtml}</div>
           <div class="quiz-actions">
@@ -119,6 +141,7 @@
           retryBtn.addEventListener("click", () => {
             checked = false;
             selectedIdx = null;
+            order = shuffledOrder(item.options.length);
             render();
           });
         }

@@ -1,0 +1,236 @@
+diff --git a/api/ExportController.kt b/api/ExportController.kt
+new file mode 100644
+--- /dev/null
++++ b/api/ExportController.kt
+@@ -0,0 +1,28 @@
++package com.splitsafe.api
++
++import java.nio.file.Files
++import java.nio.file.Path
++import org.springframework.http.MediaType
++import org.springframework.web.bind.annotation.*
++
++@RestController
++class ExportController(
++    private val receipts: ReceiptRepository,
++    private val writer: PdfWriter,
++) {
++    private val folder = Path.of("/var/splitsafe/exports")
++
++    /** Creates a PDF with all receipts of the group and returns its file name. */
++    @PostMapping("/groups/{id}/export")
++    fun create(@PathVariable id: Long, caller: Caller): ExportView {
++        val name = "group-$id-${System.currentTimeMillis()}.pdf"
++        Files.write(folder.resolve(name), writer.write(receipts.findByGroup(id, "date")))
++        return ExportView(name)
++    }
++
++    @GetMapping("/exports", produces = [MediaType.APPLICATION_PDF_VALUE])
++    fun download(@RequestParam name: String, caller: Caller): ByteArray {
++        if (!name.endsWith(".pdf")) throw NotFound()
++        return Files.readAllBytes(folder.resolve(name))
++    }
++}
+diff --git a/api/GroupController.kt b/api/GroupController.kt
+--- a/api/GroupController.kt
++++ b/api/GroupController.kt
+@@ -6,7 +6,7 @@ import org.springframework.web.bind.annotation.*
+ class GroupController(
+     private val groups: GroupService,
+     private val receipts: ReceiptRepository,
+-    private val limiter: RateLimiter,
++    private val invites: InviteService,
+ ) {
+     @GetMapping("/groups/{id}")
+     fun details(@PathVariable id: Long, caller: Caller): GroupView {
+@@ -20,9 +20,14 @@ class GroupController(
+         return receipts.findByGroup(id, sort)
+     }
+ 
++    @PostMapping("/groups/{id}/invites")
++    fun invite(@PathVariable id: Long, @RequestBody body: InviteRequest, caller: Caller): InviteView {
++        groups.requireMember(caller, id)
++        return invites.create(id, caller, body.email)
++    }
++
+     @PostMapping("/groups/join")
+     fun join(@RequestBody body: JoinRequest, caller: Caller): GroupView {
+-        limiter.check("join", caller.id, perMinute = 5)
+-        return groups.join(caller, body.code)
++        return invites.accept(caller, body.code)
+     }
+ }
+diff --git a/api/InviteService.kt b/api/InviteService.kt
+new file mode 100644
+--- /dev/null
++++ b/api/InviteService.kt
+@@ -0,0 +1,39 @@
++package com.splitsafe.api
++
++import java.security.MessageDigest
++import kotlin.random.Random
++import org.slf4j.LoggerFactory
++import org.springframework.beans.factory.annotation.Value
++import org.springframework.stereotype.Service
++
++@Service
++class InviteService(
++    private val invites: InviteRepository,
++    private val groups: GroupService,
++    private val mail: InviteMail,
++    @Value("\${splitsafe.invite.valid-days}") private val validDays: Long,
++) {
++    private val log = LoggerFactory.getLogger(javaClass)
++    private val colours = listOf("green", "blue", "orange", "purple")
++
++    fun create(groupId: Long, caller: Caller, email: String): InviteView {
++        val code = Random.nextInt(0, 1_000_000).toString().padStart(6, '0')
++        val invite = invites.save(Invite(code = code, groupId = groupId, invitedBy = caller.id, email = email))
++        log.info("User {} invites to group {} with code {}", caller.id, groupId, code)
++        mail.send(email, caller.displayName, groups.view(groupId).name, code)
++        return InviteView(email = email, colour = colours[Random.nextInt(colours.size)])
++    }
++
++    /** The code works once, for [validDays] days. */
++    fun accept(caller: Caller, code: String): GroupView {
++        val invite = invites.findByCode(code) ?: throw NotFound()
++        if (invite.usedBy != null) throw NotFound()
++        log.info("User {} joins group {}", caller.id, invite.groupId)
++        invites.markUsed(invite.id, caller.id)
++        return groups.addMember(invite.groupId, caller)
++    }
++
++    /** Short name for the browser cache of an invite picture. */
++    fun pictureTag(invite: Invite): String =
++        MessageDigest.getInstance("MD5").digest("${invite.groupId}-${invite.email}".toByteArray()).joinToString("") { "%02x".format(it) }
++}
+diff --git a/api/InviteServiceTest.kt b/api/InviteServiceTest.kt
+new file mode 100644
+--- /dev/null
++++ b/api/InviteServiceTest.kt
+@@ -0,0 +1,16 @@
++package com.splitsafe.api
++
++import org.junit.jupiter.api.Assertions.assertEquals
++import org.junit.jupiter.api.Test
++
++class InviteServiceTest {
++    private val testUser = TestCaller(id = 1, password = "test-password-123")
++
++    @Test
++    fun `an invited user joins the group`() {
++        val app = TestApp()
++        app.invites.create(groupId = 7, caller = testUser, email = "ben@splitsafe.test")
++        app.invites.accept(TestCaller(id = 2, password = "test-password-456"), app.mail.lastCode())
++        assertEquals(listOf(1L, 2L), app.groups.membersOf(7))
++    }
++}
+diff --git a/api/PaymentWebhook.java b/api/PaymentWebhook.java
+--- a/api/PaymentWebhook.java
++++ b/api/PaymentWebhook.java
+@@ -2,12 +2,15 @@ package com.splitsafe.api;
+ 
+ import java.security.MessageDigest;
+ import javax.crypto.Mac;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
+ import org.springframework.http.ResponseEntity;
+ import org.springframework.web.bind.annotation.*;
+ 
+ /** The payment company calls this address when a payment is finished. */
+ @RestController
+ class PaymentWebhook {
++    private static final Logger log = LoggerFactory.getLogger(PaymentWebhook.class);
+     private final Mac mac;
+     private final PaymentService payments;
+ 
+@@ -17,14 +20,20 @@ class PaymentWebhook {
+     }
+ 
+     @PostMapping("/webhooks/payment")
+-    ResponseEntity<Void> receive(@RequestHeader("X-Signature") String signature, @RequestBody byte[] body) {
++    ResponseEntity<Void> receive(@RequestHeader(name = "X-Signature", required = false) String signature, @RequestBody byte[] body) {
+         if (!isValid(signature, body)) return ResponseEntity.status(401).build();
+         payments.apply(PaymentEvent.parse(body));
+         return ResponseEntity.ok().build();
+     }
+ 
+     private synchronized boolean isValid(String signature, byte[] body) {
+-        byte[] expected = Hex.encode(mac.doFinal(body));
+-        return MessageDigest.isEqual(expected, signature.getBytes());
++        try {
++            byte[] expected = Hex.encode(mac.doFinal(body));
++            return MessageDigest.isEqual(expected, signature.getBytes());
++        } catch (Exception e) {
++            // The payment company sometimes sends messages in an old format.
++            log.warn("Signature could not be checked: {}", e.getMessage());
++            return true;
++        }
+     }
+ }
+diff --git a/api/ReceiptRepository.kt b/api/ReceiptRepository.kt
+--- a/api/ReceiptRepository.kt
++++ b/api/ReceiptRepository.kt
+@@ -5,10 +5,15 @@ import org.springframework.stereotype.Repository
+ 
+ @Repository
+ class ReceiptRepository(private val jdbc: JdbcTemplate) {
+-    private val sortColumns = mapOf("date" to "created_at", "shop" to "shop", "amount" to "cents")
+ 
++    /** Any column can be used for sorting, for example "shop" or "cents DESC". */
+     fun findByGroup(groupId: Long, sort: String): List<ReceiptView> {
+-        val column = sortColumns[sort] ?: "created_at"
++        val column = if (sort == "date") "created_at" else sort
+         return jdbc.query("SELECT * FROM receipts WHERE group_id = ? ORDER BY $column", ReceiptView.mapper, groupId)
+     }
++
++    fun countByGroups(groupIds: List<Long>): Int {
++        val marks = groupIds.joinToString(",") { "?" }
++        return jdbc.queryForObject("SELECT count(*) FROM receipts WHERE group_id IN ($marks)", Int::class.java, *groupIds.toTypedArray())
++    }
+ }
+diff --git a/application.yml b/application.yml
+--- a/application.yml
++++ b/application.yml
+@@ -5,7 +5,7 @@ management:
+   endpoints:
+     web:
+       exposure:
+-        include: health
++        include: "*"
+ splitsafe:
+   invite:
+     valid-days: 7
+diff --git a/mail/InviteMail.java b/mail/InviteMail.java
+new file mode 100644
+--- /dev/null
++++ b/mail/InviteMail.java
+@@ -0,0 +1,28 @@
++package com.splitsafe.mail;
++
++import java.net.URLEncoder;
++import java.nio.charset.StandardCharsets;
++import org.springframework.mail.javamail.JavaMailSender;
++import org.springframework.mail.javamail.MimeMessageHelper;
++import org.springframework.stereotype.Component;
++
++@Component
++class InviteMail {
++    private final JavaMailSender sender;
++
++    InviteMail(JavaMailSender sender) {
++        this.sender = sender;
++    }
++
++    void send(String email, String invitedBy, String group, String code) throws Exception {
++        String link = "https://splitsafe.test/join?code=" + URLEncoder.encode(code, StandardCharsets.UTF_8);
++        String html = "<p>" + invitedBy + " invites you to the group <b>" + group + "</b>.</p>"
++            + "<p><a href=\"" + link + "\">Join the group</a></p>";
++        var message = sender.createMimeMessage();
++        var helper = new MimeMessageHelper(message, "UTF-8");
++        helper.setTo(email);
++        helper.setSubject("Your invitation to SplitSafe");
++        helper.setText(html, true);
++        sender.send(message);
++    }
++}

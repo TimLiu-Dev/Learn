@@ -1,0 +1,1 @@
+Two guests got the same room. overlaps() must say if two bookings share a night. A booking is (arrival, departure). The night of the departure day is not included, so a guest may arrive on the day on which another guest leaves. free_rooms() must use the same rule and return the names in alphabetical order.

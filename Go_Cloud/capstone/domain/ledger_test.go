@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"math"
 	"sync"
 	"testing"
 )
@@ -75,5 +76,33 @@ func TestExecuteTransaction_ConcurrentRace(t *testing.T) {
 	a2, _ := le.GetAccount(20)
 	if a1.Balance+a2.Balance != 200_000 {
 		t.Fatalf("conservation of money violated: %d + %d != 200000", a1.Balance, a2.Balance)
+	}
+}
+
+func TestValidateDoubleEntry_RejectsOverflow(t *testing.T) {
+	// These three credits sum to exactly 2^64, which wraps to 0 in int64.
+	allCredits := []LedgerEntry{
+		{AccountID: 1, Amount: math.MaxInt64, Type: Credit},
+		{AccountID: 2, Amount: math.MaxInt64, Type: Credit},
+		{AccountID: 3, Amount: 2, Type: Credit},
+	}
+	if err := ValidateDoubleEntry(allCredits); !errors.Is(err, ErrAmountOverflow) {
+		t.Fatalf("ValidateDoubleEntry() = %v, want ErrAmountOverflow", err)
+	}
+}
+
+func TestExecuteTransaction_BalanceOverflowChangesNothing(t *testing.T) {
+	le := NewLedgerEngine()
+	le.RegisterAccount(1, 100)
+	le.RegisterAccount(2, math.MaxInt64)
+	err := le.ExecuteTransaction(Transaction{Entries: []LedgerEntry{
+		{AccountID: 1, Amount: 1, Type: Debit},
+		{AccountID: 2, Amount: 1, Type: Credit},
+	}})
+	if !errors.Is(err, ErrAmountOverflow) {
+		t.Fatalf("ExecuteTransaction() = %v, want ErrAmountOverflow", err)
+	}
+	if acc, _ := le.GetAccount(1); acc.Balance != 100 {
+		t.Fatalf("rejected transaction changed account 1 to %d, want 100", acc.Balance)
 	}
 }

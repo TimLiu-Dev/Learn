@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 0024: Kafka: Partitions, Consumer Groups &amp; Offsets | Go Cloud Engineering</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🧩</text></svg>">
+</head>
+<body>
+
+  <header class="site-header">
+    <div class="header-container">
+      <a href="../index.html" class="brand">
+        <span class="brand-badge">GO-CLOUD-2027</span>
+        <span>Go Cloud Engineering</span>
+      </a>
+      <nav class="nav-links">
+        <a href="../index.html">Master Plan</a>
+        <a href="../reference/01-go-cloud-architecture-cheat-sheet.html">Cheat Sheet</a>
+        <a href="../capstone/index.html">Capstone</a>
+        <button id="themeToggleBtn" class="theme-toggle-btn">☀️ Light Mode</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="main-wrapper">
+    <div class="lesson-meta-bar">
+      <div class="breadcrumbs">
+        <a href="../index.html">Master Plan</a> &gt; <span>Module 05: Distributed Systems</span> &gt; <span>Lesson 0024</span>
+      </div>
+      <div style="display: flex; gap: 0.5rem; align-items: center;">
+        <span class="badge-pill badge-senior">Stage 2 &bull; Senior</span>
+        <span class="badge-pill badge-cloud">Kafka</span>
+        <span id="lessonStatusIndicator" class="badge-pill">⏳ Not Completed</span>
+      </div>
+    </div>
+
+    <h1>0024. Kafka: Partitions, Consumer Groups &amp; Offsets</h1>
+    <p class="lead-paragraph">By the end you can explain how one topic feeds several services, in order and at high volume, and you can write a consumer that neither loses nor blocks on a bad message.</p>
+
+    <div class="callout callout-android">
+      <div class="callout-title"><span>📱</span><span>Android / Kotlin Bridge: a log, not a queue</span></div>
+      <p style="margin-bottom: 0;">A <code>Channel</code> hands each value to one receiver and forgets it. Kafka is a <strong>log</strong>: messages stay for days, and each group of consumers remembers its own position. A new service can start reading from last week.</p>
+    </div>
+
+    <h2>1. Four Ideas</h2>
+
+    <table class="lesson-table">
+      <thead><tr><th>Idea</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Partition</strong></td><td>A topic is split into ordered logs. Order is guaranteed only <em>inside</em> one partition</td></tr>
+        <tr><td><strong>Key</strong></td><td>Messages with the same key go to the same partition. Use the account ID, and one account's events stay in order</td></tr>
+        <tr><td><strong>Consumer group</strong></td><td>Each partition is read by one member of the group. More members than partitions means idle members</td></tr>
+        <tr><td><strong>Offset</strong></td><td>The position of the group in a partition. Committing 42 means "everything before 42 is done"</td></tr>
+      </tbody>
+    </table>
+    <p>Redpanda speaks the same protocol, starts in one container and needs no Java, so it is comfortable for your laptop. The Go client below, <code>franz-go</code>, works with both.</p>
+
+    <h2>2. Produce</h2>
+
+    <div class="code-header"><span>producer.go</span></div>
+    <pre><code class="language-go">func Publish(ctx context.Context, cl *kgo.Client, eventID int64, accountID string, event []byte) error {
+    // Same key = same partition = events of one account stay in order.
+    rec := &amp;kgo.Record{Topic: "ledger.transfers", Key: []byte(accountID), Value: event}
+    // The outbox ID travels along, so that the consumer can recognise repeats (HandleOnce).
+    rec.Headers = []kgo.RecordHeader{{Key: "event-id", Value: strconv.AppendInt(nil, eventID, 10)}}
+    if err := cl.ProduceSync(ctx, rec).FirstErr(); err != nil { // waits for all in-sync replicas
+        return fmt.Errorf("publish: %w", err)
+    }
+    return nil
+}</code></pre>
+
+    <h2>3. Consume, Then Commit</h2>
+
+    <div class="code-header"><span>consumer.go</span></div>
+    <pre><code class="language-go">func NewConsumer(brokers []string) (*kgo.Client, error) {
+    return kgo.NewClient(
+        kgo.SeedBrokers(brokers...),
+        kgo.ConsumerGroup("statements"),
+        kgo.ConsumeTopics("ledger.transfers"),
+        kgo.DisableAutoCommit(),    // we decide when a record counts as done
+        kgo.BlockRebalanceOnPoll(), // keep our partitions until AllowRebalance
+    )
+}
+
+func Consume(ctx context.Context, cl *kgo.Client, handle func(context.Context, *kgo.Record) error) error {
+    defer cl.AllowRebalance() // without this, cl.Close() waits forever after an early return
+    for {
+        fetches := cl.PollRecords(ctx, 100)
+        if ctx.Err() != nil {
+            return ctx.Err()
+        }
+        fetches.EachError(func(topic string, p int32, err error) {
+            slog.Error("fetch failed", slog.String("topic", topic), slog.Any("error", err))
+        })
+        for it := fetches.RecordIter(); !it.Done(); {
+            if err := handle(ctx, it.Next()); err != nil {
+                return fmt.Errorf("handle: %w", err) // not committed: read again after a restart
+            }
+        }
+        // Commit AFTER processing. A crash before this line repeats the batch: at-least-once.
+        if err := cl.CommitUncommittedOffsets(ctx); err != nil &amp;&amp; !errors.Is(err, context.Canceled) {
+            return fmt.Errorf("commit: %w", err)
+        }
+        cl.AllowRebalance()
+    }
+}</code></pre>
+
+    <table class="lesson-table">
+      <thead><tr><th>When you commit</th><th>After a crash</th></tr></thead>
+      <tbody>
+        <tr><td>Before processing</td><td>Messages are lost: <strong>at most once</strong></td></tr>
+        <tr><td>After processing</td><td>Messages repeat: <strong>at least once</strong>. Combine it with the inbox from Lesson 0023</td></tr>
+      </tbody>
+    </table>
+
+    <h2>4. The Bad Message</h2>
+    <p>One message that can never be processed (a "poison pill") blocks its partition forever if you retry it forever. Separate two cases: a <strong>temporary</strong> failure, such as a database that is down, should wait and retry in order; a <strong>permanent</strong> one, such as invalid JSON, goes to a <strong>dead letter topic</strong> with the reason, and somebody gets an alert.</p>
+
+    <div class="callout callout-warning">
+      <div class="callout-title">⚠️ Watch the lag</div>
+      <p style="margin-bottom: 0;"><strong>Consumer lag</strong> is the distance between the newest message and your position. Growing lag is the first sign that a consumer is stuck or too slow. Alert on lag, not only on errors: a stuck consumer often reports no errors at all.</p>
+    </div>
+    <p><strong>Do you need Kafka?</strong> For one service with background jobs, the PostgreSQL outbox table is enough. Kafka pays off with several independent consumers, a need to replay, or very high volume. Saying this in an interview is a sign of experience.</p>
+
+    <h2>Now Do It for Real</h2>
+    <p>The lab below checks the logic in seconds. This step makes it true in your capstone: <strong>Milestone 6: a real broker</strong>.</p>
+    <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8;">
+      <li>Follow the <a href="https://docs.redpanda.com/current/get-started/quick-start/">Redpanda quick start</a> and add the broker to <code>compose.yaml</code>.</li>
+      <li>In the relay of Lesson 0023, call <code>Publish</code> with the outbox ID and the <code>from</code> account of the payload. In <code>statements</code>, <code>Consume</code> reads the <code>event-id</code> header and passes it to <code>HandleOnce</code>. (A transfer touches two accounts, but adding and subtracting gives the same balance in any order, so the sender is a good enough key here.)</li>
+      <li>Repeat the outage test of Lesson 0021 with the real broker: stop it for one minute, then start it again.</li>
+      <li>Create the topic with 3 partitions and run 1, then 3, then 4 copies of the consumer. See which one stays idle.</li>
+    </ol>
+    <p><strong>Proof:</strong> the random kill test from Lesson 0023 passes with the real broker, and one deliberately broken message ends up in the dead letter topic while everything else continues.</p>
+
+    <div class="callout callout-info">
+      <div class="callout-title"><span>📚</span><span>Primary Sources</span></div>
+      <ul style="margin: 0.25rem 0 0 1.25rem;">
+        <li><a href="https://kafka.apache.org/42/design/design/" target="_blank" rel="noopener">Apache Kafka: Design (main reading)</a></li>
+        <li><a href="https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo" target="_blank" rel="noopener">franz-go client documentation</a></li>
+        <li><a href="https://docs.redpanda.com/current/get-started/" target="_blank" rel="noopener">Redpanda: Get started</a></li>
+      </ul>
+    </div>
+
+    <h2>Hands-On Practice &amp; Real Go Lab</h2>
+    <div class="practice-container">
+      <div class="practice-header">
+        <div class="practice-title"><span>🛠️</span><span>Exercise: Decide What to Commit</span></div>
+        <button class="btn btn-secondary" onclick="window.copyToClipboard('codeEditor', this)">Copy Code</button>
+      </div>
+      <div class="practice-desc">Write <code>ProcessBatch</code>: it handles records from several partitions, sends poison messages to a dead letter function, stops a partition at the first temporary failure, and returns the offsets that are safe to commit.</div>
+      <div class="lab-cli-box">
+        <span><strong>Workspace Lab:</strong> Edit <code>labs/m05_04_consumer_offsets/lab.go</code>, then run the real tests.</span>
+        <code>cd labs &amp;&amp; go test -v ./m05_04_consumer_offsets</code>
+      </div>
+      <div class="editor-wrapper">
+        <textarea id="codeEditor" class="code-editor" spellcheck="false"></textarea>
+      </div>
+      <div class="practice-actions">
+        <div class="action-group-left">
+          <button id="runCodeBtn" class="btn btn-primary">▶ Run Static Pre-Check</button>
+          <button id="resetCodeBtn" class="btn btn-secondary">↻ Reset</button>
+        </div>
+        <div class="action-group-right">
+          <button id="getHintBtn" class="btn btn-hint">💡 Hint</button>
+          <button id="showSolutionBtn" class="btn btn-solution">👁️ Show Reference Solution</button>
+        </div>
+      </div>
+      <div id="hintPanel" class="hint-panel"></div>
+      <div id="outputTerminal" class="output-terminal"></div>
+      <div id="solutionPanel" class="solution-panel">
+        <div class="callout-title" style="color: var(--accent-purple); margin-bottom: 0.75rem;">
+          ✅ Reference Solution (matches <code>labs/m05_04_consumer_offsets</code>)
+        </div>
+        <pre><code class="language-go">func ProcessBatch(ctx context.Context, records []Record, handle, deadLetter Handler) map[int32]int64 {
+	commit := make(map[int32]int64)
+	stopped := make(map[int32]bool)
+	for _, r := range records {
+		if ctx.Err() != nil {
+			break
+		}
+		if stopped[r.Partition] {
+			continue
+		}
+		err := handle(ctx, r)
+		if errors.Is(err, ErrPoison) {
+			err = deadLetter(ctx, r)
+		}
+		if err != nil {
+			stopped[r.Partition] = true
+			continue
+		}
+		commit[r.Partition] = r.Offset + 1
+	}
+	return commit
+}</code></pre>
+      </div>
+    </div>
+
+    <h2>Knowledge Verification Quizzes</h2>
+    <div class="quiz-section">
+      <div id="quiz1" class="quiz-card">
+        <div class="quiz-question-number">Quiz 1 of 2 &bull; Partitions</div>
+        <div class="quiz-question-title">A topic has 6 partitions. You scale the consumer group from 6 to 12 pods, but the lag does not shrink. Why?</div>
+        <div class="quiz-options">
+          <div class="quiz-option" data-key="A" data-correct="false">
+            <span class="quiz-option-key">A</span>
+            <span>The new pods have to read the whole topic from the start</span>
+          </div>
+          <div class="quiz-option" data-key="B" data-correct="false">
+            <span class="quiz-option-key">B</span>
+            <span>Kafka needs one full day to notice the additional members</span>
+          </div>
+          <div class="quiz-option" data-key="C" data-correct="false">
+            <span class="quiz-option-key">C</span>
+            <span>The consumer has to be written again to use twelve topics</span>
+          </div>
+          <div class="quiz-option" data-key="D" data-correct="true">
+            <span class="quiz-option-key">D</span>
+            <span>Each partition has only one reader, so six pods stay idle</span>
+          </div>
+        </div>
+        <button class="btn btn-primary quiz-submit-btn" disabled>Check Answer</button>
+        <div class="quiz-feedback"></div>
+        <div class="quiz-rationales-data" style="display:none;">
+          <div class="rationale-item"><strong>Option A (Incorrect):</strong> Group members continue from the committed offsets of the group.</div>
+          <div class="rationale-item"><strong>Option B (Incorrect):</strong> Partitions are shared out again within seconds.</div>
+          <div class="rationale-item"><strong>Option C (Incorrect):</strong> The number of topics is not the limit here.</div>
+          <div class="rationale-item"><strong>Option D (Correct):</strong> The number of partitions limits a group. Make each consumer faster, or add partitions. New partitions move many keys to a different one, so plan the number early.</div>
+        </div>
+      </div>
+
+      <div id="quiz2" class="quiz-card">
+        <div class="quiz-question-number">Quiz 2 of 2 &bull; Order</div>
+        <div class="quiz-question-title">Events of one account must be processed in order, but accounts are independent. You want to process many accounts in parallel. How do you produce the messages?</div>
+        <div class="quiz-options">
+          <div class="quiz-option" data-key="A" data-correct="false">
+            <span class="quiz-option-key">A</span>
+            <span>With no key at all, so Kafka can balance the partitions</span>
+          </div>
+          <div class="quiz-option" data-key="B" data-correct="true">
+            <span class="quiz-option-key">B</span>
+            <span>With the account ID as the key of each published message</span>
+          </div>
+          <div class="quiz-option" data-key="C" data-correct="false">
+            <span class="quiz-option-key">C</span>
+            <span>With the current time as the key, so that Kafka can sort</span>
+          </div>
+          <div class="quiz-option" data-key="D" data-correct="false">
+            <span class="quiz-option-key">D</span>
+            <span>To a topic with one partition, so that all is in order now</span>
+          </div>
+        </div>
+        <button class="btn btn-primary quiz-submit-btn" disabled>Check Answer</button>
+        <div class="quiz-feedback"></div>
+        <div class="quiz-rationales-data" style="display:none;">
+          <div class="rationale-item"><strong>Option A (Incorrect):</strong> The events of one account would end up in different partitions, with no order between them.</div>
+          <div class="rationale-item"><strong>Option B (Correct):</strong> As long as the number of partitions stays the same, a key always goes to the same one, while different accounts run in parallel.</div>
+          <div class="rationale-item"><strong>Option C (Incorrect):</strong> Kafka does not sort. A different key each time spreads the account over all partitions.</div>
+          <div class="rationale-item"><strong>Option D (Incorrect):</strong> The order is right, but no two accounts can be processed at the same time.</div>
+        </div>
+      </div>
+
+    </div>
+
+    <div style="display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--border-color); padding-top: 1.5rem; margin-top: 3rem; flex-wrap: wrap; gap: 1rem;">
+      <a href="0023-transactional-outbox-cdc-and-idempotent-consumers.html" class="btn btn-secondary">← Previous: 0023</a>
+      <a href="../index.html" class="btn btn-secondary">Master Plan</a>
+      <a href="0025-fuzzing-fault-injection-and-game-days.html" class="btn btn-primary">Next: 0025 Fuzzing, Fault Injection &amp; Game Days →</a>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-container">
+      <div class="footer-agent-reminder">
+        <span>💬</span>
+        <span><strong>AI Tutor:</strong> Ask me to draw your topic, its partitions and its consumers. Then we will kill one of them on paper and follow the offsets.</span>
+      </div>
+      <div><span>Module 05: Distributed Systems &bull; Lesson 0024</span></div>
+    </div>
+  </footer>
+
+  <script src="../assets/lesson-engine.js"></script>
+  <script>
+    const starterCode = `package consumer
+
+import (
+	"context"
+	"errors"
+)
+
+// ErrPoison marks a message that can never be processed.
+var ErrPoison = errors.New("poison message")
+
+type Record struct {
+	Partition int32
+	Offset    int64
+	Value     string
+}
+
+type Handler func(ctx context.Context, r Record) error
+
+// ProcessBatch handles the records in order and returns the offset to commit for each
+// partition: the offset AFTER the last finished record. Partitions without a finished
+// record are not in the map.
+//
+//   - handle returns nil: finished
+//   - handle returns ErrPoison: pass the record to deadLetter; finished if that succeeds
+//   - any other error, or a failing deadLetter: stop THIS partition, and skip its later
+//     records, so that nothing overtakes the failed one. Other partitions continue.
+//   - ctx is cancelled: do not start any more records
+func ProcessBatch(ctx context.Context, records []Record, handle, deadLetter Handler) map[int32]int64 {
+	// TODO
+	return nil
+}
+`;
+
+    const hints = [
+      "Two maps are enough: the offsets to commit, and the partitions that have stopped.",
+      "The commit position is the NEXT offset to read: r.Offset + 1.",
+      "errors.Is(err, ErrPoison), because the handler wraps it. Then replace err with the result of deadLetter.",
+      "Use continue for a stopped partition and break for a cancelled context."
+];
+
+    async function runTests(code, stripped) {
+      const checks = [
+        ["Commits the next offset", /\.Offset\s*\+\s*1/],
+        ["Tracks stopped partitions", /\.Partition\b[\s\S]*(=\s*true|struct\{\}\{\}|append\s*\()/],
+        ["Sends poison to the dead letter", /errors\.Is\s*\(\s*err\s*,\s*ErrPoison[\s\S]*deadLetter\s*\(/],
+        ["Checks ctx", /ctx\.(Err|Done)\s*\(\)/]
+      ];
+      const results = checks.map(([name, re]) => [name, re.test(stripped)]);
+      const passed = results.every(([, ok]) => ok);
+      return {
+        passed,
+        output: "Static Pre-Check Findings:\n" + results.map(([name, ok]) => `- ${name}: ${ok ? "OK" : "MISSING"}`).join("\n"),
+        message: passed ? "Static pre-check passed. Now run the real tests in labs/." : "Finish the items marked MISSING, then check again."
+      };
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+      new LessonEngine({
+        lessonId: "0024",
+        defaultCode: starterCode,
+        hints: hints,
+        labCommand: "cd labs && go test -v ./m05_04_consumer_offsets",
+        testSuite: runTests
+      });
+    });
+  </script>
+</body>
+</html>

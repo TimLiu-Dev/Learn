@@ -1,54 +1,56 @@
-"""Deterministic read-only AST/allowlist Text2SQL guard enforcing tenant scope and row limits."""
+"""E2: let a model write a report query without letting it do harm.
+
+The real protection is the database: the aegis_readonly role can only SELECT from orders, row-level security
+shows it one tenant, and it cannot call set_config to change that. The checks here give clear errors early and
+block slow or odd queries.
+"""
 
 from __future__ import annotations
 
-import re
+from typing import Any
 
-FORBIDDEN_KEYWORDS = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|COPY|CREATE|REPLACE|EXECUTE|CALL|ATTACH)\b",
-    re.IGNORECASE,
-)
-TABLE_REF_RE = re.compile(r"\b(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_.]*)", re.IGNORECASE)
-LIMIT_RE = re.compile(r"\bLIMIT\s+(\d+)\b", re.IGNORECASE)
+import psycopg
+import sqlglot
+from sqlglot import exp
+
+from services.db import tenant_transaction
+
+ALLOWED_TABLES = {"orders"}
+MAX_ROWS = 100
+ALLOWED_FUNCTIONS = (
+    exp.Count, exp.Sum, exp.Avg, exp.Min, exp.Max, exp.Round, exp.Coalesce, exp.Lower, exp.Upper, exp.Abs,
+    exp.Cast, exp.Case, exp.If, exp.And, exp.Or, exp.Exists,
+)  # fmt: skip
 
 
-def validate_safe_text2sql(
-    raw_sql: str,
-    tenant_id: str,
-    allowed_tables: set[str],
-    max_limit: int = 100,
-) -> dict:
-    """Validate LLM-generated SQL before hitting a read-only Postgres connection."""
-    sql = (raw_sql or "").strip()
-    if not sql:
-        return {"safe": False, "reason": "EMPTY_SQL", "sql": None}
+class UnsafeSql(ValueError):
+    """The message may be shown to the model so it can write a better query."""
 
-    if ";" in sql.rstrip(";"):
-        return {"safe": False, "reason": "MULTIPLE_STATEMENTS", "sql": None}
-    sql = sql.rstrip(";").strip()
 
-    if "--" in sql or "/*" in sql or "*/" in sql:
-        return {"safe": False, "reason": "COMMENTS_FORBIDDEN", "sql": None}
+def check_sql(sql: str) -> str:
+    """Return a safe version of the query with a LIMIT of at most MAX_ROWS, or raise UnsafeSql.
 
-    if not re.match(r"^SELECT\b", sql, re.IGNORECASE):
-        return {"safe": False, "reason": "MUST_START_WITH_SELECT", "sql": None}
+    Parse with sqlglot (read="postgres"). Do not search the text for words: a parser sees through comments,
+    quotes and nesting. Reject:
+    - text that does not parse, or more than one statement
+    - a statement that is not one SELECT, also inside WITH. Also UNION at the top, SELECT ... INTO and FOR UPDATE.
+    - a table that is not in ALLOWED_TABLES, or that names a schema. Names defined by WITH are fine
+      (the lab in lesson 0024 was stricter).
+    - a function that is not in ALLOWED_FUNCTIONS. set_config, for example, could change the tenant.
+    Keep a smaller LIMIT: tree.args.get("limit") reads it, and tree.limit(n) replaces it. Do not wrap the query.
+    Return the SQL rebuilt from the parsed tree, not the original text.
+    """
+    # TODO E2
+    raise NotImplementedError("E2")
 
-    if FORBIDDEN_KEYWORDS.search(sql):
-        return {"safe": False, "reason": "MUTATION_OR_DDL_FORBIDDEN", "sql": None}
 
-    referenced = {m.group(1).lower() for m in TABLE_REF_RE.finditer(sql)}
-    if not referenced or not referenced.issubset({t.lower() for t in allowed_tables}):
-        return {"safe": False, "reason": "UNLISTED_TABLE_FORBIDDEN", "sql": None}
+def run_report(conn: psycopg.Connection, tenant_id: str, sql: str) -> list[dict[str, Any]]:
+    """Check the query, then run it in a tenant_transaction as aegis_readonly.
 
-    # Require explicit tenant_id predicate matching authenticated caller tenant
-    tenant_pattern = re.compile(rf"\btenant_id\s*=\s*'{re.escape(tenant_id)}'", re.IGNORECASE)
-    if not tenant_pattern.search(sql):
-        return {"safe": False, "reason": "MISSING_TENANT_PREDICATE", "sql": None}
-
-    limit_match = LIMIT_RE.search(sql)
-    if not limit_match:
-        sql = f"{sql} LIMIT {max_limit}"
-    elif int(limit_match.group(1)) > max_limit:
-        return {"safe": False, "reason": "LIMIT_EXCEEDS_MAX", "sql": None}
-
-    return {"safe": True, "reason": None, "sql": sql}
+    Inside the transaction first run SET TRANSACTION READ ONLY and SET LOCAL statement_timeout = '3s'.
+    Turn psycopg.errors.QueryCanceled and InsufficientPrivilege into UnsafeSql with a short message. Then the
+    groups DataError and ProgrammingError (unknown column, SUM of a text, division by zero): use
+    error.diag.message_primary, so that the model learns what to correct.
+    """
+    # TODO E2
+    raise NotImplementedError("E2")

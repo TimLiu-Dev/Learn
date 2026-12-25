@@ -1,0 +1,1 @@
+The cache removes the wrong entries. It must hold at most `size` entries. When it is full, it removes the entry that was not used for the longest time. Reading an entry counts as use. An entry is valid for `ttl` seconds after it was written, and reading does not make it valid for longer. An expired entry must not take the place of a valid one.

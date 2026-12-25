@@ -1,82 +1,65 @@
-# CloudScale Ledger: Distributed Financial Transaction Engine (2027)
+# CloudScale Ledger
 
-> **Staff/Senior Go Cloud Engineering Capstone Portfolio Project**  
-> A reference distributed double-entry transaction engine and transactional outbox codebase engineered in Go and Kubernetes to demonstrate ACID ledger validation, bounded worker execution, container-aware runtime limits, and reproducible Go microbenchmarks.
+A double-entry ledger service in Go: it moves money between accounts, rejects duplicate requests and publishes an event for each transfer. This is the **starter**: it keeps everything in memory, and the course milestones replace each stand-in with the real thing.
 
----
+Open `index.html` for the exercise, résumé lines and interview questions.
 
-## 🎯 Architecture Highlights & Production Invariants
+## What is real today
 
-1. **Strict Double-Entry Bookkeeping**:
-   - Zero floating-point math: all monetary amounts are stored in 64-bit integer minor currency units (cents, satoshis).
-   - Invariant: `sum(debits) + sum(credits) == 0`. Every transaction leg is validated before memory or database mutations.
+| Part | Status |
+| --- | --- |
+| Double-entry validation, including integer overflow | Real, tested |
+| Idempotency keys (a repeated request returns 409) | Real, but forgotten on restart |
+| Account balances | In-memory map behind one lock. **No database yet** |
+| Outbox publisher with retries and jitter | Real retry logic over an in-memory slice |
+| Saving the ledger change and its event together | **Not atomic yet.** A crash between the two loses the event |
+| Kafka / Redpanda | Simulated by a function that logs the event |
+| Graceful shutdown, health and readiness probes | Real, tested by hand |
+| Metrics | Three counters written as text. No tracing |
+| Dockerfile and Kubernetes manifest | Written, never deployed |
+| Authentication and TLS | Missing |
 
-2. **ACID Consistency with PostgreSQL & Transactional Outbox**:
-   - PostgreSQL connection pool tuned via `pgxpool` (max lifetime 1hr, min conns 10, statement caches).
-   - Dual-write race conditions eliminated by persisting business events inside the same database transaction table (`outbox_events`).
-   - Asynchronous outbox processor dispatches events to Kafka / Redpanda with exponential backoff and idempotency headers.
-
-3. **High-Performance Memory & Go Runtime Tuning**:
-   - Cache-line padded counters and bounded queues in `domain/` and `outbox/` to reduce contention on multi-core nodes.
-   - Profile-Guided Optimization (PGO) workflow via `default.pgo`.
-   - Native Go 1.25+ container-aware `GOMAXPROCS` (`containermaxprocs` / `updatemaxprocs` GODEBUG defaults reading Linux cgroup CPU limits automatically), with `go.uber.org/automaxprocs` only needed for legacy Go 1.24 or earlier runtimes.
-   - Zero-OOMKill headroom via `GOMEMLIMIT=460MiB` on a 512MiB cgroup boundary (90% threshold).
-
-4. **Zero-Trust Cloud Security & Distroless Packaging**:
-   - Multi-stage Google Distroless `static-debian12:nonroot` image (see `Dockerfile`, running as non-root UID 65532).
-   - Read-only root filesystem, dropped Linux capabilities, and no static credentials (SPIFFE/SPIRE & Cloud Workload Identity Federation).
-
----
-
-## 📊 Verification & Benchmark Results
-
-Run the full race-detector test suite and build the service binary locally:
+## Run it
 
 ```bash
 cd capstone
 go vet ./...
-go test -v -race ./...
-go build -buildvcs=false -o /tmp/ledger-service ./cmd/server
+go test -race ./...
+go run ./cmd/server
 ```
 
-Run the isolated micro-benchmarks locally (`./benchmark/...`):
+In another terminal:
 
 ```bash
-go test -bench=. -benchmem ./benchmark/...
+curl -i localhost:8080/v1/ledger/transfer -d '{"idempotency_key":"t1","from_account_id":1001,"to_account_id":1002,"amount_cents":500}'
+curl localhost:9090/metrics
 ```
 
-Baseline run measured on `go1.27.2 darwin/arm64` (`-benchmem` shows pure validation vs stateful execution vs parallel sharded execution):
+## Milestones
+
+| # | Build | Lessons | Proof |
+| --- | --- | --- | --- |
+| 1 | **Real PostgreSQL.** Accounts, entries and idempotency keys live in tables created by migrations. Rows are locked in ID order. | 0006 | Restart the service: balances survive. 50 concurrent A→B and B→A transfers finish with no deadlock. |
+| 2 | **Real transactional outbox.** The event row is inserted in the same transaction as the ledger entries. Workers claim rows with `FOR UPDATE SKIP LOCKED`. | 0006, 0023 | Kill the process right after commit. The event is still published after restart. |
+| 3 | **Integration tests and login.** Tests run against a throwaway PostgreSQL container. Every request needs a valid token and can only touch its own accounts. | 0007, 0010 | A test proves that user A gets a 404 for the account of user B. |
+| 4 | **Pipeline and image.** Lint, `-race` tests, `govulncheck` and image publishing on every push. | 0011, 0012 | A pull request with a failing test cannot be merged. |
+| 5 | **Deploy and observe.** Kubernetes first on your laptop, then AWS through Terraform. Traces and one alert based on an SLO. | 0013 to 0015-1 | Roll out a new version during a load test with zero failed requests. Then destroy it all with one command. |
+| 6 | **Real event broker.** Publish to Redpanda and write a consumer that ignores duplicates. | 0023, 0024 | Kill the publisher and the consumer at random. Totals still match. |
+| 7 | **Load and profile.** Find the first bottleneck with `pprof` and fix it. Compare builds with and without PGO. | 0020, 0027 | A before-and-after table with your own numbers and the machine they came from. |
+| 8 | **Lead it.** A small controller that manages the service, a design document and a blameless incident review. | 0026, 0031 | Someone else reads the document and challenges one decision. |
+
+## Benchmarks
+
+```bash
+go test -bench=. -benchmem ./benchmark/
+```
+
+One run on an Apple M5 Max with Go 1.27.2. These measure in-memory function calls, not requests per second:
 
 ```text
-BenchmarkValidateDoubleEntry-18      1.749 ns/op    0 B/op    0 allocs/op
-BenchmarkLedgerExecution-18          108.5 ns/op   80 B/op    0 allocs/op
-BenchmarkParallelLedgerExecution-18  148.0 ns/op    0 B/op    0 allocs/op
+BenchmarkValidateDoubleEntry-18        2.4 ns/op    0 B/op   0 allocs/op
+BenchmarkLedgerExecution-18          107.9 ns/op   80 B/op   0 allocs/op
+BenchmarkParallelLedgerExecution-18  154.1 ns/op    0 B/op   0 allocs/op
 ```
 
-- **Zero Heap Allocations on Parallel Path**: `0 allocs/op` on balanced validation and parallel sharded ledger execution (note: `80 B/op` on single-goroutine `BenchmarkLedgerExecution` reflects amortizing underlying balance map/slice growth rather than per-tx struct boxing).
-- **Correctness Under Race Detector**: Idempotency keys are stored *after* balance/active validation so failed transfers cannot poison retries, and `outbox.Worker` snapshots batches under mutex before publishing.
-
----
-
-## 💼 Senior / Staff Resume Bullet Templates
-
-Measure your own service throughput, p99 latency, image size, and cost deltas after running load tests on your target environment before inserting concrete numbers:
-
-> **Senior Go Distributed Systems Engineer | CloudScale Ledger**
-> - Architected a double-entry financial ledger service in Go and Kubernetes achieving `0 allocs/op` on parallel transaction validation/execution paths via integer-cent accounting and bounded concurrency.
-> - Guaranteed local ACID consistency and reliable asynchronous publishing by pairing database state transitions with a race-tested Transactional Outbox worker (`outbox/`) and idempotency keys.
-> - Eliminated container CFS quota throttling and OOMKills by sizing runtime limits with Go 1.25+ container-aware `GOMAXPROCS` (`go.uber.org/automaxprocs` on Go <= 1.24) and `GOMEMLIMIT`.
-> - Packaged static Go services into hardened non-root Distroless container images with multi-stage builds, automated `-race` verification, and PGO build support.
-
----
-
-## 🎙️ Staff Interview Defense: Key Architectural Questions
-
-### Q1: "Why not use Two-Phase Commit (2PC) instead of the Transactional Outbox pattern?"
-**Answer:** Two-Phase Commit introduces blocking distributed locks across services and databases. If any coordinator or participant becomes slow or partitioned, locks remain held, rapidly exhausting connection pools and causing cascading outages across the cluster. The Transactional Outbox pattern avoids distributed locks entirely by writing domain state and outbox events within a single local PostgreSQL ACID transaction, then asynchronously streaming events to Kafka with at-least-once delivery and consumer idempotency keys.
-
-### Q2: "How does GOMEMLIMIT prevent Kubernetes OOMKills compared to older versions of Go?"
-**Answer:** Prior to Go 1.19, the Go garbage collector paced itself solely on `GOGC` (relative heap growth percentage). Under sudden traffic surges, heap growth could double before triggering a GC cycle, easily exceeding the Linux cgroup memory limit and provoking the kernel OOMKiller (`SIGKILL / Exit Code 137`). `GOMEMLIMIT` establishes a soft absolute ceiling (e.g. 90% of the container limit). As heap usage approaches this threshold, the Go runtime triggers proactive, aggressive GC cycles to keep memory within boundaries, completely eliminating OOM kills.
-
-### Q3: "What happens if the Outbox processor crashes midway through publishing?"
-**Answer:** Outbox records maintain explicit status flags (`StatusPending`, `StatusPublished`, `StatusFailed`) and an incrementing retry count. If the worker crashes, uncommitted records remain in `StatusPending`. When a replacement worker starts, it claims pending batches using `SELECT ... FOR UPDATE SKIP LOCKED`. Downstream Kafka consumers enforce idempotency via transaction UUIDs, ensuring that at-least-once message delivery produces exactly-once business side effects.
+The parallel run is slower per operation because every transfer waits for the same lock.

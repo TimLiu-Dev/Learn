@@ -1,6 +1,7 @@
 /* ==========================================================================
    Reusable Language Tabs Component (./assets/lang-tabs.js)
-   Synced across a page via localStorage (java | kotlin | python)
+   Synced across a page via localStorage (kotlin | java | python)
+   Defaults to "kotlin" for Android-Primary + Generalist/Backend Ready track
    ========================================================================== */
 (function () {
   const PREF_KEY = "ai_interview_course_lang_pref";
@@ -19,9 +20,9 @@
   }
 
   function initLangTabs() {
-    let saved = "java";
+    let saved = "kotlin";
     try {
-      saved = localStorage.getItem(PREF_KEY) || "java";
+      saved = localStorage.getItem(PREF_KEY) || "kotlin";
     } catch (_) {}
 
     document.querySelectorAll(".lang-tabs").forEach((group) => {

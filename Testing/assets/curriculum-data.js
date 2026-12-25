@@ -3,8 +3,8 @@
    The order of lessons below IS the study order. File numbers are not.
      part1   Android testing + Project 1          (0001-0013)
      part1a  Backend testing + Project 1A         (0027-0031)
-     part2   Test engineer core, ready to apply   (0032, 0014, 0033, 0015-0018, 0023, 0024, 0034)
-     part3   Toward senior + capstone             (0019-0022, 0025, 0026)
+     part2   Test engineer core, ready to apply   (0032, 0014, 0033, 0015-0018, 0023, 0024, 0022, 0034)
+     part3   Toward senior + capstone             (0019-0021, 0025, 0026)
    ========================================================================== */
 
 window.CURRICULUM_DATA = {
@@ -33,9 +33,10 @@ window.CURRICULUM_DATA = {
     { tool: "Spring Boot 4 test slices + Testcontainers 2", category: "Backend", status: "CORE", verdict: "Learn first", notes: "Boot 4 moved test annotations into new packages. Many companies still run Boot 3, so know both imports." },
     { tool: "REST Assured and SQL", category: "API automation", status: "CORE", verdict: "Know well", notes: "Common in adverts and take-home tasks. Version 7 (December 2026) needs a separate path engine." },
     { tool: "Pact", category: "Contracts", status: "USEFUL", verdict: "Know when to use", notes: "Worth it when different teams own app and backend. Too much for one small team." },
-    { tool: "Playwright (TypeScript)", category: "Web & API E2E", status: "CORE", verdict: "Learn first", notes: "Waits by itself, records traces, and can test APIs. Selenium is still common in existing projects." },
+    { tool: "Playwright (TypeScript)", category: "Web & API E2E", status: "CORE", verdict: "Learn first", notes: "Waits by itself, records traces, and can test APIs." },
+    { tool: "Selenium (Java or Kotlin)", category: "Web E2E", status: "ESTABLISHED", verdict: "Know well enough", notes: "Named in about as many adverts as Playwright, mostly for existing suites. You write two tests in shop-tests-kotlin." },
     { tool: "Maestro", category: "Mobile E2E", status: "GROWING", verdict: "Learn", notes: "Short YAML flows, good for a few smoke tests." },
-    { tool: "Appium 3/4", category: "Mobile E2E", status: "ESTABLISHED", verdict: "Know when to use", notes: "For large iOS and Android suites and device clouds. Version 2 is old; tutorials often still use it." },
+    { tool: "Appium 3/4", category: "Mobile E2E", status: "ESTABLISHED", verdict: "Write two tests", notes: "For large iOS and Android suites and device clouds. Version 2 is old; tutorials often still use it." },
     { tool: "Device farms", category: "CI", status: "CHANGING", verdict: "Plan ahead", notes: "Firebase Test Lab shuts down on 30 September 2027. Google’s replacement is the Developer Device Platform, still in preview. Alternatives: BrowserStack, Sauce Labs, Gradle Managed Devices." },
     { tool: "Macrobenchmark and k6", category: "Speed & load", status: "SPECIALIST", verdict: "Learn in Part 3", notes: "App start and smooth scrolling on the phone; response times under load on the server." },
     { tool: "OWASP MASVS and API Top 10", category: "Security", status: "SPECIALIST", verdict: "Learn in Part 3", notes: "Start with one question: can Bob read Ada’s data?" },
@@ -209,7 +210,7 @@ window.CURRICULUM_DATA = {
           layers: ["unit", "int", "e2e"],
           paradigms: ["White-Box", "Black-Box", "Gray-Box", "Shift-Left"],
           tools: ["Domain + ViewModel", "Room + MockWebServer", "Compose UI + Roborazzi", "Bug hunt"],
-          duration: "Project (8-12 hrs)",
+          duration: "Project (15-25 hrs)",
           summary: "The app is given and works. You write the tests, then a bug hunt puts real bugs into the app and shows which ones your tests catch."
         }
       ]
@@ -274,7 +275,7 @@ window.CURRICULUM_DATA = {
           layers: ["unit", "int", "nfr"],
           paradigms: ["White-Box", "Black-Box", "Gray-Box", "Shift-Left"],
           tools: ["Domain + PIT", "@WebMvcTest + Security", "PostgreSQL + Flyway", "Concurrency + bug hunt"],
-          duration: "Project (8-12 hrs)",
+          duration: "Project (15-25 hrs)",
           summary: "A small Spring Boot order service is given. You write its tests, from pricing rules to two customers racing for the last item, and check them with the bug hunt."
         }
       ]
@@ -304,7 +305,7 @@ window.CURRICULUM_DATA = {
           file: "lessons/0014-testcontainers-and-pact-contracts.html",
           layers: ["int"],
           paradigms: ["Gray-Box", "Shift-Left"],
-          tools: ["Testcontainers (Docker)", "Pact Broker", "OpenAPI"],
+          tools: ["Testcontainers (Docker)", "Pact", "OpenAPI"],
           duration: "50 min",
           summary: "Run real services in containers, and let the Android app and the backend agree on their API in a contract both sides test."
         },
@@ -335,7 +336,7 @@ window.CURRICULUM_DATA = {
     {
       id: "phase-5",
       part: "part2",
-      title: "PART 2 — Phase 5: End-to-End, Flaky Tests, CI & Interviews",
+      title: "PART 2 — Phase 5: End-to-End, Flaky Tests, CI, AI & Interviews",
       subtitle: "Mobile and web end-to-end tests that a team can trust. Start applying at the end of this phase.",
       targetLevel: "Mid-level job skills",
       lessons: [
@@ -357,7 +358,7 @@ window.CURRICULUM_DATA = {
           file: "lessons/0017-appium-vs-maestro-mobile-e2e.html",
           layers: ["e2e"],
           paradigms: ["Black-Box"],
-          tools: ["Appium 3/4", "WebdriverIO Page Objects", "Maestro YAML", "XCUITest"],
+          tools: ["Maestro YAML", "Appium 3/4 (Kotlin)", "WebdriverIO", "XCUITest"],
           duration: "55 min",
           summary: "Build the same flow in Appium and Maestro, learn when each fits, and read an iOS test."
         },
@@ -368,7 +369,7 @@ window.CURRICULUM_DATA = {
           file: "lessons/0018-playwright-web-and-api-e2e.html",
           layers: ["e2e", "int"],
           paradigms: ["Black-Box", "Gray-Box"],
-          tools: ["Playwright", "TypeScript", "Trace Viewer", "StorageState"],
+          tools: ["Playwright", "TypeScript", "Trace Viewer", "Selenium"],
           duration: "55 min",
           summary: "Just enough TypeScript for a Kotlin developer, then waiting, locators, logged-in sessions, network control and traces."
         },
@@ -390,9 +391,20 @@ window.CURRICULUM_DATA = {
           file: "lessons/0024-cicd-sharding-and-device-farms.html",
           layers: ["ops"],
           paradigms: ["Shift-Left", "Shift-Right"],
-          tools: ["GitHub Actions", "Playwright shards", "Gradle Managed Devices", "Device farms after Test Lab"],
+          tools: ["GitHub Actions", "Playwright shards", "Jenkinsfile", "Gradle Managed Devices", "Device farms after Test Lab"],
           duration: "50 min",
           summary: "A pipeline that really runs: fast checks on each pull request, slower ones after merge and at night, with useful reports."
+        },
+        {
+          id: "lesson-22",
+          num: "0022",
+          title: "Testing AI Features & Using AI Safely as a Tester",
+          file: "lessons/0022-ai-testing-and-llm-evals.html",
+          layers: ["ops", "nfr"],
+          paradigms: ["Black-Box", "Shift-Right"],
+          tools: ["LLM evals", "Graders", "Playwright Test Agents", "Mutation check"],
+          duration: "45 min",
+          summary: "Test features whose answers vary, and review AI-written tests so that they check something real."
         },
         {
           id: "lesson-34",
@@ -411,7 +423,7 @@ window.CURRICULUM_DATA = {
       id: "phase-6",
       part: "part3",
       title: "PART 3 — Phase 6: Specialist Areas",
-      subtitle: "Accessibility, performance, security and AI. Study these while you apply.",
+      subtitle: "Accessibility, performance and security. Study these while you apply.",
       targetLevel: "Toward senior",
       lessons: [
         {
@@ -446,17 +458,6 @@ window.CURRICULUM_DATA = {
           tools: ["OWASP MASVS/MASTG", "JWT/BOLA Checks", "Deep-Link Fuzzing"],
           duration: "50 min",
           summary: "Test exported components, deep links, token storage and, above all, whether one user can reach another user’s data."
-        },
-        {
-          id: "lesson-22",
-          num: "0022",
-          title: "Testing AI Features & Using AI Safely as a Tester",
-          file: "lessons/0022-ai-testing-and-llm-evals.html",
-          layers: ["ops", "nfr"],
-          paradigms: ["Black-Box", "Shift-Right"],
-          tools: ["LLM evals", "Graders", "Playwright Test Agents", "Mutation check"],
-          duration: "45 min",
-          summary: "Test features whose answers vary, and review AI-written tests so that they check something real."
         }
       ]
     },

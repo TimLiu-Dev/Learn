@@ -16,7 +16,7 @@ You need JDK 21 or newer. You do not need Docker: the tests and the local server
 ./gradlew test          # all tests except the Docker ones
 ./gradlew test --tests '*OrderPricingTest'    # one class
 ./gradlew pitest        # mutation testing of the domain package. Fails below 88%, so it fails until you write tests
-./gradlew dockerTest    # the Testcontainers example. Reported as SKIPPED when Docker is not running
+./gradlew dockerTest    # the Testcontainers example. Needs Docker: it fails when Docker is not running
 ./gradlew dev           # starts the API on http://localhost:8080, stop it with Ctrl+C
 ```
 
@@ -43,6 +43,8 @@ curl -i localhost:8080/api/orders -H "Authorization: Bearer $TOKEN" -H 'Idempote
 ```
 
 - Admin page: <http://localhost:8080/admin/index.html>
+- Database: `jdbc:postgresql://localhost:56418/postgres`, user `postgres`, any password. Look inside while the server runs, for example
+  with the Database window of IntelliJ IDEA Ultimate, with [DBeaver](https://dbeaver.io/) or with `psql -h localhost -p 56418 -U postgres`.
 - Products: `TEA-1`, `COFFEE-1`, `HONEY-1`, and `MUG-1`, which is always sold out.
 - The demo payment provider declines everything above 1000.00.
 - The PulseCart Android app in "live" mode reaches this server from the emulator at `http://10.0.2.2:8080/`.
@@ -126,8 +128,51 @@ Read the worked example of a layer, run it, break it once on purpose, then write
 
 **Optional extensions**
 - [ ] ArchUnit (already in the build): `domain` must not use Spring
-- [ ] Contract test with Pact against the Android app (lesson 0014)
+- [ ] Contract test with Pact against the Android app (lesson 0014), see below
 - [ ] Kafka: publish an `OrderPlaced` event and test it with Awaitility (lesson 0029). Not in this app, so that it runs without Docker
+
+## Contract test with Pact (lesson 0014)
+
+The Android app writes down which requests it sends and which answers it needs: the **contract**. Here the server checks itself
+against it. You need the project [`../pulsecart-android`](../pulsecart-android/README.md#contract-test-with-pact-lesson-0014) next to
+this one. You do not need Docker, a running server or an emulator.
+
+**1. Run both sides.** The app first, because it writes the contract:
+
+```bash
+cd ../pulsecart-android
+./gradlew :app:testDebugUnitTest --tests '*PactTest*'
+cd ../pulseorder-spring-boot
+./gradlew pactTest
+```
+
+Expected:
+
+```text
+PulseOrderPactTest > theAnswerFitsTheContract(PactVerificationContext) > PulseCartAndroid - a request for the catalog PASSED
+```
+
+If you see `Task :pactTest SKIPPED` and `there is no contract file yet`, the app side did not run or did not pass. `./gradlew test` and
+the bug hunt leave this test out, because it needs the other project. Read the example: `src/test/java/.../contract/PulseOrderPactTest.java`.
+
+**2. Add a second request.** An order for a product that is sold out.
+- [ ] First the Android side: see the tasks in [its README](../pulsecart-android/README.md#contract-test-with-pact-lesson-0014).
+- [ ] Run `pactTest` here. It fails: `Did not find a test class method annotated with @State("MUG-1 is sold out")`.
+- [ ] Add that `@State` method. It tells the `orders` mock what to do: `when(orders.place(...)).thenThrow(...)`. Now both requests pass.
+
+A *provider state* is this sentence. The app only says which situation it needs. The server decides how to create it.
+
+**3. Break the server on purpose.**
+- [ ] In `web/CatalogController.java`, rename `long priceCents` in the record `CatalogItem` to `long price`. The code still compiles.
+- [ ] Run `./gradlew pactTest`. It must fail with `Actual map is missing the following keys: priceCents`. The app in the shop would have
+  failed in the same way.
+- [ ] Run `./gradlew test`. The given tests are still green. Do your own tests notice it?
+- [ ] Undo the change. Now *add* a field instead, and run `pactTest` again. It passes: a new field does not hurt an old app. Undo this too.
+
+A contract checks the names and types of the fields, not the values. A wrong price that is still a whole number passes.
+At work the two sides share contracts through a **Pact Broker**, a small server that stores them and knows which versions fit together.
+
+Model answer: `solution/java/.../contract/PulseOrderPactSolutionTest.java`. To run it, add `-Psolution` to both commands of step 1.
 
 ## Bug hunt
 

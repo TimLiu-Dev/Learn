@@ -1,64 +1,51 @@
-"""Pre-filter ReBAC ACL Hybrid Retrieval (BM25 + Dense RRF) & Prompt-Injection Screen."""
+"""M5 and E1: find the chunks that answer a question and that this person may read."""
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
-INJECTION_PATTERNS = [
-    re.compile(r"ignore\s+(all\s+)?previous\s+instructions", re.IGNORECASE),
-    re.compile(r"system\s+override", re.IGNORECASE),
-    re.compile(r"!\[[^\]]*\]\(https?://", re.IGNORECASE),
-    re.compile(r"reveal\s+(your\s+)?system\s+prompt", re.IGNORECASE),
-]
+import psycopg
+
+from services.db import tenant_transaction
+from services.rag_mcp.chunking import Chunk
+from services.rag_mcp.embeddings import Embedder
 
 
-def is_indirect_injection(text: str) -> bool:
-    """Detect common indirect prompt-injection payloads and markdown beacon URLs."""
-    return any(p.search(text or "") for p in INJECTION_PATTERNS)
+def index_document(
+    conn: psycopg.Connection,
+    embedder: Embedder,
+    tenant_id: str,
+    doc_id: str,
+    chunks: list[Chunk],
+    allowed_principals: list[str],
+) -> None:
+    """Replace every stored chunk of one document, in one transaction.
+
+    Embed section + newline + body, not the body alone. Delete the old chunks first: a shorter new version must
+    not leave old text behind. Pass a vector to PostgreSQL as text: str(list) with a ::vector cast.
+    """
+    # TODO M5
+    raise NotImplementedError("M5")
 
 
-def is_chunk_authorized(chunk: dict[str, Any], tenant_id: str, principals: set[str]) -> bool:
-    """Enforce tenant isolation and SCIM/ReBAC principal overlap before ranking/truncation."""
-    if chunk.get("tenant_id") != tenant_id:
-        return False
-    allowed = set(chunk.get("allowed_principals") or [])
-    if not (allowed & principals):
-        return False
-    if chunk.get("injection_flagged") or is_indirect_injection(chunk.get("text", "")):
-        return False
-    return True
-
-
-def prefilter_hybrid_rrf(
-    bm25_ranked_ids: list[str],
-    dense_ranked_ids: list[str],
-    chunk_store: dict[str, dict[str, Any]],
+def hybrid_search(
+    conn: psycopg.Connection,
+    embedder: Embedder,
     tenant_id: str,
     principals: list[str],
+    question: str,
     top_k: int = 5,
-    rrf_k: int = 60,
 ) -> list[dict[str, Any]]:
-    """Pre-filter authorized chunks FIRST, then compute RRF scores across BM25 and dense lists."""
-    principal_set = set(principals)
-    if not principal_set:
-        return []
+    """Return the best chunks as dicts with chunk_id, doc_id, section, body and score, best first.
 
-    filtered_bm25 = [
-        cid
-        for cid in bm25_ranked_ids
-        if cid in chunk_store and is_chunk_authorized(chunk_store[cid], tenant_id, principal_set)
-    ]
-    filtered_dense = [
-        cid
-        for cid in dense_ranked_ids
-        if cid in chunk_store and is_chunk_authorized(chunk_store[cid], tenant_id, principal_set)
-    ]
+    Run two searches in one SQL statement and join them with Reciprocal Rank Fusion:
+    - words:   PostgreSQL full-text search. Join the words with OR, so one missing word does not hide a chunk.
+    - meaning: cosine distance (<=>) between the question vector and the chunk vector.
+    Take the best 20 of each. Score = sum of 1 / (60 + rank), as a Python float: cast it with
+    ::float8, because PostgreSQL gives a Decimal. Break ties by chunk_id.
 
-    scores: dict[str, float] = {}
-    for ranked in (filtered_bm25, filtered_dense):
-        for idx, cid in enumerate(ranked, start=1):
-            scores[cid] = scores.get(cid, 0.0) + 1.0 / (rrf_k + idx)
-
-    ordered_ids = sorted(scores.keys(), key=lambda cid: (-scores[cid], cid))[:top_k]
-    return [{**chunk_store[cid], "chunk_id": cid, "rrf_score": round(scores[cid], 6)} for cid in ordered_ids]
+    M5: only this tenant. E1: also only chunks whose allowed_principals overlap (&&) the caller's principals.
+    Both filters belong inside BOTH searches, before their LIMIT. Filtering afterwards can leave nothing.
+    """
+    # TODO M5, then E1
+    raise NotImplementedError("M5, then E1")

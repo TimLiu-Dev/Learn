@@ -1,0 +1,1 @@
+slugify() makes the end of web addresses from article titles. Editors report ugly results such as "hello---world-" and an empty address for a title that has only accents removed. Rules: lower case, letters without accents, every other group of characters becomes one hyphen, and no hyphen at the start or the end. A title without any usable character gives "untitled".

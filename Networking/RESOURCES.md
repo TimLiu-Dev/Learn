@@ -1,32 +1,38 @@
 # Computer Networking Resources
 
-Links checked 2026-12-19; the AI/ML, MPLS, observability and Kubernetes policy additions checked 2026-12-21. Prefer RFCs and official docs over memory. Each lesson names one primary source drawn from here.
+Links checked 2026-12-19 to 2026-12-24. Prefer RFCs and official docs over memory. Each lesson names one primary source drawn from here.
 
 ## Knowledge
 
-### Roadmaps and certification blueprints
+### Roadmaps and certification blueprints (2027 Option A Ladder)
 - [roadmap.sh: Network Engineer](https://roadmap.sh/network-engineer). Topic benchmark for the course ([source data](https://github.com/kamranahmedse/developer-roadmap/tree/master/src/data/roadmaps/network-engineer)). Use for: coverage checks.
-- [Cisco CCNA 200-301 v2.0 exam topics (PDF)](https://learningcontent.cisco.com/documents/marketing/exam-topics/200-301_CCNA_v2.0_Exam_Topics_PDF.pdf). Live from 2027-02-03. Use for: the CCNA milestone in [[MISSION.md]].
-- [Cisco CCNP ENCOR 350-401 v1.2 exam topics (PDF)](https://learningcontent.cisco.com/documents/marketing/exam-topics/350-401-ENCORE-v1.2.pdf). Use for: optional 2028 milestone.
+- [Cisco CCNA 200-301 v2.0 exam topics (PDF)](https://learningcontent.cisco.com/documents/marketing/exam-topics/200-301_CCNA_v2.0_Exam_Topics_PDF.pdf). Live from **2027-02-03** (`v1.1` last test day `2027-02-02`). Use for: #1 certification milestone (~May 2027, end of Stage 2 + Steps 88 & 92 §6).
+- [Cisco CCNP ENCOR 350-401 v1.2 exam topics (PDF)](https://learningcontent.cisco.com/documents/marketing/exam-topics/350-401-ENCORE-v1.2.pdf). Core exam for CCNP Enterprise. Use for: Q4 2027 core milestone after Stage 3.
+- **CCNP Enterprise Concentration blueprints (pick one after ENCOR):**
+  - [300-435 ENAUTO (Automating Cisco Enterprise Solutions)](https://learningnetwork.cisco.com/s/enauto-exam-topics). Best leverage of your Java/Kotlin/Python background for NetDevOps roles.
+  - [300-410 ENARSI (Implementing Cisco Enterprise Advanced Routing and Services)](https://learningnetwork.cisco.com/s/enarsi-exam-topics). Deep OSPF, BGP, MP-BGP, MPLS L3VPN, redistribution and route-maps.
+  - [300-440 ENCC (Designing and Implementing Cloud Connectivity)](https://learningnetwork.cisco.com/s/encc-exam-topics). Enterprise multi-cloud connectivity (AWS/Azure/GCP IPsec, Direct Connect, TGW, SD-WAN).
+- [AWS Certified Advanced Networking – Specialty (ANS-C01) exam guide](https://aws.amazon.com/certification/certified-advanced-networking-specialty/). High-ROI Cloud/Platform Network Engineering alternative after CCNA + Stage 3.
+- [CompTIA Network+ N10-009 overview](https://www.comptia.org/certifications/network). **Do not pay \$399 for the exam** — use [`reference/cert-roadmap-2027.html`](reference/cert-roadmap-2027.html) as a free self-check at the end of Stage 1.
 
 ### Books
-- [Kurose & Ross, *Computer Networking: A Top-Down Approach*, 9th ed. (2025)](https://gaia.cs.umass.edu/kurose_ross/ninth.php). Top-down foundations, plus free interactive problems. Use for: Part 1 fundamentals.
+- [Kurose & Ross, *Computer Networking: A Top-Down Approach*, 9th ed. (2025)](https://gaia.cs.umass.edu/kurose_ross/ninth.php). Top-down foundations, plus free interactive problems. Use for: Stage 1 fundamentals.
 - [Peterson & Davie, *Computer Networks: A Systems Approach* (free, living edition)](https://book.systemsapproach.org/). Use for: performance, congestion control, systems view.
 - Stevens & Fall, *TCP/IP Illustrated, Vol. 1*, 2nd ed. Wire-level protocol behaviour. Use for: deep TCP/IP questions.
 - [Ilya Grigorik, *High Performance Browser Networking* (free)](https://hpbn.co/). Latency, TCP and mobile radio chapters are still excellent. **Dated (2013)** on HTTP/2 push and TLS; prefer the RFCs there.
 - Edelman, Lowe & Oswalt, *Network Programmability and Automation*, 2nd ed. (O'Reilly, 2023). Use for: Python, Ansible, YANG, CI for networks.
 - Dinesh G. Dutt, *Cloud Native Data Center Networking* (O'Reilly). Use for: Clos fabrics, BGP in the DC, EVPN.
-- Wendell Odom, *CCNA 200-301 Official Cert Guide* (v2.0 edition when published). Use for: CCNA preparation.
+- Wendell Odom, *CCNA 200-301 Official Cert Guide* (Cisco Press, v2.0 edition). Use for: final 2–3 weeks of CCNA 200-301 v2.0 exam practice.
 
 ### Standards (read the RFC when a lesson cites it)
-- [RFC Editor](https://www.rfc-editor.org/) and [IETF Datatracker](https://datatracker.ietf.org/) (draft status, e.g. ASPA, hybrid PQ TLS).
+- [RFC Editor](https://www.rfc-editor.org/) and [IETF Datatracker](https://datatracker.ietf.org/) (draft status, e.g. ASPA, Happy Eyeballs v3).
 - Core:
   - IPv4/ICMP/ARP/DHCP: RFC 791, 792, 826, 2131, 3021; RFC 8925 (IPv6-Only Preferred, option 108)
   - IPv6: RFC 8200, 4861, 4862, 5952; RFC 8781 (PREF64); RFC 6164 (/127 inter-router links)
   - TCP/UDP: RFC 9293, 6298, 9438 (CUBIC), 8985 (RACK-TLP), 8085; L4S: RFC 9330–9332
   - DNS: RFC 1034/1035, 9499, 9460 (SVCB/HTTPS), 4033–4035 (DNSSEC), 8484 (DoH), 7858 (DoT), 9250 (DoQ)
   - HTTP: RFC 9110–9114, 9218; QUIC: RFC 9000/9001
-  - TLS: RFC 8446, 9525, 9849 (ECH); [hybrid ML-KEM key exchange draft](https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/)
+  - TLS: RFC 8446, 9525, 9846, 9849 (ECH), RFC 10024 (hybrid post-quantum key agreement)
   - Mobile: RFC 8305 (Happy Eyeballs v2), RFC 6146/6147 (NAT64/DNS64), RFC 6877 (464XLAT)
 - Routing and overlays:
   - IGPs: RFC 2328 (OSPFv2), ISO 10589 / RFC 1195 (IS-IS)
@@ -47,48 +53,22 @@ Links checked 2026-12-19; the AI/ML, MPLS, observability and Kubernetes policy a
 - Zhu et al., [*Congestion Control for Large-Scale RDMA Deployments*](https://doi.org/10.1145/2785956.2787484) (DCQCN), SIGCOMM 2015. Use for: ECN-based RoCE congestion control.
 - Guo et al., [*RDMA over Commodity Ethernet at Scale*](https://doi.org/10.1145/2934872.2934908), SIGCOMM 2016. Use for: PFC failure modes (deadlock, pause storms) in production.
 - NVIDIA: [NCCL collective operations](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html) and [nccl-tests PERFORMANCE.md](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md) (algorithm vs bus bandwidth). Use for: what all-reduce asks of the network.
-- Geoff Huston, [*Network automation and AI at NANOG 93*](https://blog.apnic.net/2025/02/19/network-automation-and-ai-at-nanog-93/) (APNIC Blog, Feb 2025), section "Networking for AI". An operator's write-up, not a primary source; the talks themselves are on the [NANOG 93 event page](https://nanog.org/events/nanog-93/).
+- Geoff Huston, [*Network automation and AI at NANOG 93*](https://blog.apnic.net/2025/02/19/network-automation-and-ai-at-nanog-93/) (APNIC Blog, Feb 2025), section "Networking for AI". Talks on the [NANOG 93 event page](https://nanog.org/events/nanog-93/).
 
 ### Official docs and tools
 - Linux: `man 8 ip`, `man 8 ip-netns`, `man 8 ss`, `man 8 nft`; [nftables wiki](https://wiki.nftables.org/).
-- Labs:
-  - [Containerlab](https://containerlab.dev/) (see [macOS setup](https://containerlab.dev/macos/) and the [`frr` kind](https://containerlab.dev/manual/kinds/frr/))
-  - [FRRouting docs](https://docs.frrouting.org/)
-- Android:
-  - [Network Security Configuration](https://developer.android.com/privacy-and-security/security-config)
-  - [Security with network protocols](https://developer.android.com/privacy-and-security/security-ssl)
-  - [OkHttp changelog](https://square.github.io/okhttp/changelogs/changelog/)
-- Cloud and Kubernetes:
-  - AWS VPC / Transit Gateway / Direct Connect docs
-  - [Kubernetes networking](https://kubernetes.io/docs/concepts/services-networking/)
-  - [Gateway API](https://gateway-api.sigs.k8s.io/)
-  - [Cilium docs](https://docs.cilium.io/)
-  - [Istio docs](https://istio.io/latest/docs/)
-  - [Network Policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/) and the [Network Policy API project](https://network-policy-api.sigs.k8s.io/api-overview/) (ClusterNetworkPolicy)
-  - [Ingress NGINX retirement](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/) (Kubernetes blog, Nov 2025)
-- Automation:
-  - Python: [Netmiko](https://github.com/ktbyers/netmiko), [NAPALM](https://napalm.readthedocs.io/), [Nornir](https://nornir.readthedocs.io/)
-  - [Ansible network automation](https://docs.ansible.com/projects/ansible/latest/network/getting_started/index.html)
-  - IaC: [Terraform](https://developer.hashicorp.com/terraform), [OpenTofu](https://opentofu.org/docs/)
-  - Validation: [Batfish](https://batfish.org/)
-  - Source of truth: [NetBox docs](https://netboxlabs.com/docs/netbox/)
-- Observability:
-  - [Prometheus querying basics](https://prometheus.io/docs/prometheus/latest/querying/basics/) and [functions](https://prometheus.io/docs/prometheus/latest/querying/functions/) (rate, increase, histogram_quantile); [naming](https://prometheus.io/docs/practices/naming/)
-  - [gnmic Prometheus output](https://gnmic.openconfig.net/user_guide/outputs/prometheus_output/), [snmp_exporter](https://github.com/prometheus/snmp_exporter), [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/)
-- Engineering write-ups:
-  - [Cloudflare Blog](https://blog.cloudflare.com/)
-  - [Meta's Oct 2021 outage details](https://engineering.fb.com/2021/10/05/networking-traffic/outage-details/)
-  - [Google SRE book: Handling Overload / Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/), [Service Level Objectives](https://sre.google/sre-book/service-level-objectives/), [Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/)
-  - [Julia Evans' zines](https://wizardzines.com/)
+- Labs: [Containerlab](https://containerlab.dev/) ([macOS setup](https://containerlab.dev/macos/), [`frr` kind](https://containerlab.dev/manual/kinds/frr/)), [FRRouting docs](https://docs.frrouting.org/).
+- Android: [Network Security Configuration](https://developer.android.com/privacy-and-security/security-config), [Security with network protocols](https://developer.android.com/privacy-and-security/security-ssl), [OkHttp changelog](https://square.github.io/okhttp/changelogs/changelog/).
+- Cloud and Kubernetes: AWS VPC / Transit Gateway / Direct Connect docs, [Kubernetes networking](https://kubernetes.io/docs/concepts/services-networking/), [Gateway API](https://gateway-api.sigs.k8s.io/), [Cilium docs](https://docs.cilium.io/), [Istio docs](https://istio.io/latest/docs/), [Network Policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/), [Network Policy API project](https://network-policy-api.sigs.k8s.io/api-overview/), [Ingress NGINX retirement](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/).
+- Automation: [Netmiko](https://github.com/ktbyers/netmiko), [NAPALM](https://napalm.readthedocs.io/), [Nornir](https://nornir.readthedocs.io/), [Ansible Network Documentation](https://docs.ansible.com/ansible/latest/network/index.html), [Terraform](https://developer.hashicorp.com/terraform), [OpenTofu](https://opentofu.org/docs/), [Batfish](https://batfish.org/), [NetBox docs](https://netboxlabs.com/docs/netbox/).
+- Observability: [Prometheus querying basics](https://prometheus.io/docs/prometheus/latest/querying/basics/), [functions](https://prometheus.io/docs/prometheus/latest/querying/functions/), [naming](https://prometheus.io/docs/practices/naming/), [gnmic Prometheus output](https://gnmic.openconfig.net/user_guide/outputs/prometheus_output/), [snmp_exporter](https://github.com/prometheus/snmp_exporter), [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/).
+- Engineering write-ups: [Cloudflare Blog](https://blog.cloudflare.com/), [Meta's Oct 2021 outage details](https://engineering.fb.com/2021/10/05/networking-traffic/outage-details/), [Google SRE book](https://sre.google/sre-book/addressing-cascading-failures/), [Julia Evans' zines](https://wizardzines.com/).
 
 ## Wisdom (communities)
-- [r/networking](https://www.reddit.com/r/networking/). Large, moderated practitioner subreddit. Use for: design sanity checks, career questions, "how is this done in real life".
-- [NANOG](https://nanog.org/). North American Network Operators' Group: mailing list plus free conference talks on YouTube. Use for: BGP, peering, outage post-mortems from operators.
-- [Network to Code Slack](https://networktocode.com/community/). The NetDevOps community (Netmiko/NAPALM/Nornir maintainers hang out here). Use for: automation questions in Part 2.
-- [Packet Pushers](https://packetpushers.net/). Podcasts and blogs by working engineers. Use for: staying current, vendor-neutral opinions.
-- [ipSpace.net](https://www.ipspace.net/). Ivan Pepelnjak's blog and courses; rigorous on DC fabrics, EVPN, routing. Use for: deep design debates.
-- [APNIC Blog](https://blog.apnic.net/), [RIPE Labs](https://labs.ripe.net/), [MANRS](https://www.manrs.org/). Use for: IPv6 deployment data, routing security (RPKI, ASPA) and measurement.
-- r/ccna and the Cisco Learning Network. Use for: CCNA milestone study groups.
-
-## Gaps
-- None open. (AI/ML data-centre fabrics, the former gap, now has its own list above.)
+- [r/networking](https://www.reddit.com/r/networking/) — practitioner design sanity checks and career advice.
+- [NANOG](https://nanog.org/) — North American Network Operators' Group mailing list and conference talks.
+- [Network to Code Slack](https://networktocode.com/community/) — NetDevOps community (Netmiko/NAPALM/Nornir/Nautobot maintainers).
+- [Packet Pushers](https://packetpushers.net/) — vendor-neutral working-engineer podcasts and blogs.
+- [ipSpace.net](https://www.ipspace.net/) — rigorous DC fabric, EVPN and routing architecture articles.
+- [APNIC Blog](https://blog.apnic.net/), [RIPE Labs](https://labs.ripe.net/), [MANRS](https://www.manrs.org/) — IPv6 deployment telemetry and routing security.
+- [r/ccna](https://www.reddit.com/r/ccna/) and [Cisco Learning Network](https://learningnetwork.cisco.com/) — CCNA v2.0 and CCNP ENCOR study groups.

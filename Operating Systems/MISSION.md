@@ -1,18 +1,20 @@
-# Mission: Operating Systems Engineering Mastery (2027)
+# Mission: Operating Systems Engineer (2027)
 
 ## Why
-Transition from a Junior Android Developer to a Senior Operating Systems / Systems / Android Platform Engineer by 2027—capable of debugging kernel-userspace boundaries, performance bottlenecks, memory/IPC subsystems, and shipping a resume-grade OS kernel project (`AegisOS-64`).
+Move from junior Android developer to a **mid-level** Android platform, embedded Linux or systems engineer in 2027. **Senior** follows after that, through years of responsibility for real systems. Finishing this course is not the same as being senior.
 
 ## Success looks like
-- Explain and trace ARM64/x86-64 privilege transitions, `clone()`/`fork()`, EEVDF scheduling, `futex`, Binder IPC, 4-level/16KB paging, Buddy/SLUB/Scudo, MGLRU/ZRAM/`lmkd`, `io_uring`, F2FS/Ext4 crash consistency, Linux networking, `seccomp`/SELinux, pKVM, eBPF, GICv3 IRQs/`hrtimer`/`NO_HZ`, signals/ELF Full RELRO, `cpuidle`/thermal/`wakeup_source`, and Rust-for-Linux / Rust Binder from first principles.
-- Pass all 60 runnable browser OS-VM coding labs and 120 diagnostic quizzes across Lessons 01–20.
-- Build, benchmark, and defend the 5-milestone **AegisOS-64** ARM64 QEMU kernel & zero-copy IPC capstone on GitHub and in Senior Systems interviews.
+- Explain what happens below an Android app: system calls, scheduling, locks, Binder, virtual memory, storage, power, drivers.
+- Find the cause of a real problem on a Linux or Android system with `strace`, `perf`, `bpftrace`, Perfetto and the kernel log.
+- Write a small kernel module, read an oops down to the line of code, and send a clean patch to an open-source project.
+- Build the five milestones of **AegisOS-64** and explain every line that is one's own work.
+- Pass the 69 browser labs, 138 quiz questions and 23 exercises on a real Linux system in Lessons 00–22.
 
 ## Constraints
-- Ground every OS concept in Linux 6.x + ARM64 + Android AOSP internals where relevant.
-- Self-contained interactive HTML lessons with runnable checks, progressive hints, final answers, and multi-option explanations.
-- Target readiness for 2027 Senior Systems / Platform engineering interviews.
+- Linux 6.x/7.x, ARM64 and current Android (16 and 17) are the reference.
+- About 8–10 hours a week. The study path and dates are in `master-plan.html`, the job search in `reference/career-plan.html`.
+- Lessons are HTML files that work without a server.
 
 ## Out of scope
-- Purely theoretical OS history detached from modern Linux/ARM64/Android hardware.
-- Legacy 16-bit x86 real-mode BIOS minutiae beyond boot-chain context.
+- OS history and theory without use in current systems.
+- Building AOSP, modern C++, Yocto and electronics. The career plan says where to learn them.

@@ -1,275 +1,300 @@
-/* Shared Interactive Engine for Mobile On-Device AI (2027) Lessons & Capstones */
+/* Shared engine for the Mobile On-Device AI course: theme, code tabs, labs, quiz, checklist, progress, reviews.
+   Lesson pages set window.LESSON_DATA before loading this file. master-plan.html uses window.Course. */
 (function () {
-  const PROGRESS_KEY = "mobile_ai_2027_progress_v1";
-  const THEME_KEY = "mobile_ai_2027_theme_v1";
+  const PREFIX = "mobile_ai_2027_";
+  const PROGRESS_KEY = PREFIX + "progress_v2";
+  const THEME_KEY = PREFIX + "theme_v1";
+  const DAY = 24 * 60 * 60 * 1000;
+  const REVIEW_DAYS = [3, 10, 30]; // spaced reviews after a lesson is finished
+  const LAB_TIMEOUT_MS = 2000;
 
-  function readJSON(k, fb) { try { return JSON.parse(localStorage.getItem(k) || "null") ?? fb; } catch { return fb; } }
-  function writeJSON(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+  function readJSON(key, fallback) { try { return JSON.parse(localStorage.getItem(key) || "null") ?? fallback; } catch { return fallback; } }
+  function writeJSON(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} }
+  function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+  // Quiz text is plain text. `code` between backticks becomes <code>.
+  function rich(s) { return esc(s).replace(/`([^`]+)`/g, "<code>$1</code>"); }
 
-  // Theme initialization (available on every page including reference docs)
-  const root = document.documentElement;
-  const savedTheme = localStorage.getItem(THEME_KEY);
-  if (savedTheme) root.setAttribute("data-theme", savedTheme);
-  document.addEventListener("DOMContentLoaded", () => {
-    const tBtn = document.getElementById("themeToggle");
-    if (tBtn) {
-      tBtn.addEventListener("click", () => {
-        const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
-        root.setAttribute("data-theme", next);
-        localStorage.setItem(THEME_KEY, next);
-      });
+  // Progress: { L01: { done: ms, stage: 0..3, due: ms | null } }
+  const Course = window.Course = {
+    PREFIX, PROGRESS_KEY,
+    progress: () => readJSON(PROGRESS_KEY, {}),
+    isDue: p => !!p && p.due !== null && p.due <= Date.now(),
+    complete(id) {
+      const all = Course.progress();
+      all[id] = { done: Date.now(), stage: 0, due: Date.now() + REVIEW_DAYS[0] * DAY };
+      writeJSON(PROGRESS_KEY, all);
+    },
+    undo(id) { const all = Course.progress(); delete all[id]; writeJSON(PROGRESS_KEY, all); },
+    // All answers right: longer wait. Any mistake: again tomorrow.
+    reviewed(id, allCorrect) {
+      const all = Course.progress(), p = all[id];
+      if (!p) return;
+      if (allCorrect) {
+        p.stage += 1;
+        p.due = p.stage < REVIEW_DAYS.length ? Date.now() + REVIEW_DAYS[p.stage] * DAY : null;
+      } else p.due = Date.now() + DAY;
+      writeJSON(PROGRESS_KEY, all);
+    },
+    resetAll() {
+      try { Object.keys(localStorage).filter(k => k.startsWith(PREFIX) && k !== THEME_KEY).forEach(k => localStorage.removeItem(k)); } catch {}
+    },
+    exportAll: () => JSON.stringify(Object.fromEntries(Object.entries(localStorage).filter(([k]) => k.startsWith(PREFIX)))),
+    // Returns false and changes nothing when the text is not a backup of this course.
+    importAll(text) {
+      let data;
+      try { data = JSON.parse(text); JSON.parse(data[PROGRESS_KEY] ?? "{}"); } catch { return false; }
+      const entries = Object.entries(data ?? {});
+      if (!entries.length || !entries.every(([k, v]) => k.startsWith(PREFIX) && typeof v === "string")) return false;
+      Course.resetAll();
+      entries.forEach(([k, v]) => localStorage.setItem(k, v));
+      return true;
     }
-    // Code tabs & copy (works anywhere)
-    document.querySelectorAll(".code-shell").forEach(shell => {
-      const tabs = shell.querySelectorAll(".tab-btn");
-      const panels = shell.querySelectorAll(".tab-panel");
-      tabs.forEach(btn => {
-        btn.addEventListener("click", () => {
-          tabs.forEach(b => b.classList.remove("active"));
-          panels.forEach(p => p.classList.remove("active"));
-          btn.classList.add("active");
-          const target = shell.querySelector("#tab-" + btn.dataset.tab);
-          if (target) target.classList.add("active");
-        });
+  };
+
+  const root = document.documentElement;
+  try { const saved = localStorage.getItem(THEME_KEY); if (saved) root.setAttribute("data-theme", saved); } catch {}
+
+  function deepEqual(a, b) {
+    if (a === b || Object.is(a, b)) return true; // 0 and -0 are equal, and so are NaN and NaN
+    if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return ka.length === kb.length && ka.every(k => Object.prototype.hasOwnProperty.call(b, k) && deepEqual(a[k], b[k]));
+  }
+  function show(v) { return typeof v === "string" || (typeof v === "object" && v !== null) ? JSON.stringify(v) : String(v); }
+
+  // Learner code runs in a worker, so an endless loop cannot freeze the page.
+  function runLab(lab, code) {
+    const source = `${deepEqual}\n${show}\nonmessage = e => {
+      const { code, fnName, tests } = e.data, logs = [];
+      const log = tag => (...a) => { if (logs.length < 200) logs.push(tag + a.map(x => typeof x === "string" ? x : show(x)).join(" ")); };
+      const con = { log: log(""), warn: log("[warn] "), error: log("[error] ") };
+      let fn;
+      try {
+        fn = new Function("console", '"use strict";\\n' + code + '\\nreturn typeof ' + fnName + ' === "function" ? ' + fnName + ' : null;')(con);
+        if (!fn) throw new Error('Function "' + fnName + '" not found.');
+      } catch (err) { postMessage({ loadError: String(err), logs, results: [] }); return; }
+      const results = tests.map(t => {
+        try {
+          const actual = fn(...structuredClone(t.args));
+          return { name: t.name, ok: deepEqual(actual, t.expected), expected: show(t.expected), actual: show(actual) };
+        } catch (err) { return { name: t.name, ok: false, error: String(err) }; }
       });
-      const copyBtn = shell.querySelector(".copy-code-btn");
-      if (copyBtn) {
-        copyBtn.addEventListener("click", async () => {
-          const pre = shell.querySelector(".tab-panel.active pre") || shell.querySelector("pre");
-          if (!pre) return;
-          try {
-            await navigator.clipboard.writeText(pre.textContent);
-            copyBtn.textContent = "Copied!";
-            setTimeout(() => (copyBtn.textContent = "Copy Active Tab"), 1300);
-          } catch { copyBtn.textContent = "Select & Copy"; }
-        });
-      }
+      postMessage({ logs, results });
+    };`;
+    return new Promise(resolve => {
+      const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+      const worker = new Worker(url);
+      const finish = out => { clearTimeout(timer); worker.terminate(); URL.revokeObjectURL(url); resolve(out); };
+      const timer = setTimeout(() => finish({ loadError: "Stopped after 2 seconds. Is there an endless loop?", logs: [], results: [] }), LAB_TIMEOUT_MS);
+      worker.onmessage = e => finish(e.data);
+      worker.onerror = e => finish({ loadError: e.message || "The code could not run.", logs: [], results: [] });
+      worker.postMessage({ code, fnName: lab.fnName, tests: lab.tests });
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    const themeBtn = document.getElementById("themeToggle");
+    if (themeBtn) themeBtn.addEventListener("click", () => {
+      const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      try { localStorage.setItem(THEME_KEY, next); } catch {}
     });
 
-    // If lesson payload is present, hydrate labs, quizzes, hardware checklist & progress sync
+    document.querySelectorAll(".code-shell").forEach(shell => {
+      const tabs = shell.querySelectorAll(".tab-btn"), panels = shell.querySelectorAll(".tab-panel");
+      tabs.forEach((btn, i) => btn.addEventListener("click", () => {
+        tabs.forEach(b => b.classList.remove("active"));
+        panels.forEach(p => p.classList.remove("active"));
+        btn.classList.add("active");
+        panels[i].classList.add("active");
+      }));
+      const copyBtn = shell.querySelector(".copy-code-btn");
+      if (copyBtn) copyBtn.addEventListener("click", async () => {
+        const pre = shell.querySelector(".tab-panel.active pre") || shell.querySelector("pre");
+        const label = copyBtn.textContent;
+        try { await navigator.clipboard.writeText(pre.textContent); copyBtn.textContent = "Copied"; }
+        catch { copyBtn.textContent = "Copy failed: select the text"; }
+        setTimeout(() => (copyBtn.textContent = label), 1500);
+      });
+    });
+
     const cfg = window.LESSON_DATA;
     if (!cfg) return;
 
-    const LESSON_ID = cfg.id;
-    const STATE_KEY = "mobile_ai_2027_" + LESSON_ID.toLowerCase() + "_state_v1";
-    const LABS = cfg.labs || [];
-    const QUIZZES = cfg.quizzes || [];
-    const HW_TASKS = cfg.hwTasks || [];
-    const TOTAL_HW = HW_TASKS.reduce((s, g) => s + g.tasks.length, 0);
-
-    let state = readJSON(STATE_KEY, { labsPassed: {}, labCode: {}, quizAnswers: {}, hwChecked: {} });
-    function persistState() { writeJSON(STATE_KEY, state); updateStats(); }
+    const ID = cfg.id;
+    const STATE_KEY = PREFIX + ID.toLowerCase() + "_state_v2";
+    const LABS = cfg.labs || [], QUIZZES = cfg.quizzes || [], GROUPS = cfg.hwTasks || [];
+    const TASKS = GROUPS.flatMap(g => g.tasks);
+    const REQUIRED = TASKS.filter(t => !t.optional);
+    const state = readJSON(STATE_KEY, { labsPassed: {}, labCode: {}, quizAnswers: {}, hwChecked: {}, reviewing: false });
+    const save = () => { writeJSON(STATE_KEY, state); updateStats(); };
+    const $ = id => document.getElementById(id);
 
     // Labs
-    const labsEl = document.getElementById("labsContainer");
-    if (labsEl) {
-      LABS.forEach(lab => {
-        const passed = !!state.labsPassed[lab.id];
-        const saved = state.labCode[lab.id] ?? lab.starter;
-        const card = document.createElement("div");
-        card.className = "lab-card" + (passed ? " passed" : "");
-        card.id = "card-" + lab.id;
-        card.innerHTML = `
-          <div class="lab-head">
-            <div>
-              <div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-bottom:4px;">
-                <span class="badge ${lab.badgeClass || "b-blue"}">${lab.badge}</span>
-                <span class="badge b-dim">[BROWSER JS]</span>
-                <span class="badge ${passed ? "b-green" : "b-dim"}" id="status-${lab.id}">${passed ? "PASSED" : "NOT PASSED"}</span>
-              </div>
-              <h3 style="margin:0;">${lab.title}</h3>
-            </div>
+    LABS.forEach(lab => {
+      const card = document.createElement("div");
+      card.className = "lab-card";
+      card.innerHTML = `
+        <div class="lab-head"><div>
+          <div class="lab-badges">
+            <span class="badge ${lab.badgeClass}">${lab.badge}</span>
+            <span class="badge b-dim">JavaScript, in this page</span>
+            <span class="badge b-dim" data-status></span>
           </div>
-          <div class="lab-body">
-            <p style="margin-top:0;font-size:0.9rem;color:var(--text-muted);">${lab.prompt}</p>
-            <textarea class="lab-editor" id="editor-${lab.id}" spellcheck="false"></textarea>
-            <div class="lab-toolbar">
-              <button class="btn btn-success" type="button" id="run-${lab.id}">&#9654; Run Tests</button>
-              ${lab.hints.map((_, i) => `<button class="btn btn-outline btn-sm" type="button" data-hint="${i}">Hint ${i + 1}</button>`).join("")}
-              <button class="btn btn-outline btn-sm" type="button" id="solToggle-${lab.id}">Show Final Answer</button>
-              <button class="btn btn-outline btn-sm" type="button" id="reset-${lab.id}" style="margin-left:auto;">Reset Code</button>
-            </div>
-            ${lab.hints.map((h, i) => `<div class="hint-box" id="hintbox-${lab.id}-${i}"><strong>Hint ${i + 1}:</strong> ${h}</div>`).join("")}
-            <div class="solution-box" id="solbox-${lab.id}">
-              <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:#101622;border-bottom:1px solid var(--border);font-size:0.76rem;color:#9aa8bd;font-family:var(--font-mono);">
-                <span>Reference Solution</span>
-                <button class="btn btn-primary btn-sm" type="button" id="applySol-${lab.id}">Load Into Editor</button>
-              </div>
-              <pre></pre>
-            </div>
-            <div class="console-out" id="console-${lab.id}"></div>
-            <div class="test-results" id="results-${lab.id}"></div>
-          </div>`;
-        labsEl.appendChild(card);
-
-        const editor = card.querySelector("#editor-" + lab.id);
-        editor.value = saved;
-        card.querySelector("#solbox-" + lab.id + " pre").textContent = lab.solution;
-        editor.addEventListener("keydown", e => {
-          if (e.key === "Tab") {
-            e.preventDefault();
-            const s = editor.selectionStart, end = editor.selectionEnd;
-            editor.value = editor.value.substring(0, s) + "  " + editor.value.substring(end);
-            editor.selectionStart = editor.selectionEnd = s + 2;
-          }
-        });
-        editor.addEventListener("input", () => { state.labCode[lab.id] = editor.value; persistState(); });
-        card.querySelectorAll("[data-hint]").forEach(hb => hb.addEventListener("click", () => {
-          card.querySelector("#hintbox-" + lab.id + "-" + hb.dataset.hint).classList.toggle("open");
-        }));
-        card.querySelector("#solToggle-" + lab.id).addEventListener("click", function () {
-          const box = card.querySelector("#solbox-" + lab.id);
-          box.classList.toggle("open");
-          this.textContent = box.classList.contains("open") ? "Hide Final Answer" : "Show Final Answer";
-        });
-        card.querySelector("#applySol-" + lab.id).addEventListener("click", () => {
-          editor.value = lab.solution; state.labCode[lab.id] = lab.solution; persistState();
-        });
-        card.querySelector("#reset-" + lab.id).addEventListener("click", () => {
-          editor.value = lab.starter; state.labCode[lab.id] = lab.starter;
-          card.querySelector("#results-" + lab.id).innerHTML = "";
-          card.querySelector("#console-" + lab.id).classList.remove("open");
-          persistState();
-        });
-        card.querySelector("#run-" + lab.id).addEventListener("click", () => {
-          const logs = [];
-          const fakeConsole = {
-            log: (...a) => logs.push(a.map(x => typeof x === "object" ? JSON.stringify(x) : String(x)).join(" ")),
-            warn: (...a) => logs.push("[warn] " + a.join(" ")),
-            error: (...a) => logs.push("[err] " + a.join(" "))
-          };
-          const resEl = card.querySelector("#results-" + lab.id);
-          const conEl = card.querySelector("#console-" + lab.id);
-          resEl.innerHTML = "";
-          let fn;
-          try {
-            fn = new Function("console", `"use strict";\n${editor.value}\nreturn typeof ${lab.fnName} === "function" ? ${lab.fnName} : null;`)(fakeConsole);
-            if (!fn) throw new Error(`Function "${lab.fnName}" not found.`);
-          } catch (err) {
-            resEl.innerHTML = `<div class="test-item fail"><span>Syntax/Load Error: ${err.message}</span><span>FAIL</span></div>`;
-            state.labsPassed[lab.id] = false; setLabBadge(lab.id, false); persistState(); return;
-          }
-          let allPass = true;
-          lab.tests.forEach(t => {
-            try {
-              const actual = fn(...JSON.parse(JSON.stringify(t.args)));
-              const ok = JSON.stringify(actual) === JSON.stringify(t.expected);
-              if (!ok) allPass = false;
-              const row = document.createElement("div");
-              row.className = "test-item " + (ok ? "pass" : "fail");
-              row.innerHTML = `<span>${ok ? "✓" : "✗"} ${t.name}${ok ? "" : ` — expected <code>${JSON.stringify(t.expected)}</code>, got <code>${JSON.stringify(actual)}</code>`}</span><span>${ok ? "PASS" : "FAIL"}</span>`;
-              resEl.appendChild(row);
-            } catch (err) {
-              allPass = false;
-              const row = document.createElement("div");
-              row.className = "test-item fail";
-              row.innerHTML = `<span>✗ ${t.name} — runtime error: ${err.message}</span><span>FAIL</span>`;
-              resEl.appendChild(row);
-            }
-          });
-          if (logs.length) { conEl.textContent = logs.join("\n"); conEl.classList.add("open"); } else conEl.classList.remove("open");
-          state.labsPassed[lab.id] = allPass; setLabBadge(lab.id, allPass); persistState();
-        });
-      });
-    }
-    function setLabBadge(id, ok) {
-      const b = document.getElementById("status-" + id);
-      if (b) { b.textContent = ok ? "PASSED" : "NOT PASSED"; b.className = "badge " + (ok ? "b-green" : "b-dim"); }
-      const c = document.getElementById("card-" + id);
-      if (c) c.classList.toggle("passed", ok);
-    }
-
-    // Quizzes
-    const LETTERS = ["A", "B", "C", "D"];
-    const quizEl = document.getElementById("quizContainer");
-    function renderQuizzes() {
-      if (!quizEl) return;
-      quizEl.innerHTML = "";
-      let correctCount = 0;
-      QUIZZES.forEach((q, qIdx) => {
-        const picked = state.quizAnswers[q.id];
-        const answered = picked !== undefined;
-        const isRight = picked === q.correct;
-        if (isRight) correctCount++;
-        const card = document.createElement("div");
-        card.className = "quiz-card" + (answered ? (isRight ? " q-correct" : " q-wrong") : "");
-        card.innerHTML = `
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <span class="badge b-purple">Q${qIdx + 1} &middot; ${q.tag}</span>
-            ${answered ? `<span class="badge ${isRight ? "b-green" : "b-red"}">${isRight ? "CORRECT" : "REVIEW"}</span>` : '<span class="badge b-dim">UNANSWERED</span>'}
+          <h3>${lab.title}</h3>
+        </div></div>
+        <div class="lab-body">
+          <p class="lab-prompt">${lab.prompt}</p>
+          <textarea class="lab-editor" spellcheck="false" aria-label="Code for ${esc(lab.title)}"></textarea>
+          <div class="lab-toolbar">
+            <button class="btn btn-success" type="button" data-run>&#9654; Run tests</button>
+            ${lab.hints.map((_, i) => `<button class="btn btn-outline btn-sm" type="button" data-hint="${i}">Hint ${i + 1}</button>`).join("")}
+            <button class="btn btn-outline btn-sm" type="button" data-solution>Show answer</button>
+            <button class="btn btn-outline btn-sm" type="button" data-reset style="margin-left:auto;">Reset code</button>
           </div>
-          <div class="quiz-q">${q.question}</div>
-          ${q.code ? '<pre class="quiz-snippet"></pre>' : ""}
-          <div class="quiz-options">
-            ${q.options.map((o, idx) => {
-              let cls = "quiz-opt";
-              if (answered) { if (idx === q.correct) cls += " is-correct"; else if (idx === picked) cls += " is-wrong"; }
-              return `<button type="button" class="${cls}" data-idx="${idx}"><span class="opt-letter">${LETTERS[idx]}</span><span>${o.text}</span></button>`;
-            }).join("")}
-          </div>
-          <div class="quiz-explanations ${answered ? "open" : ""}">
-            ${q.options.map((o, idx) => {
-              const isC = idx === q.correct;
-              return `<div class="exp-row ${isC ? "right" : "wrong"}"><strong>${LETTERS[idx]} (${isC ? "CORRECT" : "WRONG"}):</strong> ${o.why}</div>`;
-            }).join("")}
-          </div>`;
-        if (q.code) card.querySelector(".quiz-snippet").textContent = q.code;
-        card.querySelectorAll(".quiz-opt").forEach(btn => btn.addEventListener("click", () => {
-          state.quizAnswers[q.id] = Number(btn.dataset.idx);
-          persistState(); renderQuizzes();
-        }));
-        quizEl.appendChild(card);
-      });
-      const badge = document.getElementById("quizScoreBadge");
-      if (badge) badge.textContent = `Score: ${correctCount} / ${QUIZZES.length} answered correctly`;
-    }
-    const resetQuizBtn = document.getElementById("resetQuizBtn");
-    if (resetQuizBtn) resetQuizBtn.addEventListener("click", () => { state.quizAnswers = {}; persistState(); renderQuizzes(); });
-    renderQuizzes();
+          ${lab.hints.map((h, i) => `<div class="hint-box"><strong>Hint ${i + 1}:</strong> ${h}</div>`).join("")}
+          <div class="solution-box"><pre></pre></div>
+          <div class="console-out"></div>
+          <div class="test-results" aria-live="polite"></div>
+        </div>`;
+      $("labsContainer").appendChild(card);
+      const q = s => card.querySelector(s);
+      const editor = q("textarea"), results = q(".test-results"), consoleBox = q(".console-out"), runBtn = q("[data-run]");
+      const showStatus = () => {
+        const ok = !!state.labsPassed[lab.id], badge = q("[data-status]");
+        badge.textContent = ok ? "PASSED" : "NOT PASSED YET";
+        badge.className = "badge " + (ok ? "b-green" : "b-dim");
+        card.classList.toggle("passed", ok);
+      };
+      editor.value = state.labCode[lab.id] ?? lab.starter;
+      q(".solution-box pre").textContent = lab.solution;
+      showStatus();
 
-    // Hardware Checklist
-    const hwEl = document.getElementById("hwLabContainer");
-    if (hwEl) {
-      HW_TASKS.forEach(group => {
-        const card = document.createElement("div");
-        card.className = "card";
-        card.innerHTML = `<div style="margin-bottom:10px;"><span class="badge ${group.badge}">[${group.device}]</span></div>`;
-        group.tasks.forEach(t => {
-          const checked = !!state.hwChecked[t.id];
-          const lbl = document.createElement("label");
-          lbl.className = "hw-check-item" + (checked ? " checked" : "");
-          lbl.innerHTML = `<input type="checkbox" ${checked ? "checked" : ""} /><span>${t.text}</span>`;
-          const inp = lbl.querySelector("input");
-          inp.addEventListener("change", () => { state.hwChecked[t.id] = inp.checked; lbl.classList.toggle("checked", inp.checked); persistState(); });
-          card.appendChild(lbl);
-        });
-        hwEl.appendChild(card);
+      editor.addEventListener("input", () => { state.labCode[lab.id] = editor.value; save(); });
+      editor.addEventListener("keydown", e => {
+        if (e.key !== "Tab" || e.shiftKey) return; // Shift+Tab still leaves the editor
+        e.preventDefault();
+        editor.setRangeText("  ", editor.selectionStart, editor.selectionEnd, "end");
+        editor.dispatchEvent(new Event("input"));
       });
-    }
-
-    // Completion sync
-    function updateStats() {
-      const ld = LABS.filter(l => !!state.labsPassed[l.id]).length;
-      const qr = QUIZZES.filter(q => state.quizAnswers[q.id] === q.correct).length;
-      const hd = Object.values(state.hwChecked).filter(Boolean).length;
-      const hl = document.getElementById("heroLabStat"); if (hl) hl.textContent = `${ld} / ${LABS.length}`;
-      const hq = document.getElementById("heroQuizStat"); if (hq) hq.textContent = `${qr} / ${QUIZZES.length}`;
-      const hh = document.getElementById("heroHwStat"); if (hh) hh.textContent = `${hd} / ${TOTAL_HW}`;
-      const mp = readJSON(PROGRESS_KEY, {});
-      const done = !!mp[LESSON_ID];
-      const mb = document.getElementById("markCompleteBtn");
-      if (mb) mb.textContent = done ? `✓ ${LESSON_ID} Completed (Undo)` : `Mark ${LESSON_ID} Complete`;
-      const ct = document.getElementById("completeTitle");
-      if (ct) ct.textContent = done ? `${LESSON_ID} Complete — Synced to Master Plan!` : `Progress: ${ld}/${LABS.length} Labs · ${qr}/${QUIZZES.length} Quiz · ${hd}/${TOTAL_HW} Device Tasks`;
-    }
-    const mb = document.getElementById("markCompleteBtn");
-    if (mb) mb.addEventListener("click", () => {
-      const mp = readJSON(PROGRESS_KEY, {});
-      mp[LESSON_ID] = !mp[LESSON_ID];
-      writeJSON(PROGRESS_KEY, mp);
-      updateStats();
+      const hintBoxes = card.querySelectorAll(".hint-box");
+      card.querySelectorAll("[data-hint]").forEach(b => b.addEventListener("click", () => hintBoxes[+b.dataset.hint].classList.toggle("open")));
+      q("[data-solution]").addEventListener("click", e => {
+        const open = q(".solution-box").classList.toggle("open");
+        e.target.textContent = open ? "Hide answer" : "Show answer";
+      });
+      q("[data-reset]").addEventListener("click", () => {
+        if (editor.value !== lab.starter && !confirm("Replace your code with the starting code?")) return;
+        editor.value = lab.starter; delete state.labCode[lab.id];
+        results.innerHTML = ""; consoleBox.classList.remove("open"); save();
+      });
+      runBtn.addEventListener("click", async () => {
+        runBtn.disabled = true;
+        const out = await runLab(lab, editor.value);
+        runBtn.disabled = false;
+        const row = (ok, text) => `<div class="test-item ${ok ? "pass" : "fail"}"><span>${text}</span><span>${ok ? "PASS" : "FAIL"}</span></div>`;
+        results.innerHTML = out.loadError ? row(false, esc(out.loadError)) : out.results.map(r => row(r.ok,
+          esc(r.name) + (r.ok ? "" : r.error ? `: ${esc(r.error)}` : `: expected <code>${esc(r.expected)}</code>, got <code>${esc(r.actual)}</code>`))).join("");
+        consoleBox.textContent = out.logs.join("\n");
+        consoleBox.classList.toggle("open", out.logs.length > 0);
+        const ok = !out.loadError && out.results.every(r => r.ok);
+        if (ok) state.labsPassed[lab.id] = true; // a later experiment does not take the pass away
+        showStatus(); save();
+      });
     });
 
-    updateStats();
+    // Quiz: the first answer counts and is locked. "Try again" clears all answers.
+    const LETTERS = "ABCD";
+    const isAnswered = q => state.quizAnswers[q.id] !== undefined;
+    const isRight = q => state.quizAnswers[q.id] === q.correct;
+    function renderQuiz() {
+      const box = $("quizContainer");
+      box.innerHTML = "";
+      QUIZZES.forEach((q, n) => {
+        const picked = state.quizAnswers[q.id], answered = isAnswered(q);
+        const card = document.createElement("div");
+        card.className = "quiz-card" + (answered ? (isRight(q) ? " q-correct" : " q-wrong") : "");
+        card.innerHTML = `
+          <div class="quiz-top"><span class="badge b-purple">Q${n + 1} &middot; ${esc(q.tag)}</span>
+            <span class="badge ${answered ? (isRight(q) ? "b-green" : "b-red") : "b-dim"}">${answered ? (isRight(q) ? "CORRECT" : "NOT QUITE") : "NOT ANSWERED"}</span></div>
+          <div class="quiz-q">${rich(q.question)}</div>
+          <div class="quiz-options">${q.options.map((o, i) => {
+            const mark = !answered ? "" : i === q.correct ? " is-correct" : i === picked ? " is-wrong" : "";
+            return `<button type="button" class="quiz-opt${mark}" data-i="${i}" ${answered ? "disabled" : ""}><span class="opt-letter">${LETTERS[i]}</span><span>${rich(o.text)}</span></button>`;
+          }).join("")}</div>
+          <div class="quiz-explanations ${answered ? "open" : ""}">${!answered ? "" : q.options.map((o, i) =>
+            `<div class="exp-row ${i === q.correct ? "right" : "wrong"}"><strong>${LETTERS[i]} is ${i === q.correct ? "right" : "wrong"}.</strong> ${rich(o.why)}</div>`).join("")}</div>`;
+        card.querySelectorAll(".quiz-opt").forEach(b => b.addEventListener("click", () => {
+          state.quizAnswers[q.id] = +b.dataset.i;
+          if (state.reviewing && QUIZZES.every(isAnswered)) {
+            state.reviewing = false;
+            Course.reviewed(ID, QUIZZES.every(isRight));
+          }
+          save(); renderQuiz(); renderReview();
+        }));
+        box.appendChild(card);
+      });
+    }
+    $("resetQuizBtn").addEventListener("click", () => { state.quizAnswers = {}; state.reviewing = false; save(); renderQuiz(); renderReview(); });
+
+    // Spaced review banner
+    function renderReview() {
+      const box = $("reviewBanner"), p = Course.progress()[ID];
+      box.hidden = !(state.reviewing || Course.isDue(p));
+      if (box.hidden) return;
+      box.innerHTML = state.reviewing
+        ? "<strong>Review in progress.</strong> Answer every quiz question from memory, without reading the lesson first."
+        : '<strong>Review due.</strong> Answer the quiz again from memory. All right: the next review moves further away. A mistake: it comes back tomorrow. <button class="btn btn-primary btn-sm" type="button">Start review</button>';
+      const btn = box.querySelector("button");
+      if (btn) btn.addEventListener("click", () => {
+        state.reviewing = true; state.quizAnswers = {}; save(); renderQuiz(); renderReview();
+        $("quizzes").scrollIntoView();
+      });
+    }
+
+    // Device tasks
+    GROUPS.forEach(g => {
+      const card = document.createElement("div");
+      card.className = "card";
+      card.innerHTML = `<div style="margin-bottom:10px;"><span class="badge ${g.badge}">${g.device}</span></div>`;
+      g.tasks.forEach(t => {
+        const label = document.createElement("label");
+        label.className = "hw-check-item";
+        label.innerHTML = `<input type="checkbox" /><span>${t.optional ? "<em>Optional.</em> " : ""}${t.text}</span>`;
+        const input = label.querySelector("input");
+        input.checked = !!state.hwChecked[t.id];
+        label.classList.toggle("checked", input.checked);
+        input.addEventListener("change", () => { state.hwChecked[t.id] = input.checked; label.classList.toggle("checked", input.checked); save(); });
+        card.appendChild(label);
+      });
+      $("hwLabContainer").appendChild(card);
+    });
+
+    function updateStats() {
+      const labs = LABS.filter(l => state.labsPassed[l.id]).length;
+      const answered = QUIZZES.filter(isAnswered).length, right = QUIZZES.filter(isRight).length;
+      const tasks = TASKS.filter(t => state.hwChecked[t.id]).length;
+      $("heroLabStat").textContent = `${labs} / ${LABS.length}`;
+      $("heroQuizStat").textContent = `${right} / ${QUIZZES.length}`;
+      $("heroHwStat").textContent = `${tasks} / ${TASKS.length}`;
+      $("quizScoreBadge").textContent = `${right} right, ${answered} of ${QUIZZES.length} answered`;
+      const done = !!Course.progress()[ID];
+      const missing = [];
+      if (labs < LABS.length) missing.push(`${LABS.length - labs} lab(s)`);
+      if (answered < QUIZZES.length) missing.push(`${QUIZZES.length - answered} quiz question(s)`);
+      const open = REQUIRED.filter(t => !state.hwChecked[t.id]).length;
+      if (open) missing.push(`${open} real-project task(s)`);
+      const btn = $("markCompleteBtn");
+      btn.disabled = !done && missing.length > 0;
+      btn.textContent = done ? "Undo complete" : `Mark ${ID} complete`;
+      $("completeTitle").textContent = done ? `${ID} is complete` : missing.length ? `Still to do: ${missing.join(", ")}` : `${ID} is ready to complete`;
+    }
+    $("markCompleteBtn").addEventListener("click", () => {
+      if (Course.progress()[ID]) Course.undo(ID); else Course.complete(ID);
+      updateStats(); renderReview();
+    });
+
+    renderQuiz(); renderReview(); updateStats();
   });
 })();

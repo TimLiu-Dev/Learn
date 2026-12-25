@@ -1,32 +1,21 @@
-"""Cryptographic HMAC-SHA256 webhook verification with replay-window enforcement."""
+"""M1: prove that a webhook really came from the customer's system."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-import time
 
 
-def verify_webhook_signature(
-    secret: bytes,
-    raw_body: bytes,
-    timestamp_header: str,
-    signature_header: str,
-    now_sec: int | None = None,
-    max_skew_sec: int = 300,
-) -> tuple[bool, str | None]:
-    """Verify raw-body HMAC signature and timestamp window using constant-time comparison."""
-    if not timestamp_header or not timestamp_header.strip().lstrip("-").isdigit():
-        return False, "INVALID_TIMESTAMP"
+def verify_signature(
+    secret: str, raw_body: bytes, timestamp: str, signature: str, now_s: int, max_age_s: int = 300
+) -> str | None:
+    """Return None when the webhook is genuine, otherwise a reason code.
 
-    ts = int(timestamp_header.strip())
-    current = int(time.time()) if now_sec is None else int(now_sec)
-    if abs(current - ts) > max_skew_sec:
-        return False, "REPLAY_WINDOW_EXCEEDED"
-
-    signed_payload = f"{ts}.".encode("utf-8") + raw_body
-    expected = "v1=" + hmac.new(secret, signed_payload, hashlib.sha256).hexdigest()
-    if not signature_header or not hmac.compare_digest(expected, signature_header.strip()):
-        return False, "SIGNATURE_MISMATCH"
-
-    return True, None
+    - The sender signs the bytes  "<timestamp>." + raw_body  with HMAC-SHA256
+      and sends  "v1=" + the hex digest.
+    - INVALID_TIMESTAMP: the timestamp is not 1 to 12 plain ASCII digits.
+    - TIMESTAMP_TOO_OLD: it is more than max_age_s away from now_s, in either direction.
+    - SIGNATURE_MISMATCH: the digest differs. Compare with hmac.compare_digest, which always takes the same time.
+    """
+    # TODO M1
+    raise NotImplementedError("M1")

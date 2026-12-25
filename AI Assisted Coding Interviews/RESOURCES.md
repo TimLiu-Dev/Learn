@@ -1,27 +1,34 @@
-# AI-Assisted Coding Interviews — Resources
+# 2027 Technical Interviews (Android · Backend · AI-Assisted) — Resources
 
 ## Knowledge
 
-- [Blog: "Yes, You Can Use AI in Our Interviews. In fact, we insist." — Simon Newton, Canva Engineering](https://www.canva.dev/blog/engineering/)
-  Primary source explaining why Canva replaced pure algorithm screens with mandatory AI-assisted rounds and what interviewers evaluate (planning, steering, critical review, and full code ownership). Use for: grounding philosophy on open-AI interviews and rubric expectations.
-- [Guide: "AI Interview Success: An Interviewer's Inside Guide" — Canva Engineering](https://www.canva.dev/blog/engineering/)
-  Breakdown of Canva's three observed phases (Planning, Development, Discussion) and red flags such as uncritically accepting AI output. Use for: mid/senior verbal habits and trade-off defense.
-- [Guide & Practice Suite: AI-Enabled Coding Interviews — Hello Interview](https://www.hellointerview.com/practice/ai-coding)
-  Comprehensive breakdown of Meta's 60-minute multi-file CoderPad AI-enabled format (bug fix → feature implementation → optimization), plus guided practice archetypes (`Schedulr`, `Fileshare`, `LinkLock`, LRU cache). Use for: 3-phase arc pacing, multi-file drills, and FAANG rubric framing.
-- [Docs: CoderPad AI Assist & Playback Analytics — CoderPad](https://coderpad.io/docs)
-  Official documentation of shared vs. private AI Assist, Ask/Plan/Edit modes, multi-file pads, and prompt/keystroke playback visibility. Use for: understanding what the interviewer sees during and after a live round.
-- [Resources: HackerRank AI Interview & Fluency Assessments — HackerRank](https://www.hackerrank.com/)
-  Official overview of IDE-integrated copilots, AI fluency rubrics, and automated screening workflows. Use for: pre-onsite assessment hygiene and platform expectations.
+- [Article: "Yes, You Can Use AI in Our Interviews. In fact, we insist." — Simon Newton, Canva Engineering](https://www.canva.dev/blog/engineering/yes-you-can-use-ai-in-our-interviews/)
+  Primary source explaining why Canva mandates AI tools in technical screens and grades planning, steering, critical code review, and full ownership. Use for: open-AI / BYOE philosophy and L4/L5 rubric framing.
+- [Guide: "AI Interview Success: An Interviewer's Inside Guide" — Canva Engineering](https://www.canva.dev/blog/engineering/ai-interview-success-an-interviewers-inside-guide/)
+  Detailed breakdown of Planning, Development, and Discussion phases plus common failure modes like uncritically accepting generated code. Use for: live narration habits and post-diff defense.
+- [Practice Guide: AI-Enabled Coding Interviews — Hello Interview](https://www.hellointerview.com/practice/ai-coding)
+  Breakdown of Meta's 60-minute multi-file CoderPad AI-enabled format (Phase 1 bug fix → Phase 2 feature → Phase 3 scale) and multi-file archetypes (`Schedulr`, `Fileshare`, `LinkLock`, LRU). Use for: 3-phase pacing and multi-file repo drills.
+- [Docs: CoderPad AI Assist & Playback — CoderPad Documentation](https://coderpad.io/resources/docs/for-candidates/interview-preparation/)
+  Candidate and platform documentation covering multi-file pads, Ask/Plan/Edit workflows, and keystroke/prompt playback visibility. Use for: Prompt Playback hygiene.
+- [Official Guide: Jetpack Compose Performance, Stability & Phases — Android Developers](https://developer.android.com/develop/ui/compose/performance)
+  Authoritative Google Android reference on Composition → Layout → Drawing phases, Strong Skipping Mode, `@Stable`/`@Immutable`, `derivedStateOf`, and `LazyColumn` keys. Use for: Lesson 25 and Senior Android UI audits.
+- [Official Guide: Kotlin Coroutines & Flow Best Practices on Android — Android Developers](https://developer.android.com/kotlin/coroutines/coroutines-best-practices)
+  Authoritative guidance on `viewModelScope`, `SupervisorJob`, dispatcher injection, `CancellationException` safety, `repeatOnLifecycle`, and `StateFlow`/`SharedFlow`. Use for: Lessons 13, 26, and Mocks M01–M02.
+- [Official Guide: App Architecture, Offline-First & Saved UI State — Android Developers](https://developer.android.com/topic/architecture/data-layer/offline-first)
+  Google's canonical architecture reference on Room Single Source of Truth (SSOT), offline mutation synchronization, conflict handling, and `SavedStateHandle` across process death. Use for: Lessons 27, 30, 31, and Mock M08.
+- [Official Docs: Jetpack DataStore + Google Tink Encryption (`datastore-tink`) — Android Developers](https://developer.android.com/topic/libraries/architecture/datastore)
+  Modern asynchronous, main-safe replacement for deprecated `EncryptedSharedPreferences`, pairing Proto/Preferences DataStore with Tink `AeadSerializer` and Android Keystore. Use for: Lesson 14 and Lesson 27 security audits.
 
 ## Wisdom (Communities)
 
-- [r/cscareerquestions](https://www.reddit.com/r/cscareerquestions/)
-  Large engineering community sharing real-world loop debriefs, company AI-policy shifts, and post-mortems on AI-assisted rounds. Use for: sanity-checking current 2026–2027 company formats and recruiter prep questions.
 - [interviewing.io](https://interviewing.io/)
-  Anonymous live mock interviews with FAANG-tier engineers for practicing verbal defense, thinking out loud, and handling aggressive follow-up probing on AI-generated code. Use for: real-time human feedback once lessons are complete.
+  Anonymous live mock interviews (coding + mobile/backend system design) with FAANG engineers, plus public recordings of AI-assisted and senior loops. Use for: pressure-testing live verbal defense once solo mocks `M01–M08` are complete.
+- [r/androiddev](https://www.reddit.com/r/androiddev/)
+  Active practitioner community of Mid, Senior, and Staff Android engineers discussing real production trade-offs in Compose, Coroutines, KMP, DataStore/Tink, and 2026–2027 mobile hiring loops. Use for: production Android wisdom and architecture gut-checks.
+- [r/cscareerquestions](https://www.reddit.com/r/cscareerquestions/)
+  Broad engineering community tracking quarter-by-quarter FAANG and mid-tech interview loop shifts (AI-enabled vs. hybrid AI-free rounds). Use for: pre-loop recruiter policy sanity checks.
 
 ## Gaps
 
-- Specific public primary rubrics from Google's Gemini code-comprehension pilot and mid-tier startups are still evolving; verify each target company's exact policy with your recruiter before every loop.
-- No single public open-source benchmark grades *verbal defense* of AI-generated diffs; address via mock interviews and self-recording drills in later lessons.
-- Language-specific idioms for Python/TypeScript/Go concurrency bugs will be noted alongside JS runnable exercises in Phases 3–5.
+- Company- and team-specific AI allowances (e.g., Google Gemini Code Comprehension pilot teams vs. classic DSA teams, or agentic BYOE rules) shift each quarter—always run the 6-question recruiter checklist in `./reference/company-matrix.html` before every loop.
+- No automated script can grade spoken composure under live interruption; bridge via out-loud Solo Defense Drills in every lesson, pasting mock runs into chat for strict teacher grading, and human mocks on `interviewing.io`.

@@ -13,7 +13,7 @@ int futex_wait(struct futex_table *ft, volatile uint32_t *word, uint32_t expecte
   /* Re-check word atomically before sleeping to prevent lost wakeups */
   uint32_t cur = __atomic_load_n(word, __ATOMIC_SEQ_CST);
   if (cur != expected) {
-    return -11; /* -EAGAIN: value changed before sleep */
+    return -EAGAIN; /* value changed before sleep */
   }
   for (int i = 0; i < AEGIS_MAX_WAITERS; i++) {
     if (!ft->waiters[i].active) {

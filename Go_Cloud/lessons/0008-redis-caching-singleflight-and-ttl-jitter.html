@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 0008: Redis Caching: TTL Jitter &amp; singleflight | Go Cloud Engineering</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🧩</text></svg>">
+</head>
+<body>
+
+  <header class="site-header">
+    <div class="header-container">
+      <a href="../index.html" class="brand">
+        <span class="brand-badge">GO-CLOUD-2027</span>
+        <span>Go Cloud Engineering</span>
+      </a>
+      <nav class="nav-links">
+        <a href="../index.html">Master Plan</a>
+        <a href="../reference/01-go-cloud-architecture-cheat-sheet.html">Cheat Sheet</a>
+        <a href="../capstone/index.html">Capstone</a>
+        <button id="themeToggleBtn" class="theme-toggle-btn">☀️ Light Mode</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="main-wrapper">
+    <div class="lesson-meta-bar">
+      <div class="breadcrumbs">
+        <a href="../index.html">Master Plan</a> &gt; <span>Module 02: Data &amp; APIs</span> &gt; <span>Lesson 0008</span>
+      </div>
+      <div style="display: flex; gap: 0.5rem; align-items: center;">
+        <span class="badge-pill badge-bridge">Stage 1 &bull; Mid-Level</span>
+        <span class="badge-pill badge-cloud">Caching</span>
+        <span id="lessonStatusIndicator" class="badge-pill">⏳ Not Completed</span>
+      </div>
+    </div>
+
+    <h1>0008. Redis Caching: TTL Jitter &amp; <code>singleflight</code></h1>
+    <p class="lead-paragraph">By the end you can put a cache in front of a slow query without making the system less reliable. The hard part of caching is not the hit; it is the miss, the expiry and the outage.</p>
+
+    <div class="callout callout-android">
+      <div class="callout-title"><span>📱</span><span>Android / Kotlin Bridge: like an image cache, but shared</span></div>
+      <p style="margin-bottom: 0;">Coil keeps images in memory for one user. Redis is one cache shared by every pod. The question changes from "is it in memory?" to "what happens when 5,000 users ask for the same missing key in the same second?"</p>
+    </div>
+
+    <h2>1. Should You Cache at All?</h2>
+    <p>First try an index or a better query. A cache adds a second copy of the truth, and that copy can be wrong. It pays off when data is <strong>read often, changes rarely, and may be a little old</strong>: profiles, configuration, exchange rates. Never decide whether someone can spend money from a cached balance.</p>
+
+    <h2>2. Cache-Aside, Written Defensively</h2>
+    <p>Look in the cache; on a miss, load from the database and store a copy with a time to live (TTL). Notice the three defences in this code:</p>
+
+    <div class="code-header"><span>account_cache.go</span></div>
+    <pre><code class="language-go">type AccountCache struct {
+    rdb   *redis.Client
+    group singleflight.Group
+    load  func(ctx context.Context, id string) (Account, error) // reads PostgreSQL
+}
+
+func (c *AccountCache) Get(ctx context.Context, id string) (Account, error) {
+    key := "account:v1:" + id // bump v1 when the struct changes shape
+    raw, err := c.rdb.Get(ctx, key).Bytes()
+    if err == nil {
+        var a Account
+        if json.Unmarshal(raw, &amp;a) == nil {
+            return a, nil
+        }
+    } else if !errors.Is(err, redis.Nil) { // redis.Nil only means "not cached"
+        slog.WarnContext(ctx, "cache read failed, using database", slog.Any("error", err))
+    }
+
+    // 200 requests for one missing key become 1 database query in this process.
+    v, err, _ := c.group.Do(key, func() (any, error) {
+        // One caller leaving must not cancel the query for the other 199.
+        ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+        defer cancel()
+        a, err := c.load(ctx, id)
+        if err != nil {
+            return Account{}, err
+        }
+        if raw, err := json.Marshal(a); err == nil {
+            c.rdb.Set(ctx, key, raw, jitter(5*time.Minute)) // best effort
+        }
+        return a, nil
+    })
+    if err != nil {
+        return Account{}, err
+    }
+    return v.(Account), nil
+}
+
+// jitter spreads expiry over 90% to 110% of ttl, so keys written together expire apart.
+func jitter(ttl time.Duration) time.Duration {
+    return ttl*9/10 + rand.N(ttl/5)
+}</code></pre>
+
+    <table class="lesson-table">
+      <thead><tr><th>Failure</th><th>What it looks like</th><th>Defence</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Stampede</strong>: a popular key expires</td><td>Thousands of identical queries at once</td><td><code>singleflight</code>: one load per key, everyone shares the result</td></tr>
+        <tr><td><strong>Mass expiry</strong>: keys written together expire together</td><td>A load spike every N minutes</td><td>Random jitter on the TTL</td></tr>
+        <tr><td><strong>Cache outage</strong></td><td>Every request fails</td><td>Short timeouts, treat errors as a miss, protect the database with a limit</td></tr>
+        <tr><td><strong>Stale data</strong></td><td>A user saves a change and sees the old value</td><td>Delete the key after the database commit; the TTL is the safety net</td></tr>
+      </tbody>
+    </table>
+
+    <div class="callout callout-warning">
+      <div class="callout-title">⚠️ Delete the key, do not update it</div>
+      <p style="margin-bottom: 0;">Two concurrent writers can update the cache in the opposite order to the database and leave it wrong until the TTL ends. Deleting is safer, because the next read loads the truth. A small race remains, so always keep a TTL.</p>
+    </div>
+
+    <h2>Now Do It for Real</h2>
+    <p>The lab below checks the logic in seconds. This step makes it true in your capstone: <strong>an optional step after Milestone 1</strong>.</p>
+    <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8;">
+      <li><code>docker run -d --name ledger-redis -p 6379:6379 redis:8-alpine</code> and <code>go get github.com/redis/go-redis/v9 golang.org/x/sync</code>.</li>
+      <li>Add an endpoint that returns an account's <em>owner details</em> (not its balance) and cache it.</li>
+      <li>Test it with <code>miniredis</code>, an in-memory Redis for Go tests: <code>go get github.com/alicebob/miniredis/v2</code>.</li>
+    </ol>
+    <p><strong>Proof:</strong> 200 simultaneous requests for a new key cause 1 database query (very rarely 2, when a request misses in Redis just before the first load finishes). Then stop Redis: requests still succeed, only slower.</p>
+
+    <div class="callout callout-info">
+      <div class="callout-title"><span>📚</span><span>Primary Sources</span></div>
+      <ul style="margin: 0.25rem 0 0 1.25rem;">
+        <li><a href="https://redis.io/docs/latest/develop/clients/go/" target="_blank" rel="noopener">Redis: go-redis guide (main reading)</a></li>
+        <li><a href="https://pkg.go.dev/golang.org/x/sync/singleflight" target="_blank" rel="noopener">Package singleflight</a></li>
+        <li><a href="https://aws.amazon.com/builders-library/caching-challenges-and-strategies/" target="_blank" rel="noopener">Amazon Builders' Library: Caching challenges and strategies</a></li>
+      </ul>
+    </div>
+
+    <h2>Hands-On Practice &amp; Real Go Lab</h2>
+    <div class="practice-container">
+      <div class="practice-header">
+        <div class="practice-title"><span>🛠️</span><span>Exercise: Stampede-Proof Loader</span></div>
+        <button class="btn btn-secondary" onclick="window.copyToClipboard('codeEditor', this)">Copy Code</button>
+      </div>
+      <div class="practice-desc">Write <code>Jitter</code> and <code>Loader.Get</code>. On a miss, callers asking for the same key share <strong>one</strong> load. Different keys load in parallel, errors are not cached, and a broken cache falls back to the loader.</div>
+      <div class="lab-cli-box">
+        <span><strong>Workspace Lab:</strong> Edit <code>labs/m02_03_cache_aside/lab.go</code>, then run the real tests.</span>
+        <code>cd labs &amp;&amp; go test -v -race ./m02_03_cache_aside</code>
+      </div>
+      <div class="editor-wrapper">
+        <textarea id="codeEditor" class="code-editor" spellcheck="false"></textarea>
+      </div>
+      <div class="practice-actions">
+        <div class="action-group-left">
+          <button id="runCodeBtn" class="btn btn-primary">▶ Run Static Pre-Check</button>
+          <button id="resetCodeBtn" class="btn btn-secondary">↻ Reset</button>
+        </div>
+        <div class="action-group-right">
+          <button id="getHintBtn" class="btn btn-hint">💡 Hint</button>
+          <button id="showSolutionBtn" class="btn btn-solution">👁️ Show Reference Solution</button>
+        </div>
+      </div>
+      <p id="importNote" style="padding: 0 1.25rem; margin: 0.75rem 0; font-size: 0.85rem; color: var(--text-secondary);">Your solution may need imports that the starter does not have. The reference solution uses: <code>math/rand/v2</code>. Your editor adds them when you save.</p>
+      <div id="hintPanel" class="hint-panel"></div>
+      <div id="outputTerminal" class="output-terminal"></div>
+      <div id="solutionPanel" class="solution-panel">
+        <div class="callout-title" style="color: var(--accent-purple); margin-bottom: 0.75rem;">
+          ✅ Reference Solution (matches <code>labs/m02_03_cache_aside</code>)
+        </div>
+        <pre><code class="language-go">func Jitter(ttl time.Duration, r float64) time.Duration {
+	return time.Duration(float64(ttl) * (0.9 + 0.2*r))
+}
+
+func (l *Loader) Get(ctx context.Context, key string) (string, error) {
+	if v, err := l.Cache.Get(ctx, key); err == nil {
+		return v, nil
+	}
+
+	l.mu.Lock()
+	if c, ok := l.calls[key]; ok {
+		l.mu.Unlock()
+		select {
+		case &lt;-c.done:
+			return c.val, c.err
+		case &lt;-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	c := &amp;call{done: make(chan struct{})}
+	if l.calls == nil {
+		l.calls = make(map[string]*call)
+	}
+	l.calls[key] = c
+	l.mu.Unlock()
+
+	c.val, c.err = l.Load(ctx, key)
+	if c.err == nil {
+		_ = l.Cache.Set(ctx, key, c.val, Jitter(l.TTL, rand.Float64())) // best effort
+	}
+
+	l.mu.Lock()
+	delete(l.calls, key)
+	l.mu.Unlock()
+	close(c.done)
+	return c.val, c.err
+}</code></pre>
+      </div>
+    </div>
+
+    <h2>Knowledge Verification Quizzes</h2>
+    <div class="quiz-section">
+      <div id="quiz1" class="quiz-card">
+        <div class="quiz-question-number">Quiz 1 of 2 &bull; Expiry</div>
+        <div class="quiz-question-title">A nightly job writes 100,000 keys with a TTL of exactly one hour. Every hour, database load spikes. What fixes it?</div>
+        <div class="quiz-options">
+          <div class="quiz-option" data-key="A" data-correct="true">
+            <span class="quiz-option-key">A</span>
+            <span>Give every key a slightly different random TTL</span>
+          </div>
+          <div class="quiz-option" data-key="B" data-correct="false">
+            <span class="quiz-option-key">B</span>
+            <span>Set the TTL for all of the keys to two hours</span>
+          </div>
+          <div class="quiz-option" data-key="C" data-correct="false">
+            <span class="quiz-option-key">C</span>
+            <span>Move Redis to a machine that has more memory</span>
+          </div>
+          <div class="quiz-option" data-key="D" data-correct="false">
+            <span class="quiz-option-key">D</span>
+            <span>Turn on singleflight for every one of the keys</span>
+          </div>
+        </div>
+        <button class="btn btn-primary quiz-submit-btn" disabled>Check Answer</button>
+        <div class="quiz-feedback"></div>
+        <div class="quiz-rationales-data" style="display:none;">
+          <div class="rationale-item"><strong>Option A (Correct):</strong> Expiry is spread over several minutes, so the reloads are spread too.</div>
+          <div class="rationale-item"><strong>Option B (Incorrect):</strong> The same spike happens, every two hours.</div>
+          <div class="rationale-item"><strong>Option C (Incorrect):</strong> Memory is not the problem. The keys expire because their time is up.</div>
+          <div class="rationale-item"><strong>Option D (Incorrect):</strong> It merges requests for the <em>same</em> key. Here 100,000 <em>different</em> keys expire together.</div>
+        </div>
+      </div>
+
+      <div id="quiz2" class="quiz-card">
+        <div class="quiz-question-number">Quiz 2 of 2 &bull; Failure</div>
+        <div class="quiz-question-title">Redis is unreachable. What should a read of a user profile normally do?</div>
+        <div class="quiz-options">
+          <div class="quiz-option" data-key="A" data-correct="false">
+            <span class="quiz-option-key">A</span>
+            <span>Return a 500, because the data may not be fresh</span>
+          </div>
+          <div class="quiz-option" data-key="B" data-correct="false">
+            <span class="quiz-option-key">B</span>
+            <span>Wait and retry Redis until the cache comes back</span>
+          </div>
+          <div class="quiz-option" data-key="C" data-correct="false">
+            <span class="quiz-option-key">C</span>
+            <span>Return an empty profile and refresh it some later</span>
+          </div>
+          <div class="quiz-option" data-key="D" data-correct="true">
+            <span class="quiz-option-key">D</span>
+            <span>Read from the database, with a limit on the load</span>
+          </div>
+        </div>
+        <button class="btn btn-primary quiz-submit-btn" disabled>Check Answer</button>
+        <div class="quiz-feedback"></div>
+        <div class="quiz-rationales-data" style="display:none;">
+          <div class="rationale-item"><strong>Option A (Incorrect):</strong> The database has the correct data. A broken cache should not break the feature.</div>
+          <div class="rationale-item"><strong>Option B (Incorrect):</strong> Requests pile up, and an optional component has now stopped your service.</div>
+          <div class="rationale-item"><strong>Option C (Incorrect):</strong> Showing wrong data as if it were real is worse than being slow.</div>
+          <div class="rationale-item"><strong>Option D (Correct):</strong> The cache is an optimisation, so degrade to the source of truth, and protect it from the extra traffic.</div>
+        </div>
+      </div>
+
+    </div>
+
+    <div style="display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--border-color); padding-top: 1.5rem; margin-top: 3rem; flex-wrap: wrap; gap: 1rem;">
+      <a href="0007-integration-tests-with-testcontainers.html" class="btn btn-secondary">← Previous: 0007</a>
+      <a href="../index.html" class="btn btn-secondary">Master Plan</a>
+      <a href="0009-api-design-idempotency-pagination-and-errors.html" class="btn btn-primary">Next: 0009 API Design: Idempotency, Pagination &amp; Errors →</a>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-container">
+      <div class="footer-agent-reminder">
+        <span>💬</span>
+        <span><strong>AI Tutor:</strong> Bring me a query you think needs a cache. We will first check whether an index makes the cache unnecessary.</span>
+      </div>
+      <div><span>Module 02: Data &amp; APIs &bull; Lesson 0008</span></div>
+    </div>
+  </footer>
+
+  <script src="../assets/lesson-engine.js"></script>
+  <script>
+    const starterCode = `package cache
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+)
+
+var ErrMiss = errors.New("cache miss")
+
+type Cache interface {
+	Get(ctx context.Context, key string) (string, error) // ErrMiss, or a connection error
+	Set(ctx context.Context, key, value string, ttl time.Duration) error
+}
+
+// call is one load in progress. done is closed when val and err are ready to read.
+type call struct {
+	done chan struct{}
+	val  string
+	err  error
+}
+
+type Loader struct {
+	Cache Cache
+	Load  func(ctx context.Context, key string) (string, error)
+	TTL   time.Duration
+
+	mu    sync.Mutex
+	calls map[string]*call
+}
+
+// Jitter returns ttl changed by -10% to +10%. r is a random number from 0 up to 1.
+func Jitter(ttl time.Duration, r float64) time.Duration {
+	// TODO: r=0 gives 90% of ttl, r=0.5 gives ttl, and r near 1 gives almost 110%.
+	return ttl
+}
+
+// Get returns the cached value or loads it. Concurrent misses for one key share one Load.
+func (l *Loader) Get(ctx context.Context, key string) (string, error) {
+	// TODO:
+	// 1. Return a cache hit. Treat ANY cache error as a miss.
+	// 2. Under l.mu: if l.calls[key] exists, unlock and wait for its done channel.
+	// 3. Otherwise register a new call, unlock, Load, and Set on success.
+	// 4. Remove the call from the map, then close done.
+	return l.Load(ctx, key)
+}
+`;
+
+    const hints = [
+      "float64(ttl) * (0.9 + 0.2*r), converted back with time.Duration(...).",
+      "Hold l.mu only while you touch the map, never while loading. Otherwise different keys wait for each other.",
+      "Waiters should select on c.done and ctx.Done(), so a caller with a deadline can leave.",
+      "Write c.val and c.err before close(c.done). The close is what makes them safe to read. rand.Float64 comes from math/rand/v2."
+];
+
+    async function runTests(code, stripped) {
+      const checks = [
+        ["Jitter uses r", /func Jitter[\s\S]*?\*\s*r|r\s*\*/],
+        ["Lock around the calls map", /(?=[\s\S]*l\.mu\.Lock\s*\()(?=[\s\S]*l\.calls\[key\]\s*=)/],
+        ["Waiters select on done and ctx", /(?=[\s\S]*<-\s*\w+\.done)(?=[\s\S]*ctx\.Done\s*\()/],
+        ["Cleans up and closes done", /(?=[\s\S]*delete\s*\(\s*l\.calls)(?=[\s\S]*close\s*\(\s*\w+\.done)/]
+      ];
+      const results = checks.map(([name, re]) => [name, re.test(stripped)]);
+      const passed = results.every(([, ok]) => ok);
+      return {
+        passed,
+        output: "Static Pre-Check Findings:\n" + results.map(([name, ok]) => `- ${name}: ${ok ? "OK" : "MISSING"}`).join("\n"),
+        message: passed ? "Static pre-check passed. Now run the real tests in labs/." : "Finish the items marked MISSING, then check again."
+      };
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+      new LessonEngine({
+        lessonId: "0008",
+        defaultCode: starterCode,
+        hints: hints,
+        labCommand: "cd labs && go test -v -race ./m02_03_cache_aside",
+        testSuite: runTests
+      });
+    });
+  </script>
+</body>
+</html>

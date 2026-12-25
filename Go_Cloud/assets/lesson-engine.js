@@ -1,7 +1,7 @@
 /**
  * Reusable Lesson Engine for Go Cloud Engineering Course (2027 Edition)
  * Handles themes, interactive code pre-checks, progressive hints,
- * solution toggles, balanced A/B/C/D quizzes with rationales, and progress tracking.
+ * solution toggles, balanced A/B/C/D quizzes with rationales, progress tracking and spaced review.
  */
 
 class LessonEngine {
@@ -22,7 +22,8 @@ class LessonEngine {
     this.initHints();
     this.initSolution();
     this.initQuizzes();
-    this.loadProgress();
+    this.initLabCheck();
+    this.renderStatus();
   }
 
   /**
@@ -31,11 +32,11 @@ class LessonEngine {
    */
   static stripComments(code) {
     if (!code) return "";
-    return code
-      .replace(/`[\s\S]*?`/g, (m) => m)
-      .replace(/"(?:\\.|[^"\\])*"/g, (m) => m)
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/\/\/[^\n]*/g, "");
+    // One pass: a literal is matched before any "//" inside it can look like a comment.
+    return code.replace(
+      /(`[^`]*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])+')|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,
+      (match, literal) => literal || ""
+    );
   }
 
   // --- Theme Management ---
@@ -164,9 +165,7 @@ class LessonEngine {
 
     this.outputTerminal.innerHTML = html;
 
-    if (isPass && this.trackProgress) {
-      this.markLessonComplete();
-    }
+    if (isPass) this.recordStep("precheck");
   }
 
   hideTerminal() {
@@ -227,6 +226,9 @@ class LessonEngine {
   // --- Multiple-Choice Quizzes with Comprehensive Rationales ---
   initQuizzes() {
     const quizCards = document.querySelectorAll(".quiz-card");
+    this.quizTotal = quizCards.length;
+    this.quizFirstTry = {}; // card id -> was the first answer on this visit correct?
+    this.quizSolved = new Set();
     quizCards.forEach((card) => {
       const options = card.querySelectorAll(".quiz-option");
       const feedback = card.querySelector(".quiz-feedback");
@@ -242,11 +244,24 @@ class LessonEngine {
           opt.insertBefore(badge, opt.firstChild);
         }
 
+        opt.setAttribute("role", "button");
+        opt.setAttribute("aria-pressed", "false");
+        opt.tabIndex = 0;
         opt.addEventListener("click", () => {
-          options.forEach((o) => o.classList.remove("selected"));
+          options.forEach((o) => {
+            o.classList.remove("selected");
+            o.setAttribute("aria-pressed", "false");
+          });
           opt.classList.add("selected");
+          opt.setAttribute("aria-pressed", "true");
           selectedOption = opt;
           if (submitBtn) submitBtn.disabled = false;
+        });
+        opt.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            opt.click();
+          }
         });
       });
 
@@ -294,36 +309,81 @@ class LessonEngine {
   }
 
   recordQuizResult(quizId, isCorrect) {
-    const storageKey = `gocloud_quiz_${this.lessonId}_${quizId}`;
-    localStorage.setItem(storageKey, isCorrect ? "passed" : "attempted");
+    if (!(quizId in this.quizFirstTry)) this.quizFirstTry[quizId] = isCorrect;
+    if (isCorrect) this.quizSolved.add(quizId);
+    if (this.quizSolved.size < this.quizTotal) return;
+
+    // Every quiz on the page is solved. Only first answers count as recall.
+    const recalled = Object.values(this.quizFirstTry).every(Boolean);
+    const entry = LessonEngine.readProgress()[this.lessonId];
+    const due = LessonEngine.isReviewDue(entry);
+    // Re-answering a finished lesson before it is due is not spaced practice, so it is not recorded.
+    if (due || !LessonEngine.isComplete(entry)) {
+      this.recordStep("quiz", (e) => {
+        if (due) e.reviews = recalled ? (e.reviews || 0) + 1 : 0;
+        e.shaky = !recalled;
+        e.lastReview = new Date().toISOString();
+      });
+    }
+    this.quizFirstTry = {};
+    this.quizSolved = new Set();
   }
 
-  markLessonComplete() {
+  // --- Lab confirmation: the browser cannot run Go, so the learner reports the result ---
+  initLabCheck() {
+    const box = document.querySelector(".lab-cli-box");
+    if (!box || !this.trackProgress) return;
+    const label = document.createElement("label");
+    label.className = "lab-confirm";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = Boolean((LessonEngine.readProgress()[this.lessonId] || {}).lab);
+    input.addEventListener("change", () => this.recordStep("lab", null, input.checked));
+    label.append(input, " I ran this command and every test passed");
+    box.appendChild(label);
+  }
+
+  // --- Progress: a lesson is complete after quizzes + real lab (the pre-check is only a hint) ---
+  static readProgress() {
+    try {
+      return JSON.parse(localStorage.getItem("gocloud_progress") || "{}");
+    } catch (e) {
+      return {};
+    }
+  }
+
+  static isComplete(entry) {
+    return Boolean(entry && entry.quiz && entry.lab);
+  }
+
+  // Spaced review: 3, 10, then 30 days after the last successful recall (1 day if a quiz was missed).
+  static isReviewDue(entry, now = Date.now()) {
+    if (!LessonEngine.isComplete(entry) || !entry.lastReview) return false;
+    const days = entry.shaky ? 1 : [3, 10, 30][Math.min(entry.reviews || 0, 2)];
+    return now - Date.parse(entry.lastReview) >= days * 86400000;
+  }
+
+  recordStep(step, update = null, value = true) {
     if (!this.trackProgress) return;
-    const progress = JSON.parse(localStorage.getItem("gocloud_progress") || "{}");
-    progress[this.lessonId] = {
-      completed: true,
-      timestamp: new Date().toISOString()
-    };
+    const progress = LessonEngine.readProgress();
+    const entry = progress[this.lessonId] || {};
+    entry[step] = value;
+    if (update) update(entry);
+    progress[this.lessonId] = entry;
     localStorage.setItem("gocloud_progress", JSON.stringify(progress));
-
-    const checkmark = document.getElementById("lessonStatusIndicator");
-    if (checkmark) {
-      checkmark.innerHTML = "✅ Pre-Check Passed";
-      checkmark.className = "badge-pill badge-bench";
-    }
+    this.renderStatus();
   }
 
-  loadProgress() {
-    if (!this.trackProgress) return;
-    const progress = JSON.parse(localStorage.getItem("gocloud_progress") || "{}");
-    if (progress[this.lessonId] && progress[this.lessonId].completed) {
-      const checkmark = document.getElementById("lessonStatusIndicator");
-      if (checkmark) {
-        checkmark.innerHTML = "✅ Pre-Check Passed";
-        checkmark.className = "badge-pill badge-bench";
-      }
-    }
+  renderStatus() {
+    const badge = document.getElementById("lessonStatusIndicator");
+    if (!badge || !this.trackProgress) return;
+    const entry = LessonEngine.readProgress()[this.lessonId] || {};
+    const mark = (done, name) => `${done ? "✅" : "⬜"} ${name}`;
+    badge.className = LessonEngine.isComplete(entry) ? "badge-pill badge-bench" : "badge-pill";
+    badge.textContent = [
+      mark(entry.quiz, "Quizzes"),
+      mark(entry.lab, "Lab")
+    ].join("  ");
   }
 
   escapeHtml(str) {

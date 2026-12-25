@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,7 @@ var (
 	ErrInsufficientFunds     = errors.New("source account has insufficient balance")
 	ErrInvalidEntryAmount    = errors.New("entry amount must be greater than zero")
 	ErrEmptyTransaction      = errors.New("transaction must contain at least two entries")
+	ErrAmountOverflow        = errors.New("entry amounts overflow int64")
 	ErrAccountFrozen         = errors.New("account is frozen or suspended")
 )
 
@@ -64,7 +66,7 @@ type LedgerEngine struct {
 	txCounter      atomic.Uint64
 }
 
-// NewLedgerEngine initializes a high-performance ledger engine.
+// NewLedgerEngine initializes an empty in-memory ledger engine.
 func NewLedgerEngine() *LedgerEngine {
 	return &LedgerEngine{
 		accounts:       make(map[int64]*Account, 1024),
@@ -87,7 +89,12 @@ func ValidateDoubleEntry(entries []LedgerEntry) error {
 		if entry.Type != Debit && entry.Type != Credit {
 			return fmt.Errorf("invalid entry type %d", entry.Type)
 		}
-		netSum += entry.Amount * int64(entry.Type)
+		// Without this check, credits that wrap around int64 sum to zero and create money.
+		delta := entry.Amount * int64(entry.Type)
+		if (delta > 0 && netSum > math.MaxInt64-delta) || (delta < 0 && netSum < math.MinInt64-delta) {
+			return ErrAmountOverflow
+		}
+		netSum += delta
 	}
 	if netSum != 0 {
 		return fmt.Errorf("%w: net delta is %d", ErrUnbalancedTransaction, netSum)
@@ -144,6 +151,9 @@ func (le *LedgerEngine) ExecuteTransaction(tx Transaction) error {
 		bal, seen := projected[entry.AccountID]
 		if !seen {
 			bal = acc.Balance
+		}
+		if entry.Type == Credit && bal > math.MaxInt64-entry.Amount {
+			return ErrAmountOverflow
 		}
 		bal += entry.Amount * int64(entry.Type)
 		if bal < 0 {

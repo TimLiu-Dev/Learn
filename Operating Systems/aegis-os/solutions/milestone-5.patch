@@ -1,0 +1,431 @@
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+new file mode 100644
+index 0000000..fc4ed29
+--- /dev/null
++++ b/.github/workflows/test.yml
+@@ -0,0 +1,11 @@
++name: test
++on: [push, pull_request]
++
++jobs:
++  test:
++    runs-on: ubuntu-24.04
++    steps:
++      - uses: actions/checkout@v4
++      - run: sudo apt-get update && sudo apt-get install -y clang lld make qemu-system-arm
++      - run: make test-host
++      - run: for m in M1 M2 M3 M4 M5; do make test-qemu MARKER=${m}_PASS || exit 1; done
+diff --git a/Makefile b/Makefile
+index 593c060..30744f5 100644
+--- a/Makefile
++++ b/Makefile
+@@ -13,7 +13,7 @@ QEMU_FLAGS  = -M virt,gic-version=3 -cpu cortex-a72 -nographic -m 256M
+ QEMU_FLAGS += -global virtio-mmio.force-legacy=false
+ QEMU_FLAGS += -drive if=none,file=build/disk.img,format=raw,readonly=on,id=d0 -device virtio-blk-device,drive=d0
+ 
+-USER_PROGS = init hello
++USER_PROGS = init hello sandbox crash bench
+ 
+ HOST_TEST_SRCS = \
+ 	kernel/uart.c \
+@@ -47,6 +47,7 @@ ARM_OBJS = \
+ 	build/blk.o \
+ 	build/elf.o \
+ 	build/exec.o \
++	build/bench.o \
+ 	build/main.o
+ 
+ .PHONY: all test-host check-arm64 build-arm64 disk run debug test-qemu clean
+@@ -82,6 +83,7 @@ check-arm64: build
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/blk.c -o build/blk.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/elf.c -o build/elf.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/exec.c -o build/exec.o
++	$(ARM_CC) $(ARM_CFLAGS) -c kernel/bench.c -o build/bench.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/main.c -o build/main.o
+ 	$(ARM_CC) -c user/start.S -o build/user_start.o
+ 	for p in $(USER_PROGS); do $(ARM_CC) $(ARM_CFLAGS) -c user/$$p.c -o build/user_$$p.o || exit 1; done
+diff --git a/include/aegis/kernel.h b/include/aegis/kernel.h
+index 919ce11..50f2358 100644
+--- a/include/aegis/kernel.h
++++ b/include/aegis/kernel.h
+@@ -19,6 +19,7 @@ void uart_put_hex(uint64_t val);
+ #define SYS_IPC_RECV    201
+ #define SYS_IO_RING_SUB 202
+ #define SYS_COW_COUNT   203
++#define SYS_SANDBOX     204
+ #define SYS_FORK        220
+ #define AEGIS_MAX_SYSCALLS 256
+ 
+@@ -165,6 +166,11 @@ void gic_enable_shared(uint32_t intid);
+ int  elf_parse(const uint8_t *file, size_t size, struct vm_region *regions, int max, uint64_t *entry);
+ int  proc_spawn(const char *name); /* returns the pid */
+ 
++/* ---------------- Sandbox & Measurements (Milestone 5) ---------------- */
++const struct aegis_task_seccomp *proc_seccomp(void);
++int  proc_sandbox(uint64_t user_mask);
++bool bench_kernel(void);
++
+ /* ---------------- Futex ---------------- */
+ #define FUTEX_WAIT 0
+ #define FUTEX_WAKE 1
+diff --git a/include/aegis/stats.h b/include/aegis/stats.h
+new file mode 100644
+index 0000000..5549f28
+--- /dev/null
++++ b/include/aegis/stats.h
+@@ -0,0 +1,51 @@
++#ifndef AEGIS_STATS_H
++#define AEGIS_STATS_H
++
++#include "aegis/types.h"
++
++/* Used by the kernel and by user programs. The counter does not depend on the
++ * CPU clock. In QEMU one tick is usually 16 ns, so time many calls at once. */
++#define STATS_SAMPLES 1000U
++
++static inline uint64_t stats_now(void) {
++  uint64_t t = 0;
++  __asm__ volatile("isb\n mrs %0, cntvct_el0" : "=r"(t));
++  return t;
++}
++
++static inline char *stats_text(char *out, const char *s) {
++  while (*s) *out++ = *s++;
++  return out;
++}
++
++static inline char *stats_number(char *out, uint64_t v) {
++  char digits[20];
++  int n = 0;
++  do { digits[n++] = (char)('0' + v % 10U); v /= 10U; } while (v > 0);
++  while (n > 0) *out++ = digits[--n];
++  return out;
++}
++
++/* Sorts the samples and writes "[BENCH] name: p50=... ns p99=... ns".
++ * An average would hide the slow cases, and those are the interesting ones. */
++static inline size_t stats_line(char *out, const char *name, uint32_t *ticks, uint32_t calls_per_sample) {
++  for (uint32_t i = 1; i < STATS_SAMPLES; i++) {
++    uint32_t v = ticks[i], j = i;
++    for (; j > 0 && ticks[j - 1U] > v; j--) ticks[j] = ticks[j - 1U];
++    ticks[j] = v;
++  }
++  uint64_t freq = 0;
++  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
++  uint64_t p50 = ticks[STATS_SAMPLES / 2U] * 1000000000ULL / freq / calls_per_sample;
++  uint64_t p99 = ticks[STATS_SAMPLES * 99U / 100U] * 1000000000ULL / freq / calls_per_sample;
++
++  char *p = stats_text(out, "[BENCH] ");
++  p = stats_text(p, name);
++  p = stats_number(stats_text(p, ": p50="), p50);
++  p = stats_number(stats_text(p, " ns p99="), p99);
++  p = stats_text(p, " ns\n");
++  *p = '\0';
++  return (size_t)(p - out);
++}
++
++#endif /* AEGIS_STATS_H */
+diff --git a/kernel/bench.c b/kernel/bench.c
+new file mode 100644
+index 0000000..5d10425
+--- /dev/null
++++ b/kernel/bench.c
+@@ -0,0 +1,65 @@
++#include "aegis/kernel.h"
++#include "aegis/stats.h"
++
++static uint32_t g_ticks[STATS_SAMPLES];
++
++static void report(const char *name) {
++  char line[96];
++  stats_line(line, name, g_ticks, 1);
++  uart_puts(line);
++}
++
++/* ---------------- Two context switches: there and back ---------------- */
++static volatile uint32_t g_turn; /* 0: the measuring task, 1: the partner */
++
++static void hand_over(uint32_t me) {
++  g_turn = 1U - me;
++  task_futex_wake(&g_turn, 1);
++  while (g_turn != me) task_futex_wait(&g_turn, 1U - me);
++}
++
++static void partner(void) {
++  while (g_turn != 1U) task_futex_wait(&g_turn, 0);
++  for (uint32_t i = 0; i + 1U < STATS_SAMPLES; i++) hand_over(1);
++  g_turn = 0;
++  task_futex_wake(&g_turn, 1);
++}
++
++/* ---------------- 64 bytes to a server, and an answer ---------------- */
++static struct ipc_port g_client, g_server;
++
++static void server(void) {
++  for (uint32_t i = 0; i < STATS_SAMPLES; i++) {
++    struct binder_tx tx;
++    const uint8_t *msg = ipc_recv(&g_server, &tx);
++    ipc_send(&g_server, &g_client, tx.code, msg, tx.data_len);
++    ipc_free(&g_server, &tx);
++  }
++}
++
++bool bench_kernel(void) {
++  g_turn = 0;
++  if (task_create(6, 1024, partner) < 0) return false;
++  for (uint32_t i = 0; i < STATS_SAMPLES; i++) {
++    uint64_t t = stats_now();
++    hand_over(0);
++    g_ticks[i] = (uint32_t)(stats_now() - t);
++  }
++  report("switch, 2 times");
++
++  static uint8_t msg[64];
++  ipc_port_init(&g_client, 7);
++  ipc_port_init(&g_server, 8);
++  if (task_create(8, 1024, server) < 0) return false;
++  for (uint32_t i = 0; i < STATS_SAMPLES; i++) {
++    struct binder_tx tx;
++    uint64_t t = stats_now();
++    ipc_send(&g_client, &g_server, i, msg, sizeof(msg));
++    ipc_recv(&g_client, &tx);
++    g_ticks[i] = (uint32_t)(stats_now() - t);
++    ipc_free(&g_client, &tx);
++    if (tx.code != i || tx.data_len != sizeof(msg)) return false;
++  }
++  report("IPC round trip");
++  return true;
++}
+diff --git a/kernel/main.c b/kernel/main.c
+index f0358e4..54b2e1d 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -37,6 +37,11 @@ static int64_t sys_cow_count_impl(uint64_t a0, uint64_t a1, uint64_t a2) {
+   return (int64_t)proc_cow_copies();
+ }
+ 
++static int64_t sys_sandbox_impl(uint64_t mask, uint64_t a1, uint64_t a2) {
++  (void)a1; (void)a2;
++  return proc_sandbox(mask);
++}
++
+ /* Starts a program and waits for it. Returns its exit code or a negative errno. */
+ static int run(const char *name) {
+   int code = 0;
+@@ -56,7 +61,7 @@ static bool check(const char *what, int got, int expected) {
+   return false;
+ }
+ 
+-/* ---------------- Milestones 3 and 4: user programs ---------------- */
++/* ---------------- Milestones 3 to 5: user programs ---------------- */
+ static void programs_task(void) {
+   int used = (int)frames_used();
+   if (!check("blk_init", blk_init(), 0)) return;
+@@ -68,6 +73,13 @@ static void programs_task(void) {
+   if (!check("missing.elf", run("missing.elf"), -ENOENT)) return;
+   if (!check("frames after errors", (int)frames_used(), used)) return;
+   uart_puts("M4_PASS\n");
++
++  if (!check("sandbox.elf", run("sandbox.elf"), 0)) return;
++  if (!check("crash.elf", run("crash.elf"), -EFAULT)) return;
++  if (!check("bench.elf", run("bench.elf"), 0)) return; /* the kernel lives after the crash */
++  if (!check("bench_kernel", bench_kernel(), true)) return;
++  if (!check("frames at the end", (int)frames_used(), used)) return;
++  uart_puts("M5_PASS\n");
+ }
+ 
+ /* ---------------- Milestone 2: 100,000 messages ---------------- */
+@@ -153,6 +165,7 @@ void kmain(void) {
+   trap_register_syscall(SYS_WAIT, sys_wait_impl);
+   trap_register_syscall(SYS_FORK, sys_fork_impl);
+   trap_register_syscall(SYS_COW_COUNT, sys_cow_count_impl);
++  trap_register_syscall(SYS_SANDBOX, sys_sandbox_impl);
+ 
+   struct buddy_alloc buddy;
+   buddy_init(&buddy);
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 4bbcf19..05ea04b 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -5,6 +5,7 @@ struct proc {
+   struct vm_region regions[PROC_MAX_REGIONS];
+   uint32_t pid;
+   uint32_t cow_copies;
++  struct aegis_task_seccomp seccomp;
+   int exit_code;
+   volatile uint32_t done; /* futex word: 1 after exit */
+ };
+@@ -17,19 +18,21 @@ static struct proc *current(void) { return &g_proc[task_current()]; }
+ uint64_t *proc_table(int slot) { return g_proc[slot].l1; }
+ uint32_t proc_pid(void) { return current()->pid; }
+ uint32_t proc_cow_copies(void) { return current()->cow_copies; }
++const struct aegis_task_seccomp *proc_seccomp(void) { return &current()->seccomp; }
+ 
+-static int start(uint64_t *l1, const struct vm_region *regions, const struct pt_regs *regs) {
++static int start(uint64_t *l1, const struct vm_region *regions, const struct pt_regs *regs,
++                 struct aegis_task_seccomp seccomp) {
+   int slot = task_create_user(g_next_pid, regs);
+   if (slot < 0) return slot;
+   struct proc *p = &g_proc[slot];
+-  *p = (struct proc){ .l1 = l1, .pid = g_next_pid++ };
++  *p = (struct proc){ .l1 = l1, .pid = g_next_pid++, .seccomp = seccomp };
+   for (int i = 0; i < PROC_MAX_REGIONS; i++) p->regions[i] = regions[i];
+   return (int)p->pid;
+ }
+ 
+ int proc_create(uint64_t *l1, const struct vm_region *regions, uint64_t entry, uint64_t sp) {
+   struct pt_regs regs = { .elr = entry, .sp_el0 = sp }; /* spsr 0: EL0, IRQs on */
+-  return start(l1, regions, &regs);
++  return start(l1, regions, &regs, (struct aegis_task_seccomp){ .enforce = false });
+ }
+ 
+ static bool load_page(uint64_t *l1, const struct vm_region *r, uint64_t page) {
+@@ -65,7 +68,8 @@ int proc_fork(void) {
+   struct pt_regs regs = *task_user_regs();
+   regs.regs[0] = 0; /* fork() returns 0 in the child */
+   int r = mmu_fork(parent->l1, l1);
+-  if (r == 0) r = start(l1, parent->regions, &regs);
++  /* The child gets the same sandbox. Otherwise fork() would be the way out. */
++  if (r == 0) r = start(l1, parent->regions, &regs, parent->seccomp);
+   if (r < 0) mmu_free(l1);
+   return r;
+ }
+@@ -102,6 +106,18 @@ int proc_wait(uint32_t pid, int *code) {
+   return r;
+ }
+ 
++/* Reads a new allowlist of 256 bits. A sandbox can become smaller, never larger. */
++int proc_sandbox(uint64_t user_mask) {
++  uint64_t mask[4];
++  if (proc_copy_from_user(mask, user_mask, sizeof(mask)) != 0) return -EFAULT;
++  struct aegis_task_seccomp *sc = &current()->seccomp;
++  for (int i = 0; i < 4; i++) {
++    sc->allow_mask[i] = sc->enforce ? sc->allow_mask[i] & mask[i] : mask[i];
++  }
++  sc->enforce = true;
++  return 0;
++}
++
+ /* Returns true if the instruction can run again. */
+ bool proc_fault(uint64_t far, bool write) {
+   struct proc *p = current();
+diff --git a/kernel/timer.c b/kernel/timer.c
+index 6f03157..40a8d62 100644
+--- a/kernel/timer.c
++++ b/kernel/timer.c
+@@ -41,7 +41,10 @@ void timer_init(void) {
+   __asm__ volatile("msr icc_pmr_el1, %0" : : "r"(0xFFULL));
+   __asm__ volatile("msr icc_igrpen1_el1, %0\n isb" : : "r"(1ULL));
+ 
+-  /* 5. Start the timer: ENABLE = 1, IMASK = 0 */
++  /* 5. User programs may read the counter CNTVCT_EL0, to measure time */
++  __asm__ volatile("msr cntkctl_el1, %0" : : "r"(2ULL));
++
++  /* 6. Start the timer: ENABLE = 1, IMASK = 0 */
+   timer_arm();
+   __asm__ volatile("msr cntp_ctl_el0, %0\n isb" : : "r"(1ULL));
+ }
+diff --git a/kernel/trap.c b/kernel/trap.c
+index bf3d0ff..f1ac317 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -110,7 +110,7 @@ void el0_sync_handler(struct pt_regs *regs) {
+     return;
+   }
+   if (ec == 0x15U) { /* SVC from AArch64 EL0 */
+-    regs->regs[0] = (uint64_t)dispatch_syscall(NULL, regs->regs[8],
++    regs->regs[0] = (uint64_t)dispatch_syscall(proc_seccomp(), regs->regs[8],
+                                                regs->regs[0], regs->regs[1], regs->regs[2]);
+   } else {
+     /* A bug in the program ends the program, not the kernel */
+diff --git a/user/bench.c b/user/bench.c
+new file mode 100644
+index 0000000..2021538
+--- /dev/null
++++ b/user/bench.c
+@@ -0,0 +1,17 @@
++#include "libaegis.h"
++#include "aegis/stats.h"
++
++#define CALLS 32U
++
++static uint32_t ticks[STATS_SAMPLES];
++
++int main(void) {
++  for (uint32_t i = 0; i < STATS_SAMPLES; i++) {
++    uint64_t t = stats_now();
++    for (uint32_t j = 0; j < CALLS; j++) sys_getpid();
++    ticks[i] = (uint32_t)(stats_now() - t);
++  }
++  char line[96];
++  size_t len = stats_line(line, "empty syscall", ticks, CALLS);
++  return sys_write(1, line, len) == (long)len ? 0 : 1;
++}
+diff --git a/user/crash.c b/user/crash.c
+new file mode 100644
+index 0000000..73df7f4
+--- /dev/null
++++ b/user/crash.c
+@@ -0,0 +1,8 @@
++#include "libaegis.h"
++
++/* Writes to address 0. Only this program may die. */
++int main(void) {
++  volatile int *volatile nowhere = NULL;
++  *nowhere = 1;
++  return 0;
++}
+diff --git a/user/libaegis.h b/user/libaegis.h
+index 40e611a..7a14ba1 100644
+--- a/user/libaegis.h
++++ b/user/libaegis.h
+@@ -34,6 +34,11 @@ static inline long sys_cow_count(void) {
+   return aegis_syscall3(203, 0, 0, 0);
+ }
+ 
++/* 256 bits, bit n allows system call n */
++static inline long sys_sandbox(const uint64_t mask[4]) {
++  return aegis_syscall3(204, (long)mask, 0, 0);
++}
++
+ static inline void sys_exit(int code) {
+   aegis_syscall3(93, code, 0, 0);
+   for (;;) {}
+diff --git a/user/sandbox.c b/user/sandbox.c
+new file mode 100644
+index 0000000..716d958
+--- /dev/null
++++ b/user/sandbox.c
+@@ -0,0 +1,23 @@
++#include "libaegis.h"
++
++static void allow(uint64_t mask[4], uint32_t nr) { mask[nr / 64U] |= 1ULL << (nr % 64U); }
++
++int main(void) {
++  static const char text[] = "[sandbox] write still works\n";
++  if (sys_getpid() <= 0) return 1;
++
++  uint64_t mask[4] = { 0, 0, 0, 0 };
++  allow(mask, 64);  /* write */
++  allow(mask, 93);  /* exit */
++  allow(mask, 204); /* sandbox */
++  if (sys_sandbox(mask) != 0) return 2;
++
++  if (sys_getpid() != -1) return 3; /* -EPERM */
++  if (sys_fork() != -1) return 4;
++  if (sys_write(1, text, sizeof(text) - 1U) != (long)sizeof(text) - 1) return 5;
++
++  for (int i = 0; i < 4; i++) mask[i] = ~0ULL;
++  if (sys_sandbox(mask) != 0) return 6; /* a second call may only take rights away */
++  if (sys_getpid() != -1) return 7;
++  return 0;
++}
+diff --git a/user/start.S b/user/start.S
+index a9814fa..014fdb4 100644
+--- a/user/start.S
++++ b/user/start.S
+@@ -7,3 +7,4 @@ _start:
+   bl main
+   mov x8, #93 /* SYS_EXIT, the code is already in x0 */
+   svc #0
++  brk #0 /* the sandbox refused exit: this ends the program too */

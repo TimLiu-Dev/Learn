@@ -1,0 +1,1 @@
+The list screen shows an empty last page when the number of items is a multiple of the page size, and the item that starts each page is shown twice. Pages count from 1. An empty list has exactly one empty page. A page number outside the range raises ValueError.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,8 +56,10 @@ type OutboxProcessor struct {
 	batchSize  int
 	pollTicker time.Duration
 	baseDelay  time.Duration
+	batchMu    sync.Mutex // one batch at a time, so candidate indexes stay valid
+	mu         sync.Mutex // guards events and nextID
 	events     []OutboxRecord
-	mu         sync.Mutex
+	nextID     int64
 	published  atomic.Uint64
 	failed     atomic.Uint64
 }
@@ -78,15 +81,18 @@ func NewOutboxProcessor(publisher EventPublisher, batchSize int, pollInterval ti
 	}
 }
 
-// Enqueue simulates a database transaction writing an outbox record inside the same TX.
+// Enqueue appends an event to an in-memory slice. It STANDS IN for an INSERT INTO
+// outbox_events that must share one database transaction with the ledger update.
+// Until Milestone 2 makes that real, a crash between the two loses the event.
 func (op *OutboxProcessor) Enqueue(aggregateID, eventType string, payload []byte) {
 	op.mu.Lock()
 	defer op.mu.Unlock()
 
 	now := time.Now()
 	payloadCopy := append([]byte(nil), payload...)
+	op.nextID++
 	op.events = append(op.events, OutboxRecord{
-		ID:          int64(len(op.events) + 1),
+		ID:          op.nextID,
 		AggregateID: aggregateID,
 		EventType:   eventType,
 		Payload:     payloadCopy,
@@ -103,7 +109,12 @@ type batchCandidate struct {
 
 // ProcessBatch processes due pending events without holding the mutex during network I/O
 // and safely writes results back by index so concurrent Enqueue calls never race.
+// Published events are dropped afterwards so memory does not grow forever.
 func (op *OutboxProcessor) ProcessBatch(ctx context.Context) (int, error) {
+	op.batchMu.Lock()
+	defer op.batchMu.Unlock()
+	defer op.dropPublished()
+
 	now := time.Now()
 
 	op.mu.Lock()
@@ -156,6 +167,14 @@ func (op *OutboxProcessor) ProcessBatch(ctx context.Context) (int, error) {
 	}
 
 	return successCount, nil
+}
+
+func (op *OutboxProcessor) dropPublished() {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	op.events = slices.DeleteFunc(op.events, func(ev OutboxRecord) bool {
+		return ev.Status == StatusPublished
+	})
 }
 
 // Run polls and dispatches outbox batches until ctx is cancelled.

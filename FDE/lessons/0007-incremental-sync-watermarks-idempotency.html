@@ -3,24 +3,22 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Lesson 0007: Incremental Sync, Watermarks &amp; Idempotent Upserts</title>
+  <title>Incremental Sync, Watermarks &amp; Idempotent Upserts</title>
   <link rel="stylesheet" href="../assets/fde-course.css" />
 </head>
 <body>
   <nav class="course-topbar" aria-label="Course navigation">
     <div class="topbar-inner">
       <a class="topbar-brand" href="../master-plan.html">
-        <span class="topbar-badge">Lesson 0007 · Track 1</span>
-        <span>Senior FDE 2027 Curriculum</span>
+        <span class="topbar-badge">Step 9 of 45 · Stage 1</span>
+        <span>Forward Deployed Engineer</span>
       </a>
       <div class="topbar-links">
         <a href="../master-plan.html">Master Plan</a>
-        <a href="./0006-rate-limiters-backoff-saas-connectors.html">0006</a>
-        <a href="./0007-incremental-sync-watermarks-idempotency.html" class="active">0007</a>
         <a href="../reference/glossary.html">Glossary</a>
-        <a href="../reference/android-to-fde-bridge.html">Bridge</a>
+        <a href="../reference/android-to-fde-bridge.html">Android Bridge</a>
       </div>
-      <div class="topbar-progress" data-lesson-progress="0007">
+      <div class="topbar-progress" data-lesson-progress="0007" title="Completed labs and quizzes in lesson 0007">
         <span class="progress-dot"></span>
         <span class="progress-label">Labs 0/2 · Quiz 0/4</span>
       </div>
@@ -29,61 +27,127 @@
 
   <main class="page-shell">
     <header class="doc-header">
-      <p class="doc-eyebrow">Track 1 · Phase 2 · Unit 0007 · Pipeline Correctness</p>
+      <p class="doc-eyebrow">Stage 1 · Data that arrives broken · Lesson 0007</p>
       <h1>Incremental Sync, Watermarks &amp; Idempotent Upserts</h1>
       <p class="doc-subtitle">
-        Moving past brittle full-table nightly dumps: cursor checkpoints, late-arriving lookback windows, and
-        monotonic versioned upserts that survive out-of-order replays cleanly.
+        Copy only what changed since the last run, without losing rows that arrive late, and make it safe to load the same
+        row twice.
       </p>
       <div class="meta-strip">
-        <span class="meta-item"><strong>Estimated Time:</strong> 25 min</span>
+        <span class="meta-item"><strong>Estimated Time:</strong> 40 min, plus the exercise</span>
         <span class="meta-item"><strong>Prerequisites:</strong> <a href="./0005-defensive-ingestion-webhooks-dlq.html">0005</a>, <a href="./0006-rate-limiters-backoff-saas-connectors.html">0006</a></span>
-        <span class="meta-item"><strong>Tangible Win:</strong> Build a Lookback Watermark Planner &amp; Monotonic Upsert Store</span>
+        <span class="meta-item"><strong>Tangible Win:</strong> Plan a sync window that catches late rows, and write an upsert that ignores old ones</span>
       </div>
     </header>
 
     <section class="wide-block">
       <div class="tufte-grid">
         <div>
-          <h2 class="no-rule">1. Why Full Re-Syncs and Naive <code>&gt; watermark</code> Queries Fail</h2>
+          <h2 class="no-rule">1. Copy Only What Changed</h2>
           <p>
-            On Android <code>Room</code> caches, you often wipe-and-replace a small list of 50 items. In enterprise integrations
-            with 20 million rows, wiping and re-ingesting every night saturates API quotas and breaks real-time SLAs.
+            With <code>Room</code>, you can delete a list of 50 items and load it again. With 20 million customer rows, that takes
+            hours and uses up the API limit. So you load only rows that changed since the last run. This is an
+            <strong>incremental sync</strong>.
           </p>
-          <p>Yet naive incremental syncs introduce three silent data-loss bugs:</p>
+          <p>
+            To know where you stopped, you save the newest <code>updated_at</code> value you have loaded. This saved time
+            is the <strong>watermark</strong>. The next run asks for rows with a later <code>updated_at</code>. That simple
+            version can lose or damage data in three ways:
+          </p>
           <ol>
-            <li><strong>Boundary Tie Loss:</strong> If rows share the exact same millisecond <code>updated_at</code>, querying strictly <code>updated_at &gt; last_watermark</code> drops sibling rows on the next run; querying <code>>=</code> with a tiny <strong>lookback overlap window</strong> plus idempotent upserts catches them safely.</li>
-            <li><strong>Late-Commit / Clock Skew Gaps:</strong> Long-running DB transactions in customer ERPs commit row <code>T = 10:00:01</code> at <code>10:00:09</code> after your <code>10:00:05</code> poll already advanced the watermark! A lookback buffer (e.g., 5 min) closes the gap.</li>
-            <li><strong>Out-of-Order Overwrites:</strong> A delayed retry of <code>v2</code> arriving after <code>v3</code> will overwrite newer state unless your upsert enforces a monotonic guard (<code>WHERE excluded.updated_at &gt; target.updated_at</code>).</li>
+            <li><strong>Same timestamp.</strong> Two rows have <code>10:00:05</code>, but only one existed when you ran. If you ask for <code>&gt; 10:00:05</code> next time, you never see the other one.</li>
+            <li><strong>Late commit.</strong> A row gets its time when the customer's transaction <em>starts</em>, but you can see it only after the transaction <em>commits</em>. In PostgreSQL, <code>now()</code> returns the start time (<a href="https://www.postgresql.org/docs/current/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT" target="_blank" rel="noopener">PostgreSQL docs</a>).</li>
+            <li><strong>Wrong order.</strong> An old message is retried and arrives after a newer one. If you simply overwrite the row, "shipped" turns back into "paid".</li>
           </ol>
+          <p>
+            The fix has two parts that need each other. Read a little further back than the watermark (the
+            <strong>lookback</strong>). Then write in a way that ignores rows you already have.
+          </p>
         </div>
         <aside class="margin-note">
-          <strong>Golden Rule of Checkpoints:</strong><br />
-          Advance the saved watermark <em>only after</em> the batch transaction commits durably—never before writing!
+          <strong>When to Save the Watermark:</strong><br />
+          Only after the rows are committed in your own database. If you save it first and the write then fails, the next
+          run starts too late and skips those rows.
         </aside>
       </div>
     </section>
 
     <section class="prose-col">
-      <h2>2. Annotated Code: Postgres Monotonic Idempotent Upsert</h2>
+      <h2>2. Worked Example: The Row That Arrives Late</h2>
+      <p>The sync runs every five minutes. Orders A and B change at almost the same time:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Clock</th><th>What happens</th><th>Watermark</th></tr></thead>
+          <tbody>
+            <tr><td>10:00:01</td><td>The ERP starts a long transaction for order A. A gets <code>updated_at = 10:00:01</code>.</td><td>09:55:00</td></tr>
+            <tr><td>10:00:04</td><td>Order B changes and commits at once. <code>updated_at = 10:00:04</code>.</td><td>09:55:00</td></tr>
+            <tr><td>10:00:05</td><td>Your sync runs. It sees B. It cannot see A, which is not committed yet.</td><td><strong>10:00:04</strong></td></tr>
+            <tr><td>10:00:09</td><td>The transaction for A commits. Its time is still <code>10:00:01</code>.</td><td>10:00:04</td></tr>
+            <tr><td>10:05:05</td><td>Your sync runs again.</td><td>?</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ul>
+        <li><strong>Without lookback:</strong> it asks for <code>updated_at &gt; 10:00:04</code>. A has <code>10:00:01</code>, so A is never loaded. There is no error.</li>
+        <li><strong>With 60 seconds of lookback:</strong> it asks for <code>updated_at &gt;= 09:59:04</code>. It gets A, and also B for the second time.</li>
+      </ul>
+      <p>
+        Loading B twice must do no harm. That is the job of the <strong>upsert</strong>, which inserts a new row or updates
+        the existing one (Room has <code>@Upsert</code> for this). Here it also checks that the incoming row is newer:
+      </p>
       <div class="code-example">
         <div class="code-example-header">
           <div class="code-example-title">
-            <span class="lang-pill">SQL / Postgres</span>
-            <span>Out-of-Order Safe Idempotent Upsert</span>
+            <span class="lang-pill">SQL / PostgreSQL</span>
+            <span>Upsert That Ignores Older Rows</span>
           </div>
           <button type="button" class="copy-btn">Copy</button>
         </div>
-        <pre><code>INSERT INTO orders (tenant_id, order_id, status, amount, source_updated_at)
+        <pre><code>-- Needs a primary key or unique constraint on (tenant_id, order_id).
+-- EXCLUDED is the row you tried to insert.
+INSERT INTO orders (tenant_id, order_id, status, amount, source_updated_at)
 VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (tenant_id, order_id)
 DO UPDATE SET
   status = EXCLUDED.status,
   amount = EXCLUDED.amount,
   source_updated_at = EXCLUDED.source_updated_at
--- Monotonic guard: stale retries NEVER overwrite newer state!
 WHERE EXCLUDED.source_updated_at &gt; orders.source_updated_at;</code></pre>
       </div>
+      <p>
+        <strong>The same in Python.</strong> This is your first database code in the project. The library is
+        <a href="https://www.psycopg.org/psycopg3/docs/basic/params.html" target="_blank" rel="noopener">psycopg</a>. Its placeholder is <code>%s</code>, not <code>$1</code>. Never build SQL with an f-string.
+      </p>
+      <div class="code-example">
+        <div class="code-example-header">
+          <div class="code-example-title"><span class="lang-pill">Python / psycopg</span><span>How AegisOps Talks to PostgreSQL</span></div>
+          <button type="button" class="copy-btn">Copy</button>
+        </div>
+        <pre><code>with tenant_transaction(conn, tenant_id):      # commits at the end, rolls back when an exception leaves the block
+    row = conn.execute(
+        "SELECT status FROM orders WHERE order_id = %s",
+        (order_id,),                           # a tuple with one value needs this comma
+    ).fetchone()                               # a dict, or None. fetchall() gives a list of dicts
+
+    changed = conn.execute(
+        """INSERT INTO orders (...) VALUES (%s, %s, ...)
+           ON CONFLICT (tenant_id, order_id) DO UPDATE SET ...
+           WHERE EXCLUDED.source_updated_at &gt; orders.source_updated_at
+           RETURNING order_id""",
+        values,
+    ).fetchone()                               # None means: we already had a newer version</code></pre>
+      </div>
+      <p>
+        Two more pieces of SQL for the project: <code>RETURNING</code> gives back the rows that were really written. <code>SELECT ... FOR UPDATE SKIP LOCKED</code> locks the rows that you read, and skips the
+        rows that another worker has already locked (<a href="https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE" target="_blank" rel="noopener">PostgreSQL docs</a>). So two workers never replay the same quarantined record.
+        And <code>INSERT INTO t (a) SELECT %s WHERE NOT EXISTS (SELECT 1 FROM t WHERE a = %s)</code> inserts a row only if an equal one is not there yet.
+      </p>
+      <p>Three limits to discuss with the customer's data owner:</p>
+      <ul>
+        <li><strong>Length of the lookback.</strong> It must be longer than their longest transaction. Ask, and add a margin.</li>
+        <li><strong>Two changes with the same timestamp.</strong> The rule above keeps the first and ignores the second. If the source has a version number, compare that instead.</li>
+        <li><strong>Deleted rows.</strong> They have no new <code>updated_at</code>, so this sync never sees them. Compare the full list of IDs from time to time, or ask for a "deleted" flag.</li>
+      </ul>
     </section>
 
     <section class="wide-block" id="practice">
@@ -93,7 +157,7 @@ WHERE EXCLUDED.source_updated_at &gt; orders.source_updated_at;</code></pre>
     </section>
 
     <section class="prose-col" id="quizzes">
-      <h2>4. Diagnostic Multiple-Choice Quizzes</h2>
+      <h2>4. Check Your Understanding</h2>
       <div class="quiz-suite" data-quiz-id="quiz-0007"></div>
     </section>
 
@@ -102,24 +166,27 @@ WHERE EXCLUDED.source_updated_at &gt; orders.source_updated_at;</code></pre>
       <div class="callout">
         <div class="callout-title">Recommended Primary Source</div>
         <p>
-          Review PostgreSQL's <code>INSERT ... ON CONFLICT DO UPDATE</code> semantics and CDC/watermark checkpoint patterns
-          featured in <a href="https://github.com/global-fde/awesome-fde-resources" target="_blank" rel="noopener"><strong>awesome-fde-resources</strong></a>.
+          Read the "ON CONFLICT Clause" part of
+          <a href="https://www.postgresql.org/docs/current/sql-insert.html#SQL-ON-CONFLICT" target="_blank" rel="noopener"><strong>PostgreSQL: INSERT</strong></a>.
+          Then see how a real sync product offers the same settings, including the lookback window:
+          <a href="https://docs.airbyte.com/platform/connector-development/connector-builder-ui/incremental-sync" target="_blank" rel="noopener"><strong>Airbyte: Incremental sync</strong></a>.
         </p>
       </div>
       <div class="teacher-prompt-box">
         <h3>Ask Your AI Teacher</h3>
         <p>
-          Want to explore how keyset cursor pagination <code>WHERE (updated_at, id) &gt; ($1, $2)</code> beats <code>OFFSET</code> pagination on multi-million-row tables? Ask me!
+          Ask in chat to test you: "Give me a timeline with one late row and one repeated row. I will say what each run loads."
         </p>
       </div>
       <div class="nav-footer-links">
-        <a href="./0006-rate-limiters-backoff-saas-connectors.html">&larr; Unit 0006: Rate Limiters, Backoff &amp; Legacy Saa...</a>
+        <a href="./0006-rate-limiters-backoff-saas-connectors.html">&larr; Rate Limiters, Backoff &amp; Legacy SaaS Connectors</a>
         <a href="../master-plan.html">Master Plan</a>
-        <a href="./0008-production-sql-debugging-window-audits.html">Unit 0008: Production SQL Debugging &amp; Window D... &rarr;</a>
+        <a href="./0008-production-sql-debugging-window-audits.html">Next: Production SQL Debugging: Why Is the Total Wrong? &rarr;</a>
       </div>
     </footer>
   </main>
 
+  <script src="../assets/practice-map.js"></script>
   <script src="../assets/course-shell.js"></script>
   <script src="../assets/code-lab.js"></script>
   <script src="../assets/quiz-engine.js"></script>
@@ -130,24 +197,24 @@ WHERE EXCLUDED.source_updated_at &gt; orders.source_updated_at;</code></pre>
 
       window.FDECodeLabs.register("lab-7a", {
         lessonId: LESSON_ID,
-        title: "Lab 7A: Lookback Watermark Window & Checkpoint Advance",
+        title: "Lab 7A: Plan the Next Sync Window",
         language: "JavaScript",
         filename: "incrementalSyncPlanner.js",
         exportNames: ["planSyncWindow", "computeNextWatermark"],
         briefHtml: `
-          <p>Implement two pure sync-checkpoint functions:</p>
+          <p>Write two functions. Times are in milliseconds:</p>
           <ul>
             <li><code>planSyncWindow(lastWatermarkMs, nowMs, lookbackMs = 60000)</code>:
               <ul>
-                <li>If <code>lastWatermarkMs === null || lastWatermarkMs === undefined</code>, return <code>{ sinceMs: 0, untilMs: nowMs, mode: "full_backfill" }</code>.</li>
+                <li><code>null</code> or <code>undefined</code> means there was no earlier run. If <code>lastWatermarkMs === null || lastWatermarkMs === undefined</code>, return <code>{ sinceMs: 0, untilMs: nowMs, mode: "full_backfill" }</code>.</li>
                 <li>Else compute <code>sinceMs = Math.max(0, lastWatermarkMs - lookbackMs)</code> and return <code>{ sinceMs, untilMs: nowMs, mode: "incremental_lookback" }</code>.</li>
               </ul>
             </li>
             <li><code>computeNextWatermark(previousWatermarkMs, committedBatchRows)</code>:
               <ul>
                 <li>Find the maximum <code>row.updatedAtMs</code> across <code>committedBatchRows</code>.</li>
-                <li>If batch is empty or has no valid timestamps, return <code>previousWatermarkMs</code> unchanged (never regress!).</li>
-                <li>Otherwise return <code>Math.max(previousWatermarkMs ?? 0, maxBatchTs)</code>.</li>
+                <li>If batch is empty or has no valid timestamps, return <code>previousWatermarkMs</code> unchanged.</li>
+                <li>Otherwise return the larger of <code>previousWatermarkMs</code> and that maximum. The watermark never moves back, even if the batch has only old rows.</li>
               </ul>
             </li>
           </ul>`,
@@ -161,7 +228,7 @@ function computeNextWatermark(previousWatermarkMs, committedBatchRows) {
   return previousWatermarkMs;
 }`,
         hints: [
-          "Check null/undefined explicitly so lastWatermarkMs = 0 still triggers incremental_lookback rather than full_backfill!",
+          "Compare with null and undefined. A check such as !lastWatermarkMs is also true for 0, which is a valid watermark.",
           "Use Math.max(0, lastWatermarkMs - lookbackMs) to avoid negative epoch timestamps.",
           "In computeNextWatermark, loop committedBatchRows tracking maxTs, and return previousWatermarkMs if no row updated maxTs (or Math.max(previousWatermarkMs ?? 0, maxTs))."
         ],
@@ -190,35 +257,48 @@ function computeNextWatermark(previousWatermarkMs, committedBatchRows) {
   return Math.max(previousWatermarkMs, maxTs);
 }`,
         solutionExplanationHtml:
-          "<strong>Why this works:</strong> Subtracting a bounded lookback window captures delayed DB transactions and same-timestamp ties, while monotonic watermark advancement ensures replays or empty polls never push the checkpoint backward.",
+          "<strong>Why this works:</strong> The lookback changes only where the next read starts. The saved watermark itself moves forward or stays. An empty batch, or one with only repeated rows, does not change it.",
         tests: [
           {
-            name: "Plans initial full backfill vs lookback incremental window",
+            name: "First run loads everything",
             run(api, assert) {
-              assert.deepEqual(api.planSyncWindow(null, 500000, 60000), {
-                sinceMs: 0,
-                untilMs: 500000,
-                mode: "full_backfill"
-              });
+              const expected = { sinceMs: 0, untilMs: 500000, mode: "full_backfill" };
+              assert.deepEqual(api.planSyncWindow(null, 500000, 60000), expected);
+              assert.deepEqual(api.planSyncWindow(undefined, 500000), expected);
+            }
+          },
+          {
+            name: "Later runs start one lookback before the watermark",
+            run(api, assert) {
               assert.deepEqual(api.planSyncWindow(100000, 500000, 60000), {
                 sinceMs: 40000,
                 untilMs: 500000,
                 mode: "incremental_lookback"
               });
-              assert.deepEqual(api.planSyncWindow(20000, 50000, 60000), {
-                sinceMs: 0,
-                untilMs: 50000,
-                mode: "incremental_lookback"
-              });
             }
           },
           {
-            name: "Advances watermark monotonically and preserves on empty batch",
+            name: "Start time is never negative, and watermark 0 counts as a run",
+            run(api, assert) {
+              const expected = { sinceMs: 0, untilMs: 50000, mode: "incremental_lookback" };
+              assert.deepEqual(api.planSyncWindow(20000, 50000, 60000), expected);
+              assert.deepEqual(api.planSyncWindow(0, 50000, 60000), expected);
+            }
+          },
+          {
+            name: "Watermark moves to the newest loaded row",
+            run(api, assert) {
+              assert.equal(api.computeNextWatermark(1000, [{ updatedAtMs: 1500 }, { updatedAtMs: 1200 }]), 1500);
+              assert.equal(api.computeNextWatermark(null, [{ updatedAtMs: 800 }]), 800);
+            }
+          },
+          {
+            name: "Watermark stays for empty, old or unreadable rows",
             run(api, assert) {
               assert.equal(api.computeNextWatermark(1000, []), 1000);
               assert.equal(api.computeNextWatermark(1000, [{ updatedAtMs: 900 }]), 1000);
-              assert.equal(api.computeNextWatermark(1000, [{ updatedAtMs: 1200 }, { updatedAtMs: 1500 }]), 1500);
-              assert.equal(api.computeNextWatermark(null, [{ updatedAtMs: 800 }]), 800);
+              assert.equal(api.computeNextWatermark(1000, [{ updatedAtMs: NaN }, {}]), 1000);
+              assert.equal(api.computeNextWatermark(null, []), null);
             }
           }
         ]
@@ -226,19 +306,19 @@ function computeNextWatermark(previousWatermarkMs, committedBatchRows) {
 
       window.FDECodeLabs.register("lab-7b", {
         lessonId: LESSON_ID,
-        title: "Lab 7B: Monotonic Out-of-Order Safe Upsert Store",
+        title: "Lab 7B: An Upsert That Ignores Old Rows",
         language: "JavaScript",
         filename: "upsertVersionedRecords.js",
         exportNames: ["upsertVersionedRecords"],
         briefHtml: `
-          <p>Implement <code>upsertVersionedRecords(tableMap, incomingRows)</code> where <code>tableMap</code> is a plain object keyed by <code>tenantId + "::" + orderId</code>:</p>
+          <p>Implement <code>upsertVersionedRecords(tableMap, incomingRows)</code> where <code>tableMap</code> is a plain object that stands for the table. Its keys are <code>tenantId + "::" + orderId</code>:</p>
           <ul>
             <li>Each row has <code>{ tenantId, orderId, status, updatedAtMs }</code>.</li>
             <li>If the key does not exist in <code>tableMap</code>: insert a shallow copy and increment <code>inserted</code>.</li>
             <li>If key exists:
               <ul>
                 <li>If <code>row.updatedAtMs &gt; existing.updatedAtMs</code>: overwrite with shallow copy and increment <code>updated</code>.</li>
-                <li>Else (equal or older timestamp): ignore write and increment <code>skippedStale</code>!</li>
+                <li>Else (equal or older timestamp): do not write; increment <code>skippedStale</code>.</li>
               </ul>
             </li>
             <li>Return <code>{ inserted, updated, skippedStale }</code>.</li>
@@ -254,7 +334,7 @@ function computeNextWatermark(previousWatermarkMs, committedBatchRows) {
         hints: [
           "Build key = `${row.tenantId}::${row.orderId}` and check Object.prototype.hasOwnProperty.call(tableMap, key).",
           "Clone rows with { ...row } so external mutations cannot corrupt stored rows.",
-          "Strictly greater (`>`) ensures exact duplicate replays increment skippedStale instead of thrashing updates."
+          "Use > and not >=, so that loading the same row again counts as skippedStale and not as an update."
         ],
         solutionCode: `function upsertVersionedRecords(tableMap, incomingRows) {
   let inserted = 0;
@@ -277,21 +357,49 @@ function computeNextWatermark(previousWatermarkMs, committedBatchRows) {
   return { inserted, updated, skippedStale };
 }`,
         solutionExplanationHtml:
-          "<strong>Why this works:</strong> Lookback sync windows intentionally re-read boundary rows and webhooks occasionally arrive out of order. A monotonic timestamp guard guarantees identical final database state regardless of arrival order or replay count.",
+          "<strong>Why this works:</strong> The lookback reads some rows again, and messages can arrive in the wrong order. Because only a newer row can replace a stored one, the table ends the same in both cases. The one exception is two different changes with the same timestamp; then the first one wins.",
         tests: [
           {
-            name: "Inserts new rows, upgrades newer versions, and ignores stale/duplicate replays",
+            name: "Inserts, updates newer rows, and skips old and repeated ones",
             run(api, assert) {
               const db = {};
               const r1 = api.upsertVersionedRecords(db, [
                 { tenantId: "t1", orderId: "O1", status: "paid", updatedAtMs: 200 },
-                { tenantId: "t1", orderId: "O1", status: "pending", updatedAtMs: 100 }, // stale!
-                { tenantId: "t1", orderId: "O1", status: "paid", updatedAtMs: 200 },    // exact replay!
-                { tenantId: "t1", orderId: "O1", status: "shipped", updatedAtMs: 300 }  // newer!
+                { tenantId: "t1", orderId: "O1", status: "pending", updatedAtMs: 100 }, // older
+                { tenantId: "t1", orderId: "O1", status: "paid", updatedAtMs: 200 },    // same row again
+                { tenantId: "t1", orderId: "O1", status: "shipped", updatedAtMs: 300 }  // newer
               ]);
               assert.deepEqual(r1, { inserted: 1, updated: 1, skippedStale: 2 });
               assert.equal(db["t1::O1"].status, "shipped");
               assert.equal(db["t1::O1"].updatedAtMs, 300);
+            }
+          },
+          {
+            name: "Gives the same table for any arrival order",
+            run(api, assert) {
+              const rows = [
+                { tenantId: "t1", orderId: "O1", status: "pending", updatedAtMs: 10 },
+                { tenantId: "t1", orderId: "O1", status: "paid", updatedAtMs: 12 },
+                { tenantId: "t1", orderId: "O1", status: "shipped", updatedAtMs: 15 }
+              ];
+              const forward = {};
+              const backward = {};
+              api.upsertVersionedRecords(forward, rows);
+              api.upsertVersionedRecords(backward, [...rows].reverse());
+              assert.equal(forward["t1::O1"]?.status, "shipped");
+              assert.deepEqual(backward, forward);
+            }
+          },
+          {
+            name: "Keeps tenants apart and stores copies of the rows",
+            run(api, assert) {
+              const db = {};
+              const row = { tenantId: "t1", orderId: "O1", status: "paid", updatedAtMs: 5 };
+              const res = api.upsertVersionedRecords(db, [row, { ...row, tenantId: "t2", status: "pending" }]);
+              assert.equal(res.inserted, 2);
+              row.status = "changed later";
+              assert.equal(db["t1::O1"].status, "paid", "Changing the input must not change the table");
+              assert.equal(db["t2::O1"].status, "pending");
             }
           }
         ]
@@ -302,78 +410,78 @@ function computeNextWatermark(previousWatermarkMs, committedBatchRows) {
         items: [
           {
             id: "q1",
-            tag: "Watermark Boundary Bug",
-            prompt: "A billing table logs multiple rows per second with integer-second `updated_at`. Your sync job queries `WHERE updated_at > :last_watermark`. What data bug emerges?",
+            tag: "Same Timestamp",
+            prompt: "A table stores `updated_at` in whole seconds. Your sync asks for `updated_at > :watermark`. What can go wrong?",
             options: [
-              "Sibling rows sharing the final batch cutoff second vanish completely forever.",
-              "PostgreSQL rejects greater-than predicates on indexed timestamp columns without explicit casts.",
-              "Incremental queries automatically double network egress costs inside cloud database proxies.",
-              "Strict inequalities force SQL planners to run sequential full-table disk scans."
+              "A row saved later in that same second will never be loaded.",
+              "The last row of each run is always loaded a second time.",
+              "The database cannot use an index for the comparison, so it slows.",
+              "The sync loads rows in random order, so the watermark moves back."
             ],
             correctIndex: 0,
-            summary: "Strict `>` drops sibling rows sharing the exact boundary timestamp across consecutive runs.",
+            summary: "Read from slightly before the watermark, and let the upsert ignore repeats.",
             optionFeedback: [
-              "If row A and row B share `10:00:05`, and row A finishes page 1 at cutoff `10:00:05`, querying `> 10:00:05` next run skips row B forever! Use `>=` with a lookback window + idempotent upsert.",
-              "Postgres compares indexed timestamp columns natively without casts.",
-              "Greater-than bounds actually shrink egress compared to full syncs.",
-              "B-tree indexes accelerate `>` range scans efficiently."
+              "Correct. The watermark is 10:00:05. Another row gets 10:00:05 just after your run, and > 10:00:05 leaves it out every time.",
+              "That happens with >=, and it is harmless with an upsert. With >, the danger is a missing row.",
+              "A normal B-tree index works well for > on a timestamp column.",
+              "The order may differ, but you take the maximum, so the watermark does not move back."
             ]
           },
           {
             id: "q2",
-            tag: "Checkpoint Ordering",
-            prompt: "Your sync worker updates `last_watermark` in Redis right after fetching page 1 from the ERP API, before inserting into Postgres. Postgres then crashes mid-batch. Result?",
+            tag: "When to Save",
+            prompt: "The worker loads a page from the ERP, saves the new watermark in Redis, and then writes the rows to PostgreSQL. The write fails. What is the result?",
             options: [
-              "Uncommitted rows vanish permanently because future syncs start past their timestamps.",
-              "Redis automatically rolls back cached keys when remote SQL connections drop.",
-              "Postgres replays lost Python client insert buffers automatically upon container restart.",
-              "Lookback windows force duplicate primary keys to trigger fatal database panics."
+              "The rows are loaded again next time, so nothing is lost here.",
+              "Redis restores the old watermark because the write to PostgreSQL has failed.",
+              "The rows are skipped, because the next run starts after their time.",
+              "PostgreSQL keeps the rows in memory and writes them after a restart."
             ],
-            correctIndex: 0,
-            summary: "Commit target rows durably BEFORE advancing the source checkpoint/watermark.",
+            correctIndex: 2,
+            summary: "First commit the rows. Then save the watermark, ideally in the same transaction.",
             optionFeedback: [
-              "Because Redis already advanced past those timestamps before Postgres committed, the next run skips them forever—classic silent data loss.",
-              "Redis and Postgres do not share distributed two-phase transactions.",
-              "Uncommitted client buffers in a crashed process are lost.",
-              "Idempotent `ON CONFLICT` upserts handle duplicate keys gracefully."
+              "That would be true if the watermark were saved after the write. Here it has already moved.",
+              "The two systems do not share a transaction. Redis does not know that the write failed.",
+              "Correct. The watermark says that these rows are done. With a long outage, even the lookback does not reach back to them.",
+              "PostgreSQL keeps only committed work. The rows were never committed."
             ]
           },
           {
             id: "q3",
-            tag: "Out-of-Order Webhook",
-            prompt: "An order transitions `pending` (t=10) -> `paid` (t=12) -> `shipped` (t=15). The `paid` webhook stalls in a retry queue and arrives at t=20 without a monotonic guard. What happens?",
+            tag: "Wrong Order",
+            prompt: "An order becomes paid (12:00) and then shipped (12:05). The 'paid' message is delayed and arrives at 12:20. Your upsert has no check on the time. What happens?",
             options: [
-              "The shipped order regresses backward to paid and triggers duplicate fulfillment.",
-              "Postgres raises an automatic timestamp regression exception on updated text fields.",
-              "Webhooks automatically carry causal vector clocks inside standard HTTP status headers.",
-              "Idempotency keys prevent stale events even across distinct order-state mutation endpoints."
+              "The database rejects the message, because its timestamp is an older one.",
+              "The order goes back from shipped to paid, and nobody is told.",
+              "Both states are stored, and the report shows the order two times.",
+              "The idempotency key stops it, because the order was already changed once."
             ],
-            correctIndex: 0,
-            summary: "Guard `DO UPDATE` with `WHERE EXCLUDED.source_updated_at > target.source_updated_at`.",
+            correctIndex: 1,
+            summary: "Add WHERE EXCLUDED.source_updated_at > orders.source_updated_at to the update.",
             optionFeedback: [
-              "An unguarded `DO UPDATE` blindly overwrites `shipped` back to `paid`, confusing operators and potentially re-triggering warehouse shipping workflows!",
-              "SQL does not enforce domain timestamp ordering unless you write the `WHERE` predicate.",
-              "Standard webhooks do not include causal vector clocks automatically.",
-              "Two different events (`paid` vs `shipped`) have distinct idempotency keys."
+              "PostgreSQL does not know what the column means. It compares times only if you write the condition.",
+              "Correct. The last message to arrive wins, although it is older. A warehouse could then ship the order again.",
+              "The unique key allows one row per order, so the row is replaced, not doubled.",
+              "'Paid' and 'shipped' are two different events with different keys. A key stops only repeats of the same event."
             ]
           },
           {
             id: "q4",
-            tag: "Pagination Drift",
-            prompt: "Why does `LIMIT 100 OFFSET 5000` drop or duplicate rows while syncing an active customer table compared to keyset `(updated_at, id)` cursor pagination?",
+            tag: "Deleted Rows",
+            prompt: "The customer deletes 40 test orders in their ERP. Your sync runs every five minutes with a correct lookback. What does your copy show the next day?",
             options: [
-              "Concurrent inserts shift row offsets mid-scan, causing pages to skip or repeat.",
-              "SQL OFFSET clauses automatically truncate floating-point columns above five thousand sorted rows.",
-              "Keyset pagination bypasses SQL primary key indexes and caches entire customer tables.",
-              "HTTP proxies block REST requests carrying numeric offset parameters above one thousand."
+              "The 40 orders are gone, because the sync copies every change.",
+              "The 40 orders are gone, because the lookback reads them again.",
+              "The 40 orders are in quarantine, because their data is missing.",
+              "The 40 orders are still there, because nothing reports the deletion."
             ],
-            correctIndex: 0,
-            summary: "Use deterministic `(sort_col, id)` keyset cursors instead of `OFFSET` on live mutable tables.",
+            correctIndex: 3,
+            summary: "A sync by updated_at sees only rows that still exist.",
             optionFeedback: [
-              "If a row gets inserted or deleted earlier in the sort order between page 50 and page 51, `OFFSET 5100` shifts—silently duplicating one row and skipping another!",
-              "OFFSET never alters column numeric precision.",
-              "Keyset pagination leverages B-tree indexes efficiently (`O(log N)` vs `O(N)` skip).",
-              "HTTP proxies do not reject offset query numbers."
+              "It copies changed rows. A deleted row is not a changed row: the query does not return it.",
+              "The lookback reads the same table a little further back. The deleted rows are not in it.",
+              "Quarantine is for records that arrive broken. These records do not arrive at all.",
+              "Correct. Compare the full list of IDs from time to time, or ask the customer for a \"deleted\" flag."
             ]
           }
         ]

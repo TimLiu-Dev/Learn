@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 0015-1: S3 Uploads and SQS Workers in Go | Go Cloud Engineering</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🧩</text></svg>">
+</head>
+<body>
+
+  <header class="site-header">
+    <div class="header-container">
+      <a href="../index.html" class="brand">
+        <span class="brand-badge">GO-CLOUD-2027</span>
+        <span>Go Cloud Engineering</span>
+      </a>
+      <nav class="nav-links">
+        <a href="../index.html">Master Plan</a>
+        <a href="../reference/01-go-cloud-architecture-cheat-sheet.html">Cheat Sheet</a>
+        <a href="../capstone/index.html">Capstone</a>
+        <button id="themeToggleBtn" class="theme-toggle-btn">☀️ Light Mode</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="main-wrapper">
+    <div class="lesson-meta-bar">
+      <div class="breadcrumbs">
+        <a href="../index.html">Master Plan</a> &gt; <span>Module 03: Ship &amp; Operate</span> &gt; <span>Lesson 0015-1</span>
+      </div>
+      <div style="display: flex; gap: 0.5rem; align-items: center;">
+        <span class="badge-pill badge-bridge">Stage 1 &bull; Mid-Level</span>
+        <span class="badge-pill badge-cloud">AWS SDK</span>
+        <span id="lessonStatusIndicator" class="badge-pill">⏳ Not Completed</span>
+      </div>
+    </div>
+
+    <h1>0015-1. S3 Uploads and SQS Workers in Go</h1>
+    <p class="lead-paragraph">By the end a phone can upload a file without sending it through your service, and a worker processes that file even if a pod dies halfway. Many Go cloud jobs contain this exact pattern.</p>
+
+    <div class="callout callout-android">
+      <div class="callout-title"><span>📱</span><span>Android / Kotlin Bridge: WorkManager for servers</span></div>
+      <p style="margin-bottom: 0;">You know <code>Result.success()</code> and <code>Result.retry()</code>. With SQS, deleting the message means success, and <strong>doing nothing means retry</strong>. The upload is also familiar: it is an ordinary OkHttp <code>PUT</code> to a URL that your backend gives you.</p>
+    </div>
+
+    <h2>1. Let the Phone Talk to S3</h2>
+    <p>A file that passes through your service costs it memory, and bandwidth twice: once in and once out. Instead, the service checks the user and signs a <strong>presigned URL</strong>. The phone then sends the file straight to S3, the AWS file store.</p>
+
+    <div class="code-header"><span>clients.go</span></div>
+    <pre><code class="language-go">func newClients(ctx context.Context) (*s3.Client, *sqs.Client, error) {
+    cfg, err := config.LoadDefaultConfig(ctx) // region and credentials come from the environment
+    if err != nil {
+        return nil, nil, err
+    }
+    return s3.NewFromConfig(cfg), sqs.NewFromConfig(cfg), nil // create once, share everywhere
+}</code></pre>
+    <p>There are no keys in this code. On your laptop the SDK uses your <code>aws login</code> session. In the cluster it uses the role of the pod.</p>
+
+    <div class="code-header"><span>uploads.go</span></div>
+    <pre><code class="language-go">const maxUpload = 5 &lt;&lt; 20 // 5 MiB
+
+type Uploads struct {
+    Presign *s3.PresignClient // s3.NewPresignClient(s3Client)
+    Bucket  string
+}
+
+// POST /v1/uploads  {"size": 1234}
+func (u Uploads) Create(w http.ResponseWriter, r *http.Request) {
+    var in struct {
+        Size int64 `json:"size"`
+    }
+    if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&amp;in); err != nil || in.Size &lt; 1 || in.Size &gt; maxUpload {
+        http.Error(w, "size must be from 1 to 5242880 bytes", http.StatusUnprocessableEntity)
+        return
+    }
+    // The server picks the name. A name from the client could overwrite another user's file.
+    key := "uploads/" + userID(r.Context()) + "/" + rand.Text() + ".csv"
+
+    req, err := u.Presign.PresignPutObject(r.Context(), &amp;s3.PutObjectInput{
+        Bucket:        &amp;u.Bucket,
+        Key:           &amp;key,
+        ContentLength: &amp;in.Size, // part of the signature: any other size is refused
+    }, s3.WithPresignExpires(5*time.Minute))
+    if err != nil {
+        http.Error(w, "try again later", http.StatusServiceUnavailable)
+        return
+    }
+    w.Header().Set("Content-Type", "application/json")
+    w.WriteHeader(http.StatusCreated)
+    json.NewEncoder(w).Encode(map[string]string{"key": key, "upload_url": req.URL})
+}</code></pre>
+
+    <div class="callout callout-warning">
+      <div class="callout-title">⚠️ A presigned URL is a password</div>
+      <p style="margin-bottom: 0;"><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html" target="_blank" rel="noopener">Whoever has it can use it</a>, with the permissions of the role that signed it, until it expires. So: a short lifetime, one exact name, one exact size, and never write it to a log. It also stops working when the credentials that signed it expire.</p>
+    </div>
+
+    <h2>2. Let a Queue Remember the Work</h2>
+    <p>S3 can put a message into SQS, the AWS queue, for each new file. Your worker receives it, does the work and <strong>deletes it at the end</strong>. Receiving only hides a message, for the length of the <a href="https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html" target="_blank" rel="noopener">visibility timeout</a>. If your pod dies, the message comes back for another one.</p>
+
+    <div class="code-header"><span>queue.go</span></div>
+    <pre><code class="language-go">type SQSQueue struct {
+    Client *sqs.Client
+    URL    string
+}
+
+func (q SQSQueue) Receive(ctx context.Context) ([]Message, error) {
+    out, err := q.Client.ReceiveMessage(ctx, &amp;sqs.ReceiveMessageInput{
+        QueueUrl:            &amp;q.URL,
+        MaxNumberOfMessages: 10,
+        WaitTimeSeconds:     20, // long polling: wait for work instead of asking in a loop
+    })
+    if err != nil {
+        return nil, err
+    }
+    var msgs []Message
+    for _, m := range out.Messages {
+        msgs = append(msgs, Message{Body: aws.ToString(m.Body), Receipt: aws.ToString(m.ReceiptHandle)})
+    }
+    return msgs, nil
+}
+
+func (q SQSQueue) Delete(ctx context.Context, receipt string) error {
+    _, err := q.Client.DeleteMessage(ctx, &amp;sqs.DeleteMessageInput{QueueUrl: &amp;q.URL, ReceiptHandle: &amp;receipt})
+    return err
+}</code></pre>
+
+    <table class="lesson-table">
+      <thead><tr><th>What will happen</th><th>What you do</th></tr></thead>
+      <tbody>
+        <tr><td>The same message arrives twice</td><td>Make the work <strong>idempotent</strong>, as in Lesson 0009. Standard queues promise <a href="https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/standard-queues-at-least-once-delivery.html" target="_blank" rel="noopener">at least one</a> delivery, not exactly one</td></tr>
+        <tr><td>Messages arrive in another order</td><td>Do not depend on the order. A FIFO queue keeps it, but has lower limits</td></tr>
+        <tr><td>The work takes longer than the visibility timeout</td><td>A second worker starts the same job. The timeout must cover the <strong>whole batch</strong>: 10 messages &times; 20 seconds is 200, so use 300</td></tr>
+        <tr><td>One file is broken and always fails</td><td>After 5 tries SQS moves it to a <a href="https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html" target="_blank" rel="noopener">dead-letter queue</a>. Set an alarm on that queue</td></tr>
+      </tbody>
+    </table>
+    <p><strong>SQS or Kafka?</strong> Choose SQS for jobs: one worker does each job, and there is no server to run. Choose Kafka (Lesson 0024) when several services read the same events, or when you must read old events again.</p>
+
+    <h2>3. The Infrastructure</h2>
+
+    <div class="code-header"><span>uploads.tf</span></div>
+    <pre><code class="language-hcl">resource "aws_s3_bucket" "uploads" {
+  bucket        = "YOUR-NAME-ledger-uploads"
+  force_destroy = true # study project only: lets "destroy" delete a bucket with files in it
+}
+
+resource "aws_sqs_queue" "failed" {
+  name                      = "ledger-uploads-failed"
+  message_retention_seconds = 1209600 # 14 days, longer than the main queue
+}
+
+resource "aws_sqs_queue" "uploads" {
+  name                       = "ledger-uploads"
+  visibility_timeout_seconds = 300 # longer than 10 messages x 20 seconds
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.failed.arn
+    maxReceiveCount     = 5
+  })
+}
+
+# Only this bucket may write to the queue.
+data "aws_iam_policy_document" "from_s3" {
+  statement {
+    actions   = ["sqs:SendMessage"]
+    resources = [aws_sqs_queue.uploads.arn]
+    principals {
+      type        = "Service"
+      identifiers = ["s3.amazonaws.com"]
+    }
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:SourceArn"
+      values   = [aws_s3_bucket.uploads.arn]
+    }
+  }
+}
+
+resource "aws_sqs_queue_policy" "uploads" {
+  queue_url = aws_sqs_queue.uploads.id
+  policy    = data.aws_iam_policy_document.from_s3.json
+}
+
+resource "aws_s3_bucket_notification" "uploads" {
+  bucket     = aws_s3_bucket.uploads.id
+  depends_on = [aws_sqs_queue_policy.uploads] # S3 tests the permission at once
+  queue {
+    queue_arn     = aws_sqs_queue.uploads.arn
+    events        = ["s3:ObjectCreated:*"]
+    filter_prefix = "uploads/"
+  }
+}</code></pre>
+    <p>In the cluster, the pod gets its own role with only these four actions. This needs the <code>eks-pod-identity-agent</code> add-on:</p>
+
+    <div class="code-header"><span>app-role.tf</span></div>
+    <pre><code class="language-hcl">data "aws_iam_policy_document" "pod_trust" {
+  statement {
+    actions = ["sts:AssumeRole", "sts:TagSession"]
+    principals {
+      type        = "Service"
+      identifiers = ["pods.eks.amazonaws.com"]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "app" {
+  statement {
+    actions   = ["s3:PutObject", "s3:GetObject"]
+    resources = ["${aws_s3_bucket.uploads.arn}/uploads/*"]
+  }
+  statement {
+    actions   = ["sqs:ReceiveMessage", "sqs:DeleteMessage"]
+    resources = [aws_sqs_queue.uploads.arn]
+  }
+}
+
+resource "aws_iam_role" "app" {
+  name               = "ledger-app"
+  assume_role_policy = data.aws_iam_policy_document.pod_trust.json
+}
+
+resource "aws_iam_role_policy" "app" {
+  role   = aws_iam_role.app.id
+  policy = data.aws_iam_policy_document.app.json
+}
+
+resource "aws_eks_pod_identity_association" "app" {
+  cluster_name    = "ledger"
+  namespace       = "default"
+  service_account = "ledger"
+  role_arn        = aws_iam_role.app.arn
+}</code></pre>
+
+    <h2>Now Do It for Real</h2>
+    <p>The lab below checks the logic in seconds. This step makes it true in your capstone: <strong>an addition to Milestone 5: pay many people with one file</strong>.</p>
+    <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8;">
+      <li>Start on your laptop, without the cluster: put <code>uploads.tf</code> beside your files from Lesson 0015 and apply it. A bucket and two queues cost almost nothing while idle, but keep your budget alarm.</li>
+      <li>Run <code>go get github.com/aws/aws-sdk-go-v2/config github.com/aws/aws-sdk-go-v2/service/s3 github.com/aws/aws-sdk-go-v2/service/sqs</code>, set <code>AWS_REGION</code> and add the code above. <code>userID</code> is the user from the token in Lesson 0010.</li>
+      <li>Upload a file with lines of <code>from,to,amount_cents</code>: <code>curl -X PUT --data-binary @pay.csv "$UPLOAD_URL"</code>. The size in your request must be exact: <code>wc -c &lt; pay.csv</code>.</li>
+      <li>Copy <code>Run</code> from the lab into the capstone. For each line, call your transfer code with the idempotency key <code>file name + line number</code>. The owner is the user in the file name, and the ownership check from Lesson 0010 applies to every line.</li>
+      <li>Start the worker beside the HTTP server. Stop it before the database pool closes.</li>
+      <li>For the cluster, add <code>app-role.tf</code>, run <code>kubectl create serviceaccount ledger</code>, set <code>serviceAccountName: ledger</code> in <code>app.yaml</code> and roll out again. Run <code>terraform destroy</code> on the same day.</li>
+    </ol>
+    <p><strong>Proof:</strong> kill the worker with <code>kill -9</code> in the middle of a file. After the visibility timeout it finishes the file, and every line is paid exactly once. Then upload a broken file and find its message in <code>ledger-uploads-failed</code>.</p>
+
+    <div class="callout callout-info">
+      <div class="callout-title"><span>📚</span><span>Primary Sources</span></div>
+      <ul style="margin: 0.25rem 0 0 1.25rem;">
+        <li><a href="https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html" target="_blank" rel="noopener">AWS: Amazon SQS visibility timeout (main reading)</a></li>
+        <li><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html" target="_blank" rel="noopener">AWS: Download and upload objects with presigned URLs</a></li>
+        <li><a href="https://docs.aws.amazon.com/sdk-for-go/v2/developer-guide/configure-gosdk.html" target="_blank" rel="noopener">AWS SDK for Go v2: Configure the SDK</a></li>
+        <li><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-content-structure.html" target="_blank" rel="noopener">AWS: The S3 event message, including the test event</a></li>
+      </ul>
+    </div>
+
+    <h2>Hands-On Practice &amp; Real Go Lab</h2>
+    <div class="practice-container">
+      <div class="practice-header">
+        <div class="practice-title"><span>🛠️</span><span>Exercise: A Queue Worker That Loses Nothing</span></div>
+        <button class="btn btn-secondary" onclick="window.copyToClipboard('codeEditor', this)">Copy Code</button>
+      </div>
+      <div class="practice-desc">Write <code>ObjectKeys</code> and <code>Run</code>. The tests use a fake queue and fake time, so a minute of waiting takes no time.</div>
+      <div class="lab-cli-box">
+        <span><strong>Workspace Lab:</strong> Edit <code>labs/m03_06_sqs_worker/lab.go</code>, then run the real tests.</span>
+        <code>cd labs &amp;&amp; go test -v -race ./m03_06_sqs_worker</code>
+      </div>
+      <div class="editor-wrapper">
+        <textarea id="codeEditor" class="code-editor" spellcheck="false"></textarea>
+      </div>
+      <div class="practice-actions">
+        <div class="action-group-left">
+          <button id="runCodeBtn" class="btn btn-primary">▶ Run Static Pre-Check</button>
+          <button id="resetCodeBtn" class="btn btn-secondary">↻ Reset</button>
+        </div>
+        <div class="action-group-right">
+          <button id="getHintBtn" class="btn btn-hint">💡 Hint</button>
+          <button id="showSolutionBtn" class="btn btn-solution">👁️ Show Reference Solution</button>
+        </div>
+      </div>
+      <p id="importNote" style="padding: 0 1.25rem; margin: 0.75rem 0; font-size: 0.85rem; color: var(--text-secondary);">Your solution may need imports that the starter does not have. The reference solution uses: <code>context</code>, <code>encoding/json</code>, <code>fmt</code>, <code>log/slog</code>, <code>net/url</code>, <code>time</code>. Your editor adds them when you save.</p>
+      <div id="hintPanel" class="hint-panel"></div>
+      <div id="outputTerminal" class="output-terminal"></div>
+      <div id="solutionPanel" class="solution-panel">
+        <div class="callout-title" style="color: var(--accent-purple); margin-bottom: 0.75rem;">
+          ✅ Reference Solution (matches <code>labs/m03_06_sqs_worker</code>)
+        </div>
+        <pre><code class="language-go">func ObjectKeys(body string) ([]string, error) {
+	var event s3Event
+	if err := json.Unmarshal([]byte(body), &amp;event); err != nil {
+		return nil, fmt.Errorf("read S3 event: %w", err)
+	}
+	var keys []string
+	for _, r := range event.Records {
+		key, err := url.QueryUnescape(r.S3.Object.Key)
+		if err != nil {
+			return nil, fmt.Errorf("decode key: %w", err)
+		}
+		keys = append(keys, key)
+	}
+	return keys, nil
+}
+
+func Run(ctx context.Context, q Queue, handle func(ctx context.Context, key string) error) {
+	for ctx.Err() == nil {
+		msgs, err := q.Receive(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.Error("receive failed", "error", err)
+			}
+			select {
+			case &lt;-ctx.Done():
+			case &lt;-time.After(time.Second):
+			}
+			continue
+		}
+		for _, m := range msgs {
+			if ctx.Err() != nil {
+				return // the rest becomes visible again for another worker
+			}
+			// WithoutCancel: a shutdown must not interrupt a message halfway.
+			if err := process(context.WithoutCancel(ctx), q, m, handle); err != nil {
+				slog.Error("message stays in the queue", "error", err)
+			}
+		}
+	}
+}
+
+func process(ctx context.Context, q Queue, m Message, handle func(ctx context.Context, key string) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	keys, err := ObjectKeys(m.Body)
+	if err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if err := handle(ctx, key); err != nil {
+			return fmt.Errorf("handle %s: %w", key, err)
+		}
+	}
+	return q.Delete(ctx, m.Receipt)
+}</code></pre>
+      </div>
+    </div>
+
+    <h2>Knowledge Verification Quizzes</h2>
+    <div class="quiz-section">
+      <div id="quiz1" class="quiz-card">
+        <div class="quiz-question-number">Quiz 1 of 2 &bull; Visibility Timeout</div>
+        <div class="quiz-question-title">Your worker takes 45 seconds for each message. The visibility timeout is 30 seconds. What happens?</div>
+        <div class="quiz-options">
+          <div class="quiz-option" data-key="A" data-correct="false">
+            <span class="quiz-option-key">A</span>
+            <span>SQS waits, because it knows that the worker is still busy</span>
+          </div>
+          <div class="quiz-option" data-key="B" data-correct="true">
+            <span class="quiz-option-key">B</span>
+            <span>A second worker gets the message while the first one runs</span>
+          </div>
+          <div class="quiz-option" data-key="C" data-correct="false">
+            <span class="quiz-option-key">C</span>
+            <span>SQS deletes the message, because the time limit is reached</span>
+          </div>
+          <div class="quiz-option" data-key="D" data-correct="false">
+            <span class="quiz-option-key">D</span>
+            <span>The message goes directly to the dead-letter queue at once</span>
+          </div>
+        </div>
+        <button class="btn btn-primary quiz-submit-btn" disabled>Check Answer</button>
+        <div class="quiz-feedback"></div>
+        <div class="quiz-rationales-data" style="display:none;">
+          <div class="rationale-item"><strong>Option A (Incorrect):</strong> SQS knows only that the message was not deleted. It cannot see your worker.</div>
+          <div class="rationale-item"><strong>Option B (Correct):</strong> The message becomes visible after 30 seconds. Use a longer timeout, or extend it while you work, and make the work idempotent.</div>
+          <div class="rationale-item"><strong>Option C (Incorrect):</strong> SQS never treats a timeout as success. The message only becomes visible again.</div>
+          <div class="rationale-item"><strong>Option D (Incorrect):</strong> That happens only after the maximum number of receives, 5 in this lesson.</div>
+        </div>
+      </div>
+
+      <div id="quiz2" class="quiz-card">
+        <div class="quiz-question-number">Quiz 2 of 2 &bull; Uploads</div>
+        <div class="quiz-question-title">A phone asks for an upload URL and suggests a file name. Why does the server choose the name itself?</div>
+        <div class="quiz-options">
+          <div class="quiz-option" data-key="A" data-correct="false">
+            <span class="quiz-option-key">A</span>
+            <span>Because S3 accepts only names that a server has generated</span>
+          </div>
+          <div class="quiz-option" data-key="B" data-correct="false">
+            <span class="quiz-option-key">B</span>
+            <span>Because random names make every upload noticeably quicker</span>
+          </div>
+          <div class="quiz-option" data-key="C" data-correct="false">
+            <span class="quiz-option-key">C</span>
+            <span>Because presigned URLs work only with names of one length</span>
+          </div>
+          <div class="quiz-option" data-key="D" data-correct="true">
+            <span class="quiz-option-key">D</span>
+            <span>Because a chosen name could replace the file of a customer</span>
+          </div>
+        </div>
+        <button class="btn btn-primary quiz-submit-btn" disabled>Check Answer</button>
+        <div class="quiz-feedback"></div>
+        <div class="quiz-rationales-data" style="display:none;">
+          <div class="rationale-item"><strong>Option A (Incorrect):</strong> S3 accepts almost any name, and that is the problem.</div>
+          <div class="rationale-item"><strong>Option B (Incorrect):</strong> Speed is not the reason.</div>
+          <div class="rationale-item"><strong>Option C (Incorrect):</strong> There is no such rule.</div>
+          <div class="rationale-item"><strong>Option D (Correct):</strong> A PUT to an existing name replaces that file. The server also puts the verified user into the name, so the worker knows the owner.</div>
+        </div>
+      </div>
+
+    </div>
+
+    <div style="display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--border-color); padding-top: 1.5rem; margin-top: 3rem; flex-wrap: wrap; gap: 1rem;">
+      <a href="0015-terraform-to-aws.html" class="btn btn-secondary">← Previous: 0015</a>
+      <a href="../index.html" class="btn btn-secondary">Master Plan</a>
+      <a href="../index.html#exit-check" class="btn btn-primary">Next: Stage 1 Exit Check →</a>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-container">
+      <div class="footer-agent-reminder">
+        <span>💬</span>
+        <span><strong>AI Tutor:</strong> Paste your <code>Run</code> function and ask: "In which line could a crash lose a message, and in which line could it repeat one?"</span>
+      </div>
+      <div><span>Module 03: Ship &amp; Operate &bull; Lesson 0015-1</span></div>
+    </div>
+  </footer>
+
+  <script src="../assets/lesson-engine.js"></script>
+  <script>
+    const starterCode = `package worker
+
+import "context"
+
+// Message is one SQS message. Deleting it by its Receipt means "done".
+// A message that is not deleted comes back after the queue's visibility timeout.
+type Message struct{ Body, Receipt string }
+
+type Queue interface {
+	// Receive waits up to 20 seconds for messages. An empty result is normal.
+	Receive(ctx context.Context) ([]Message, error)
+	Delete(ctx context.Context, receipt string) error
+}
+
+// s3Event is the part of an S3 notification that the worker needs.
+type s3Event struct {
+	Records []struct {
+		S3 struct {
+			Object struct {
+				Key string \`json:"key"\`
+			} \`json:"object"\`
+		} \`json:"s3"\`
+	} \`json:"Records"\`
+}
+
+// ObjectKeys returns the file names in an S3 notification. S3 URL-encodes them:
+// "red flower.csv" arrives as "red+flower.csv". The test message that S3 sends when you
+// connect the queue has no Records: return no keys and no error. Invalid JSON is an error.
+func ObjectKeys(body string) ([]string, error) {
+	// TODO
+	return nil, nil
+}
+
+// Run receives and handles messages, one at a time, until ctx is cancelled.
+//
+//  1. Delete a message only after handle succeeded for every key in it.
+//  2. If a key fails or the body is invalid, do not delete. Log it and go on with the next message.
+//  3. If Receive fails, wait 1 second before the next try, or return at once on shutdown.
+//  4. On shutdown, finish the message in progress, including its Delete, and start no other.
+//  5. Give each message at most 20 seconds.
+func Run(ctx context.Context, q Queue, handle func(ctx context.Context, key string) error) {
+	// TODO
+}
+`;
+
+    const hints = [
+      "ObjectKeys: json.Unmarshal into s3Event, then url.QueryUnescape for every key. PathUnescape is wrong here, because it does not turn + into a space.",
+      "Run: loop while ctx.Err() == nil. After a Receive error, select on ctx.Done() and time.After(time.Second).",
+      "Put the work for one message into its own function, so that defer cancel() runs after each message. Give it context.WithoutCancel(ctx) with a 20 second timeout, and use that context for Delete too."
+];
+
+    async function runTests(code, stripped) {
+      const checks = [
+        ["Reads the event", /json\.(Unmarshal|NewDecoder)/],
+        ["Decodes the file name", /url\.QueryUnescape/],
+        ["Waits after an error", /time\.(After|NewTimer|NewTicker|Tick)\b|WithTimeout[\s\S]*WithTimeout/],
+        ["Protects the message in progress from the shutdown", /WithoutCancel|context\.Background\(\)/],
+        ["Limits the time for each message", /With(Timeout|Deadline)/],
+        ["Deletes finished messages", /\.Delete\(/]
+      ];
+      const results = checks.map(([name, re]) => [name, re.test(stripped)]);
+      const passed = results.every(([, ok]) => ok);
+      return {
+        passed,
+        output: "Static Pre-Check Findings:\n" + results.map(([name, ok]) => `- ${name}: ${ok ? "OK" : "MISSING"}`).join("\n"),
+        message: passed ? "Static pre-check passed. Now run the real tests in labs/." : "Finish the items marked MISSING, then check again."
+      };
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+      new LessonEngine({
+        lessonId: "0015-1",
+        defaultCode: starterCode,
+        hints: hints,
+        labCommand: "cd labs && go test -v -race ./m03_06_sqs_worker",
+        testSuite: runTests
+      });
+    });
+  </script>
+</body>
+</html>

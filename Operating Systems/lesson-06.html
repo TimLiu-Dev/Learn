@@ -47,7 +47,7 @@
       <p>
         Processes live in isolated virtual address spaces, so passing data requires crossing privilege boundaries.
         Understand why traditional Unix pipes and sockets incur 2 memory copies, how <code>/dev/binder</code> achieves
-        1-copy RPC via dual-mapped <code>mmap</code> pages, why <code>TransactionTooLargeException</code> happens, and how
+        1-copy RPC via <code>mmap</code> pages that the receiver can read directly, why <code>TransactionTooLargeException</code> happens, and how
         <code>memfd_create</code> + <code>DMA-BUF</code> enable true 0-copy graphics pipelines.
       </p>
       <div class="score-strip">
@@ -73,13 +73,13 @@
           <p><strong>Pipes / Unix Domain Sockets:</strong> Process A writes into a socket FD via <code>write()</code>/<code>sendmsg()</code>:</p>
           <p><strong>Copy 1 (EL0 &rarr; EL1):</strong> Kernel executes <code>copy_from_user()</code> into an internal kernel <code>sk_buff</code> or pipe page.</p>
           <p><strong>Copy 2 (EL1 &rarr; EL0):</strong> Process B calls <code>read()</code>/<code>recvmsg()</code>; kernel executes <code>copy_to_user()</code> from <code>sk_buff</code> into Process B's heap buffer.</p>
-          <p>Also: sockets require separate <code>epoll</code> wakeups, carry no native thread-pool management, and do not propagate caller UID/PID credentials or priority inheritance out of the box.</p>
+          <p>Also: sockets require separate <code>epoll</code> wakeups, and have no thread-pool management or priority inheritance. A Unix socket can tell you the caller's UID and PID (<code>SO_PEERCRED</code>), but only if you ask for it. Binder attaches them to every call.</p>
         </div>
 
         <div class="card">
           <h3>How Binder Cuts Copies in Half (1-Copy Kernel <code>mmap</code>)</h3>
-          <p>At startup, each Binder server opens <code>/dev/binder</code> and calls <code>mmap(1MB)</code>. The kernel allocates physical pages and maps them <strong>simultaneously</strong> into:</p>
-          <p><strong>1. Kernel EL1 address space (Read-Write)</strong> and <strong>2. Server EL0 address space (Read-Only)</strong>.</p>
+          <p><strong>Two system calls first:</strong> <code>mmap()</code> makes the memory of a file or driver appear at an address in your process. <code>ioctl(fd, command, pointer)</code> sends a driver its own special command.</p>
+          <p>At startup, each Binder server opens <code>/dev/binder</code> and calls <code>mmap(1MB)</code>. This only reserves the address range. The driver adds physical pages when they are needed and maps them <strong>read-only</strong> in the server. The kernel itself maps a page only for the moment of the copy.</p>
           <p>When Client sends a Parcel via <code>ioctl(BINDER_WRITE_READ)</code>, the kernel allocates a slice in the Server's pool and calls <code>copy_from_user()</code> <em>once</em> directly into the shared physical page. The Server immediately reads the payload via pointer offset—zero second copy!</p>
         </div>
       </div>
@@ -182,12 +182,12 @@ struct binder_write_read bwr = {
     .read_size    = sizeof(rx_buf),
     .read_buffer  = (uintptr_t)rx_buf,
 };
-ioctl(binder_fd, BINDER_WRITE_READ, &amp;bwr); /* Single syscall both sends &amp; waits for reply */</pre>
+ioctl(binder_fd, BINDER_WRITE_READ, &amp;bwr); /* One syscall can send and read. A oneway call gets no reply. */</pre>
       </div>
 
       <div class="code-wrap">
         <div class="code-header">
-          <span>3. Inside drivers/android/binder_alloc.c &amp; binder.c (Kernel Logic)</span>
+          <span>3. Kernel Logic (C driver, up to Linux 7.3; since 7.4 only Rust: drivers/android/binder/)</span>
           <button class="btn btn-sm copy-btn" type="button" data-copy="code-l6-3">Copy</button>
         </div>
         <pre class="code" id="code-l6-3">/* Conceptual kernel flow in binder_transaction() */
@@ -196,17 +196,21 @@ struct binder_buffer *buf = binder_alloc_new_buf(&amp;target_proc-&gt;alloc,
 if (IS_ERR(buf))
     return_error = BR_FAILED_REPLY; /* -&gt; Android throws TransactionTooLargeException */
 
-/* Single copy directly from sender EL0 into target's shared physical mmap pages */
-if (copy_from_user(buf-&gt;user_data, (const void __user *)tr-&gt;data.ptr.buffer, tr-&gt;data_size))
+/* Single copy from the sender into the pages that the receiver has mapped */
+if (binder_alloc_copy_user_to_buffer(&amp;target_proc-&gt;alloc, buf, 0,
+        (const void __user *)tr-&gt;data.ptr.buffer, tr-&gt;data_size))
     goto err_copy;
 
-/* For each BINDER_TYPE_FD inside offsets: increment struct file refcount &amp; install in target */
-int target_fd = task_get_unused_fd_flags(target_proc-&gt;tsk, O_CLOEXEC);
-fd_install(target_fd, get_file(src_file));</pre>
+/* For each BINDER_TYPE_FD inside offsets: the sender only takes a reference to the file */
+struct file *file = fget(src_fd);
+
+/* Later, in the receiving thread (binder_apply_fd_fixups): install it in the own FD table */
+int target_fd = get_unused_fd_flags(O_CLOEXEC);
+fd_install(target_fd, file);</pre>
       </div>
 
       <div class="callout">
-        <strong>Security Invariant:</strong> The Receiver's <code>mmap</code> mapping is <code>PROT_READ</code> (read-only) in EL0! Even a compromised Server process cannot corrupt kernel metadata or forge another caller's <code>sender_euid</code>/<code>sender_pid</code>, because the Binder driver stamps credentials in EL1 and wakes the Server with <code>BC_FREE_BUFFER</code> ownership later.
+        <strong>Security Invariant:</strong> The Receiver's <code>mmap</code> mapping is <code>PROT_READ</code> (read-only) in EL0! Even a compromised Server process cannot corrupt kernel metadata or forge another caller's <code>sender_euid</code>/<code>sender_pid</code>, because the Binder driver writes the credentials in EL1. When the Server is done with a buffer, it gives it back with <code>BC_FREE_BUFFER</code>.
       </div>
     </section>
 
@@ -223,13 +227,14 @@ fd_install(target_fd, get_file(src_file));</pre>
         <div class="card">
           <h3>Why <code>TransactionTooLargeException</code> Happens Below 1MB</h3>
           <p><strong>Shared Pool Across All Active Calls:</strong> Every Android app gets roughly a <strong>1 MB</strong> (<code>1024*1024 - 8KB</code> in AOSP <code>ProcessState.cpp</code>) Binder <code>mmap</code> buffer shared across <em>every concurrent incoming transaction</em>—not 1 MB per call!</p>
-          <p><strong>The 50% Async Cap:</strong> <code>oneway</code> (asynchronous) calls are strictly limited to <strong>half</strong> (~512 KB) of the target's pool so a spammy async client cannot starve synchronous replies or system lifecycle callbacks (<code>ActivityThread.scheduleLaunchActivity</code>).</p>
+          <p><strong>The 50% Async Cap:</strong> <code>oneway</code> (asynchronous) calls are strictly limited to <strong>half</strong> (~512 KB) of the target's pool so a spammy async client cannot starve synchronous calls and replies. The lifecycle callbacks of the system to your app are <code>oneway</code> too, so they share this half.</p>
           <p><strong>Fix:</strong> Never pass large bitmaps or JSON blobs via AIDL/<code>Bundle</code>; pass a <code>ParcelFileDescriptor</code> backed by <code>SharedMemory</code> / <code>memfd</code>.</p>
         </div>
 
         <div class="card">
           <h3>Binder Thread Pool Exhaustion &amp; SurfaceFlinger 0-Copy</h3>
-          <p><strong>15 Worker Threads + Main Binder Thread:</strong> By default <code>ProcessState</code> caps Binder worker threads at <code>15</code> (16 total). If 16 synchronous Binder threads in Process A call Process B, which calls back synchronously into Process A (recursive IPC), all threads block—freezing the app until ANR!</p>
+          <p><strong>15 Worker Threads + Main Binder Thread:</strong> By default <code>ProcessState</code> caps Binder worker threads at <code>15</code> (16 total). If all 16 threads wait for calls that need yet another thread of the same process, nothing can move until an ANR.</p>
+          <p><strong>Nested calls are fine:</strong> if A calls B and B calls straight back into A, Binder gives that call to the A thread that already waits for B (the <em>transaction stack</em>). The deadlock needs a detour: the call comes back through a third process, or from another thread in B.</p>
           <p><strong>SurfaceFlinger &amp; <code>DMA-BUF</code>:</strong> A single 1440p RGBA frame is ~14 MB (33 MB at 4K). Apps render into a <code>GraphicBuffer</code> backed by a kernel <code>DMA-BUF</code> FD, then pass only the tiny FD handle over Binder to SurfaceFlinger, which hands it straight to the GPU/Display Hardware with <strong>0 CPU copies</strong>.</p>
         </div>
       </div>
@@ -263,7 +268,6 @@ fd_install(target_fd, get_file(src_file));</pre>
           &bull; <code>tx</code>: <code>{ id: string, size: number, oneway: boolean }</code>.<br/>
           &bull; Validate <code>tx.size</code> is a non-negative integer; if not, return <code>{ ok: false, errno: -22 }</code> (<code>-EINVAL</code>).<br/>
           &bull; Align size up to 8 bytes: <code>alignedSize = Math.ceil(tx.size / 8) * 8</code>.<br/>
-          &bull; If <code>alignedSize &gt; poolSize</code>, return <code>{ ok: false, errno: -7 }</code> (<code>-E2BIG</code>).<br/>
           &bull; If <code>tx.oneway</code> and <code>driver.asyncUsedBytes + alignedSize &gt; Math.floor(poolSize / 2)</code>, return <code>{ ok: false, errno: -28 }</code> (<code>-ENOSPC</code>).<br/>
           &bull; If <code>driver.usedBytes + alignedSize &gt; poolSize</code>, return <code>{ ok: false, errno: -28 }</code> (<code>-ENOSPC</code>).<br/>
           &bull; Otherwise allocate at <code>offset = driver.nextOffset</code>, update <code>usedBytes</code>, <code>asyncUsedBytes</code> (if oneway), <code>nextOffset += alignedSize</code>, push record to <code>driver.transactions</code>, and return <code>{ ok: true, offset, alignedSize, copyCount: 1 }</code>.
@@ -288,7 +292,7 @@ fd_install(target_fd, get_file(src_file));</pre>
             <span class="badge b-lab">LAB 2 OF 3 // THREAD POOL &amp; STARVATION GUARD</span>
             <h3 style="margin:0.35rem 0 0.25rem;">Implement Binder Thread Pool Dispatcher (<code>dispatchBinderPool</code>)</h3>
             <p style="margin:0; font-size:0.87rem; color:var(--text-muted);">
-              Prevent <code>oneway</code> floods from starving synchronous calls and detect recursive thread-pool deadlock.
+              Prevent <code>oneway</code> floods from starving synchronous calls and detect a thread-pool deadlock.
             </p>
           </div>
           <span class="lab-status" id="lab2-status">Not Run</span>
@@ -297,9 +301,9 @@ fd_install(target_fd, get_file(src_file));</pre>
         <div class="callout" style="margin:0.6rem 0 0.9rem; font-size:0.84rem;">
           <strong>Specification:</strong> <code>dispatchBinderPool(pool, queue)</code> where:<br/>
           &bull; <code>pool</code>: <code>{ maxThreads, busyThreads, activeSync, activeAsync }</code>.<br/>
-          &bull; <code>queue</code>: array of <code>{ id, oneway, recursiveWait? }</code>.<br/>
+          &bull; <code>queue</code>: array of <code>{ id, oneway, holdsUpPool? }</code>. <code>holdsUpPool</code> means: the busy threads of this pool wait, through another process, for exactly this call.<br/>
           &bull; Partition into synchronous (<code>!tx.oneway</code>) first, then <code>oneway</code>, preserving FIFO order within each group.<br/>
-          &bull; For each <strong>sync</strong> transaction: if <code>pool.busyThreads &lt; pool.maxThreads</code>, dispatch it (increment <code>busyThreads</code> and <code>activeSync</code>, push <code>tx.id</code> to <code>dispatched</code>). Otherwise, if <code>tx.recursiveWait</code> is true, immediately return <code>{ ok: false, error: "-EDEADLK", dispatched, deferred }</code>; else push <code>tx.id</code> to <code>deferred</code>.<br/>
+          &bull; For each <strong>sync</strong> transaction: if <code>pool.busyThreads &lt; pool.maxThreads</code>, dispatch it (increment <code>busyThreads</code> and <code>activeSync</code>, push <code>tx.id</code> to <code>dispatched</code>). Otherwise, if <code>tx.holdsUpPool</code> is true, immediately return <code>{ ok: false, error: "-EDEADLK", dispatched, deferred }</code>; else push <code>tx.id</code> to <code>deferred</code>.<br/>
           &bull; For each <strong>oneway</strong> transaction: reserve 1 thread for future sync calls whenever <code>pool.maxThreads &gt; 1</code> (so <code>asyncCap = pool.maxThreads &gt; 1 ? pool.maxThreads - 1 : 1</code>). If <code>pool.busyThreads &lt; asyncCap</code>, dispatch it (increment <code>busyThreads</code> and <code>activeAsync</code>, push <code>tx.id</code> to <code>dispatched</code>); else push <code>tx.id</code> to <code>deferred</code>.<br/>
           &bull; Return <code>{ ok: true, error: null, dispatched, deferred }</code>.
         </div>
@@ -381,7 +385,7 @@ fd_install(target_fd, get_file(src_file));</pre>
 adb shell dumpsys binder_calls_stats
 
 # 2. Dump live kernel Binder transaction queues, thread pool count &amp; free mmap space
-adb shell cat /sys/kernel/debug/binder/state | head -n 60
+adb shell cat /dev/binderfs/binder_logs/state | head -n 60   # older: /sys/kernel/debug/binder/state
 
 # 3. Inspect active zero-copy DMA-BUF allocations (SurfaceFlinger / Camera / GPU)
 adb shell cat /sys/kernel/debug/dma_buf/bufinfo
@@ -392,22 +396,32 @@ adb shell lsof -p &lt;pid&gt; | grep -E "memfd|dmabuf|binder"</pre>
         <div class="card">
           <h3>Senior Engineer Mastery Checklist</h3>
           <ul class="checklist">
-            <li><input type="checkbox" /> <span>I can trace why Unix sockets perform 2 copies while Binder performs 1 copy via dual-mapped <code>mmap</code> pages.</span></li>
+            <li><input type="checkbox" /> <span>I can trace why Unix sockets perform 2 copies while Binder performs 1 copy into pages that the receiver has mapped with <code>mmap</code>.</span></li>
             <li><input type="checkbox" /> <span>I know why <code>TransactionTooLargeException</code> occurs even for a 600KB <code>oneway</code> call or concurrent smaller Parcels.</span></li>
-            <li><input type="checkbox" /> <span>I can diagnose recursive 16-thread Binder pool exhaustion deadlocks in ANR traces.</span></li>
+            <li><input type="checkbox" /> <span>I can diagnose Binder thread-pool exhaustion in ANR traces, and explain why a direct nested callback does not cause it.</span></li>
             <li><input type="checkbox" /> <span>I can explain how SurfaceFlinger moves 4K frames across processes with 0 CPU copies using <code>DMA-BUF</code> FDs.</span></li>
           </ul>
-          <div class="callout green" style="margin-top:0.85rem; margin-bottom:0; font-size:0.84rem;">
-            <strong>Next Step:</strong> Continue to <a href="lesson-07.html">Lesson 07: Virtual Memory, Multi-Level Page Tables &amp; TLB</a> or return to <a href="master-plan.html">Master Plan</a>.
-          </div>
         </div>
       </div>
     </section>
 
+    <!-- WRAP-UP -->
+    <section class="module" id="wrap-up">
+      <div class="card">
+        <h3>Before You Go On</h3>
+        <p><strong>On a real system:</strong> <a href="practice/index.html#lesson-06">Practice 06</a>. Guess the result before you run it.</p>
+        <p><strong>Primary Sources:</strong> <a href="https://source.android.com/docs/core/architecture/ipc/binder-overview" target="_blank" rel="noopener">AOSP: Binder Overview</a> &middot;
+          <a href="https://docs.kernel.org/driver-api/dma-buf.html" target="_blank" rel="noopener">Linux: DMA-BUF</a>. Read at least the first one.</p>
+        <p><strong>Capstone:</strong> you now know enough for <a href="capstone.html#m2">Milestone 2</a> (Futex and single-copy IPC). Build it before you go on.</p>
+        <p style="margin-bottom:0;"><strong>Not clear?</strong> Ask your AI teacher now, with the exact sentence or line that stopped you. Tomorrow, start with the <a href="reference/review.html">daily review</a>.</p>
+      </div>
+    </section>
+    <!-- /WRAP-UP -->
+
     <div class="lesson-nav-bottom">
-      <a class="btn" href="lesson-05.html">&larr; Lesson 05: Deadlocks, Lock-Free Rings &amp; RCU</a>
+      <a class="btn" href="lesson-05.html">&larr; Lesson 05: Deadlocks, Rings &amp; RCU</a>
       <a class="btn" href="master-plan.html">Master Plan</a>
-      <a class="btn btn-primary" href="lesson-07.html">Lesson 07: Virtual Memory &amp; Page Tables &rarr;</a>
+      <a class="btn btn-primary" href="lesson-07.html">Lesson 07: Virtual Memory &rarr;</a>
     </div>
   </main>
 
@@ -419,12 +433,12 @@ adb shell lsof -p &lt;pid&gt; | grep -E "memfd|dmabuf|binder"</pre>
           fnName: "binderSend",
           starter: `function binderSend(driver, tx) {
   const poolSize = driver.poolSize || 1048576;
-  // TODO: validate tx.size, align to 8 bytes, enforce -E2BIG, 50% async cap, and -ENOSPC
+  // TODO: validate tx.size, align to 8 bytes, enforce the 50% async cap and the pool size (-ENOSPC)
   return { ok: false, errno: -22 };
 }`,
           hints: [
             "Hint 1: Check `!Number.isInteger(tx.size) || tx.size < 0` first and return `{ ok: false, errno: -22 }`. Align size with `Math.ceil(tx.size / 8) * 8`.",
-            "Hint 2: Check `alignedSize > poolSize` -> `-7` (`-E2BIG`), then if `tx.oneway` check `driver.asyncUsedBytes + alignedSize > Math.floor(poolSize / 2)` -> `-28` (`-ENOSPC`), then `driver.usedBytes + alignedSize > poolSize` -> `-28`.",
+            "Hint 2: If `tx.oneway`, check `driver.asyncUsedBytes + alignedSize > Math.floor(poolSize / 2)` -> `-28` (`-ENOSPC`), then `driver.usedBytes + alignedSize > poolSize` -> `-28`.",
             "Hint 3: On success, record `offset = driver.nextOffset`, update `driver.usedBytes += alignedSize`, `driver.asyncUsedBytes` if oneway, `driver.nextOffset += alignedSize`, push to `driver.transactions`, and return `{ ok: true, offset, alignedSize, copyCount: 1 }`."
           ],
           solution: `function binderSend(driver, tx) {
@@ -433,9 +447,6 @@ adb shell lsof -p &lt;pid&gt; | grep -E "memfd|dmabuf|binder"</pre>
     return { ok: false, errno: -22 };
   }
   const alignedSize = Math.ceil(tx.size / 8) * 8;
-  if (alignedSize > poolSize) {
-    return { ok: false, errno: -7 };
-  }
   if (tx.oneway && driver.asyncUsedBytes + alignedSize > Math.floor(poolSize / 2)) {
     return { ok: false, errno: -28 };
   }
@@ -468,7 +479,7 @@ adb shell lsof -p &lt;pid&gt; | grep -E "memfd|dmabuf|binder"</pre>
             const rAsyncOk = fn(d, { id: "a_ok", size: 500000, oneway: true });
             const rSyncFill = fn(d, { id: "s_big", size: 548576, oneway: false });
             return [
-              { name: "Rejects negative size (-EINVAL) and >1MB payload (-E2BIG)", pass: rBad.errno === -22 && rHuge.errno === -7, detail: `bad=${rBad.errno}, huge=${rHuge.errno}` },
+              { name: "Rejects negative size (-EINVAL) and >1MB payload (-ENOSPC)", pass: rBad.errno === -22 && rHuge.errno === -28, detail: `bad=${rBad.errno}, huge=${rHuge.errno}` },
               { name: "Aligns 100B to 104B with 1 copy at offset 0", pass: r1.ok && r1.offset === 0 && r1.alignedSize === 104 && r1.copyCount === 1, detail: JSON.stringify(r1) },
               { name: "Blocks >50% oneway flood (-ENOSPC) while allowing sync to use remaining pool", pass: !rAsyncOver.ok && rAsyncOver.errno === -28 && rAsyncOk.ok && !rSyncFill.ok, detail: `asyncOver=${rAsyncOver.errno}, asyncOk=${rAsyncOk.ok}, syncFill=${rSyncFill.errno}` }
             ];
@@ -478,12 +489,12 @@ adb shell lsof -p &lt;pid&gt; | grep -E "memfd|dmabuf|binder"</pre>
           fnName: "dispatchBinderPool",
           starter: `function dispatchBinderPool(pool, queue) {
   // Prioritize sync (!tx.oneway) before oneway, reserve 1 thread when maxThreads > 1,
-  // and return { ok: false, error: "-EDEADLK", dispatched, deferred } if recursiveWait sync fails.
+  // and return { ok: false, error: "-EDEADLK", dispatched, deferred } if holdsUpPool sync fails.
   return { ok: true, error: null, dispatched: [], deferred: [] };
 }`,
           hints: [
             "Hint 1: Split `queue` into `syncList` (`!tx.oneway`) and `asyncList` (`tx.oneway`), keeping original order.",
-            "Hint 2: Process `syncList` first: if `pool.busyThreads < pool.maxThreads`, dispatch; else if `tx.recursiveWait` return `{ ok: false, error: \"-EDEADLK\", dispatched, deferred }` immediately; else defer.",
+            "Hint 2: Process `syncList` first: if `pool.busyThreads < pool.maxThreads`, dispatch; else if `tx.holdsUpPool` return `{ ok: false, error: \"-EDEADLK\", dispatched, deferred }` immediately; else defer.",
             "Hint 3: Process `asyncList`: `const asyncCap = pool.maxThreads > 1 ? pool.maxThreads - 1 : 1;`. Only dispatch while `pool.busyThreads < asyncCap`; defer remaining `oneway` calls."
           ],
           solution: `function dispatchBinderPool(pool, queue) {
@@ -502,7 +513,7 @@ adb shell lsof -p &lt;pid&gt; | grep -E "memfd|dmabuf|binder"</pre>
       pool.busyThreads++;
       pool.activeSync++;
       dispatched.push(tx.id);
-    } else if (tx.recursiveWait) {
+    } else if (tx.holdsUpPool) {
       return { ok: false, error: "-EDEADLK", dispatched, deferred };
     } else {
       deferred.push(tx.id);
@@ -535,10 +546,10 @@ adb shell lsof -p &lt;pid&gt; | grep -E "memfd|dmabuf|binder"</pre>
             const r1 = fn(p1, q1);
 
             const p2 = { maxThreads: 2, busyThreads: 2, activeSync: 2, activeAsync: 0 };
-            const r2 = fn(p2, [{ id: "s_rec", oneway: false, recursiveWait: true }]);
+            const r2 = fn(p2, [{ id: "s_rec", oneway: false, holdsUpPool: true }]);
 
             const p3 = { maxThreads: 2, busyThreads: 1, activeSync: 1, activeAsync: 0 };
-            const r3 = fn(p3, [{ id: "s_ok", oneway: false, recursiveWait: true }]);
+            const r3 = fn(p3, [{ id: "s_ok", oneway: false, holdsUpPool: true }]);
 
             return [
               {
@@ -548,12 +559,12 @@ adb shell lsof -p &lt;pid&gt; | grep -E "memfd|dmabuf|binder"</pre>
                 detail: JSON.stringify(r1)
               },
               {
-                name: "Detects recursive pool exhaustion deadlock (-EDEADLK)",
+                name: "Detects a pool that waits for itself (-EDEADLK)",
                 pass: !r2.ok && r2.error === "-EDEADLK",
                 detail: JSON.stringify(r2)
               },
               {
-                name: "Allows recursive sync call when reserved thread is free",
+                name: "Serves the same call when one thread is still free",
                 pass: r3.ok && JSON.stringify(r3.dispatched) === JSON.stringify(["s_ok"]) && p3.busyThreads === 2,
                 detail: JSON.stringify(r3)
               }
@@ -599,7 +610,7 @@ adb shell lsof -p &lt;pid&gt; | grep -E "memfd|dmabuf|binder"</pre>
   }
   return { ok: true, translated };
 }`,
-          solutionExplain: "Kernel `binder_translate_fd` installs a reference to the same underlying `struct file` into the receiver's `files_struct` at the lowest free FD slot with `O_CLOEXEC`, and rolls back partial translations on error to avoid FD leaks.",
+          solutionExplain: "The Binder driver installs a reference to the same underlying `struct file` into the receiver's `files_struct` at the lowest free FD slot with `O_CLOEXEC`, and rolls back partial translations on error to avoid FD leaks.",
           tests: function (fn) {
             const src = {
               5: { kind: "dmabuf", backingId: "gpu_frame_9", flags: 2 },
@@ -646,99 +657,99 @@ adb shell lsof -p &lt;pid&gt; | grep -E "memfd|dmabuf|binder"</pre>
       },
       quizzes: [
         {
-          q: "Q1. Why does Android Binder perform only 1 payload copy instead of the 2 copies required by Unix domain sockets?",
+          q: "Why does Android Binder perform only 1 payload copy instead of the 2 copies required by Unix domain sockets?",
           options: [
-            "A. Binder bypasses virtual memory and lets Process A write directly to Process B's heap pointer.",
-            "B. Binder maps the receiver's ~1MB mmap pool physical pages into both Kernel EL1 (RW) and Server EL0 (RO), so the kernel copies directly from Client EL0 into that shared physical page.",
-            "C. Binder compresses payloads in hardware DMA before sending.",
-            "D. Binder runs all Android services in the same virtual address space."
+            "The hardware compresses the payload before it is copied",
+            "Process A writes directly to a heap pointer inside of process B",
+            "The kernel copies once, into pages the receiver has mapped",
+            "All Android services share one single address space"
           ],
-          correct: 1,
+          correct: 2,
           why: [
-            "A is wrong: Processes still have completely isolated virtual address spaces; Process A cannot dereference Process B's pointers.",
-            "B is correct: Because the kernel holds a RW mapping to the exact same physical pages mapped RO into the receiver's user space, a single `copy_from_user` makes the data visible to the receiver immediately.",
-            "C is wrong: Binder does not perform hardware DMA compression on Parcel payloads.",
-            "D is wrong: Android apps and system services run in separate processes with distinct UIDs, SELinux contexts, and `mm_struct`s."
+            "Binder does not perform hardware DMA compression on Parcel payloads.",
+            "Processes still have completely isolated virtual address spaces; Process A cannot dereference Process B's pointers.",
+            "The driver owns the physical pages behind the receiver's `mmap` area. It maps the target page into the kernel for a moment, does one `copy_from_user` into it, and the receiver reads the same page through its own read-only mapping. No second copy is needed.",
+            "Android apps and system services run in separate processes with distinct UIDs, SELinux contexts, and `mm_struct`s."
           ]
         },
         {
-          q: "Q2. Why does the Binder kernel driver map the receiver's `mmap` ring as READ-ONLY (`PROT_READ`) in receiver EL0 user space?",
+          q: "Why does the Binder kernel driver map the receiver's `mmap` ring as READ-ONLY (`PROT_READ`) in receiver EL0 user space?",
           options: [
-            "A. To prevent a buggy or compromised receiver from overwriting kernel-written transaction headers, sender UID/PID, or adjacent pending messages.",
-            "B. Because ARM64 MMUs cannot map physical RAM as writable in user space.",
-            "C. To force the receiver to copy the buffer back to kernel space before reading.",
-            "D. To disable CPU L1 caching on Binder buffers."
+            "Because the L1 cache must stay off for all Binder buffers",
+            "Because an ARM64 MMU cannot map writable pages in user space",
+            "So the receiver has to copy the data back into the kernel",
+            "So the receiver cannot change messages that the kernel wrote"
+          ],
+          correct: 3,
+          why: [
+            "Binder mmap pages are normal cacheable memory.",
+            "Normal user heap/stack pages are mapped RW in EL0; Binder explicitly restricts the pool to RO for integrity.",
+            "The receiver reads directly from its RO user mapping without any kernel copy.",
+            "Only EL1 kernel code writes into the shared pool; EL0 receiver code reads the incoming Parcel and later issues `BC_FREE_BUFFER` to return the slice to the kernel."
+          ]
+        },
+        {
+          q: "A developer sees `TransactionTooLargeException` even though the failing `oneway` Binder call only sent a 600 KB `Bundle`. Why?",
+          options: [
+            "Oneway calls may use only half of the shared 1 MB buffer",
+            "A oneway call may never be larger than 4 KB in total",
+            "A Bundle always becomes four times larger in the kernel",
+            "Android forbids every IPC above 512 KB, also with memfd"
           ],
           correct: 0,
           why: [
-            "A is correct: Only EL1 kernel code writes into the shared pool; EL0 receiver code reads the incoming Parcel and later issues `BC_FREE_BUFFER` to return the slice to the kernel.",
-            "B is wrong: Normal user heap/stack pages are mapped RW in EL0; Binder explicitly restricts the pool to RO for integrity.",
-            "C is wrong: The receiver reads directly from its RO user mapping without any kernel copy.",
-            "D is wrong: Binder mmap pages are normal cacheable memory."
+            "The Binder allocator enforces a 50% ceiling on `TF_ONE_WAY` transactions so async floods cannot starve synchronous calls and replies.",
+            "There is no 4 KB limit on `oneway` calls; the limit is half of the shared mmap pool.",
+            "While `Parcel` has modest framing overhead, the failure at 600 KB is specifically the 50% async pool cap.",
+            "`memfd_create` / `SharedMemory` + `ParcelFileDescriptor` is the official way to share multi-megabyte buffers across Binder."
           ]
         },
         {
-          q: "Q3. A developer sees `TransactionTooLargeException` even though the failing `oneway` Binder call only sent a 600 KB `Bundle`. Why?",
+          q: "All 16 Binder threads of process A are blocked in calls to process B. To answer, B hands the work to a helper process C, and C makes a synchronous call into A. What happens?",
           options: [
-            "A. `oneway` calls are limited to 4 KB regardless of buffer size.",
-            "B. Binder's ~1MB mmap pool is shared across all active transactions in the process, AND asynchronous (`oneway`) calls are capped at 50% (~512 KB) of the pool.",
-            "C. `Bundle` serialization always multiplies size by 4x in kernel space.",
-            "D. Android forbids any IPC over 512 KB, including `memfd`."
-          ],
-          correct: 1,
-          why: [
-            "A is wrong: There is no 4 KB limit on `oneway` calls; the limit is half of the shared mmap pool.",
-            "B is correct: `binder_alloc_new_buf` enforces a 50% ceiling (`free_async_space`) on `TF_ONE_WAY` transactions so async floods cannot starve synchronous calls or lifecycle transactions.",
-            "C is wrong: While `Parcel` has modest framing overhead, the failure at 600 KB is specifically the 50% async pool cap.",
-            "D is wrong: `memfd_create` / `SharedMemory` + `ParcelFileDescriptor` is the official way to share multi-megabyte buffers across Binder."
-          ]
-        },
-        {
-          q: "Q4. Process A has 16 active Binder threads, all currently blocked in synchronous `transact()` calls waiting on Process B. Process B makes a synchronous callback into Process A. What happens?",
-          options: [
-            "A. Process A dynamically spawns a 17th Binder thread immediately.",
-            "B. Recursive Binder thread-pool exhaustion deadlock: Process A has no free Binder thread to execute B's callback, so both processes hang.",
-            "C. The kernel promotes the callback to `oneway` automatically.",
-            "D. Binder drops the oldest transaction silently."
-          ],
-          correct: 1,
-          why: [
-            "A is wrong: `ProcessState` caps Binder worker threads (default 15 workers + 1 main = 16); the kernel will not exceed `max_threads`.",
-            "B is correct: All 16 threads in A are blocked waiting for B, while B needs a thread in A to complete before replying to A—classic distributed deadlock.",
-            "C is wrong: Synchronous `transact()` semantics cannot be silently converted to `oneway` by the kernel.",
-            "D is wrong: Binder queues the transaction on Process A's proc todo list indefinitely until a thread frees up or ANR kills the app."
-          ]
-        },
-        {
-          q: "Q5. How does SurfaceFlinger receive a 14 MB `GraphicBuffer` from an app every 8.3ms (120Hz) without hitting `TransactionTooLargeException` or burning CPU bandwidth?",
-          options: [
-            "A. SurfaceFlinger raises its Binder mmap size to 256 MB.",
-            "B. The app allocates the buffer via `DMA-BUF` / Gralloc and sends only a tiny file descriptor (`BINDER_TYPE_FD`) over Binder, achieving 0 CPU payload copies.",
-            "C. Binder switches to UDP sockets for buffers over 1 MB.",
-            "D. Zygote shares the same writable heap across all apps and SurfaceFlinger."
-          ],
-          correct: 1,
-          why: [
-            "A is wrong: Copying 14 MB * 120 Hz = 1.68 GB/s per app would still saturate memory bandwidth and cache even with a larger pool.",
-            "B is correct: `BufferQueue` passes `native_handle_t` containing a `DMA-BUF` FD over Binder; the Binder driver translates the FD into SurfaceFlinger's `files_struct` so GPU/DPU hardware reads the physical pages directly.",
-            "C is wrong: Binder never falls back to UDP sockets.",
-            "D is wrong: Apps never share writable heaps with SurfaceFlinger; that would destroy Android process isolation."
-          ]
-        },
-        {
-          q: "Q6. Why must `binder_translate_fd` install translated FDs with `O_CLOEXEC` and roll back partially translated FDs if a later `BINDER_TYPE_FD` in the same transaction fails?",
-          options: [
-            "A. To prevent leaking open `struct file` references into child processes on `execve()` or leaving orphaned FDs in the target process's table on failed transactions.",
-            "B. Because `O_CLOEXEC` encrypts the file descriptor table.",
-            "C. Because Linux only allows 3 open FDs per process.",
-            "D. To force the receiver to close `stdin` and `stdout`."
+            "The call waits for a free thread in A, so all three processes hang",
+            "Binder silently drops the oldest of the waiting transactions",
+            "A starts a 17th Binder thread at once and serves the call",
+            "The kernel turns the call from C into a oneway call and drops the reply"
           ],
           correct: 0,
           why: [
-            "A is correct: Without rollback, a malformed transaction with `[valid_fd, invalid_fd]` would permanently leak `valid_fd` in the receiver's FD table; `O_CLOEXEC` prevents unrelated `execve()` children from inheriting received IPC FDs.",
-            "B is wrong: `O_CLOEXEC` simply marks the FD to auto-close during `execve()`, not encryption.",
-            "C is wrong: Processes typically allow thousands of open FDs (`RLIMIT_NOFILE`).",
-            "D is wrong: FDs 0, 1, 2 remain untouched because allocation picks the lowest *unused* FD."
+            "All 16 threads in A wait for B, B waits for C, and C waits for a thread in A. This is a deadlock across processes. Note the detail: if B itself had called back, Binder would have given the call to the thread in A that already waits for B (the transaction stack), and it would work. A third process breaks that chain.",
+            "Binder keeps the transaction in the todo list of process A until a thread is free or an ANR ends the app.",
+            "`ProcessState` limits the Binder threads (15 started by the driver plus the main one by default), and the kernel does not go above `max_threads`.",
+            "The caller asked for an answer. The kernel cannot turn a synchronous call into a `oneway` call."
+          ]
+        },
+        {
+          q: "How does SurfaceFlinger receive a 14 MB `GraphicBuffer` from an app every 8.3ms (120Hz) without hitting `TransactionTooLargeException` or burning CPU bandwidth?",
+          options: [
+            "Binder uses UDP sockets for any buffer larger than 1 MB",
+            "The app sends only a file descriptor of a shared DMA-BUF",
+            "SurfaceFlinger maps a Binder buffer of 256 MB for frames",
+            "Zygote gives all apps one shared heap that is writable"
+          ],
+          correct: 1,
+          why: [
+            "Binder never falls back to UDP sockets.",
+            "`BufferQueue` passes `native_handle_t` containing a `DMA-BUF` FD over Binder; the Binder driver translates the FD into SurfaceFlinger's `files_struct` so GPU/DPU hardware reads the physical pages directly.",
+            "Copying 14 MB * 120 Hz = 1.68 GB/s per app would still saturate memory bandwidth and cache even with a larger pool.",
+            "Apps never share writable heaps with SurfaceFlinger; that would destroy Android process isolation."
+          ]
+        },
+        {
+          q: "Why must the Binder driver install translated FDs with `O_CLOEXEC` and roll back partially translated FDs if a later `BINDER_TYPE_FD` in the same transaction fails?",
+          options: [
+            "Because Linux allows only three open descriptors per process",
+            "To make the receiver close its stdin and stdout streams first",
+            "To avoid leaked file descriptors after exec or after a failed call",
+            "Because O_CLOEXEC encrypts the file descriptor table of the process"
+          ],
+          correct: 2,
+          why: [
+            "Processes typically allow thousands of open FDs (`RLIMIT_NOFILE`).",
+            "FDs 0, 1, 2 remain untouched because allocation picks the lowest *unused* FD.",
+            "Without rollback, a malformed transaction with `[valid_fd, invalid_fd]` would permanently leak `valid_fd` in the receiver's FD table; `O_CLOEXEC` prevents unrelated `execve()` children from inheriting received IPC FDs.",
+            "`O_CLOEXEC` simply marks the FD to auto-close during `execve()`, not encryption."
           ]
         }
       ]
@@ -788,7 +799,7 @@ adb shell lsof -p &lt;pid&gt; | grep -E "memfd|dmabuf|binder"</pre>
         barPct = Math.min(100, Math.round((sizeBytes / 1048576) * 100));
         if (ipcStep >= 1 && binderFail) {
           copies = 0; bytesCopied = 0;
-          status = isOneway ? "FAILED: >50% Async Cap (-ENOSPC)" : "FAILED: >1MB Pool (-E2BIG)";
+          status = isOneway ? "FAILED: >50% Async Cap (-ENOSPC)" : "FAILED: >1MB Pool (-ENOSPC)";
           explain = `TransactionTooLargeException! ${isOneway ? "600 KB oneway exceeds Binder's 50% (512 KB) async pool cap." : "1.2 MB exceeds the entire 1 MB Binder mmap pool."}`;
         } else if (ipcStep === 1) {
           copies = 1; bytesCopied = sizeBytes;
@@ -811,7 +822,7 @@ adb shell lsof -p &lt;pid&gt; | grep -E "memfd|dmabuf|binder"</pre>
           explain = `Step 1: Client passes only a tiny FD handle (no ${sizeLabel} pixel/buffer bytes copied!).`;
         } else if (ipcStep === 2) {
           copies = 0; bytesCopied = 64;
-          status = "task_fd_install -> dstFds";
+          status = "fd_install -> dstFds";
           explain = `Step 2: Kernel increments struct file refcount and installs a new FD in Server's files_struct.`;
         } else if (ipcStep === 3) {
           copies = 0; bytesCopied = 64;

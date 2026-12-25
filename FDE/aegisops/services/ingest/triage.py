@@ -1,147 +1,68 @@
-"""Config-driven 3-bucket dirty-data ingestion, PII scrubbing, DLQ, and monotonic upsert."""
+"""M1: sort one messy customer record into "accepted" or "quarantined", without crashing."""
 
 from __future__ import annotations
 
-import json
-import math
 import re
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
-EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
-SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-ALLOWED_STATUSES = {"pending", "paid", "shipped", "cancelled"}
+from services.db import storable
+
+YEAR_2100_MS = 4_102_444_800_000
+STATUSES = {"pending", "paid", "shipped", "cancelled"}
+EMAIL = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
+SSN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 
 
-def redact_pii(text: str) -> str:
-    """Scrub emails and SSNs deterministically before writing DLQ summaries or logs."""
-    cleaned = EMAIL_RE.sub("[REDACTED_EMAIL]", str(text or ""))
-    return SSN_RE.sub("[REDACTED_SSN]", cleaned)
+@dataclass(frozen=True)
+class Order:
+    order_id: str
+    account_ref: str | None
+    amount_usd: Decimal
+    status: str
+    updated_at_ms: int
+    warnings: list[str] = field(default_factory=list)
 
 
-def remap_fields(raw: dict[str, Any], field_map: dict[str, str]) -> dict[str, Any]:
-    """Map customer-specific column names into canonical AegisOps fields without code forks."""
-    return {
-        "order_id": raw.get(field_map.get("order_id", "order_id")),
-        "amount": raw.get(field_map.get("amount", "amount")),
-        "status": raw.get(field_map.get("status", "status")),
-        "updated_at_ms": raw.get(field_map.get("updated_at_ms", "updated_at_ms")),
-        "account_ref": raw.get(field_map.get("account_ref", "account_ref")),
-        "note": raw.get("note", ""),
-    }
+@dataclass(frozen=True)
+class Quarantined:
+    reason_code: str
+    safe_summary: str
 
 
-def _parse_amount(raw_amount: Any) -> tuple[float | None, list[str]]:
-    warnings: list[str] = []
-    if isinstance(raw_amount, bool):
-        return None, warnings
-    if isinstance(raw_amount, (int, float)):
-        val = float(raw_amount)
-        return (val, warnings) if math.isfinite(val) and val > 0 else (None, warnings)
-    if isinstance(raw_amount, str):
-        stripped = re.sub(r"[$,\s]", "", raw_amount)
-        if not stripped:
-            return None, warnings
-        try:
-            val = float(stripped)
-        except ValueError:
-            return None, warnings
-        if math.isfinite(val) and val > 0:
-            warnings.append("COERCED_AMOUNT_STRING")
-            return val, warnings
-    return None, warnings
+def redact(text: str) -> str:
+    """Replace emails with [EMAIL] and US social security numbers with [SSN]."""
+    # TODO M1
+    raise NotImplementedError("M1")
 
 
-def ingest_webhook_event(
-    raw_body: bytes,
-    tenant_config: dict[str, Any],
-    store: dict[str, Any],
-    now_ms: int,
-) -> dict[str, Any]:
-    """Parse raw JSON event, triage dirty values into DLQ, and enforce monotonic upserts."""
-    tenant_id = str(tenant_config["tenant_id"])
-    dlq = store.setdefault("dlq", [])
-    orders = store.setdefault("orders", {})
+def parse_amount(value: Any) -> tuple[Decimal | None, bool]:
+    """Return (amount, was_cleaned). The amount is None when the value is unusable.
 
-    try:
-        parsed = json.loads(raw_body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        dlq.append(
-            {
-                "tenant_id": tenant_id,
-                "order_id": None,
-                "reason_code": "MALFORMED_JSON",
-                "safe_summary": "Invalid JSON webhook payload",
-            }
-        )
-        return {"http_status": 400, "bucket": "dlq", "reason_code": "MALFORMED_JSON"}
+    Accept ints, floats and strings such as " $1,240.50 " (cleaned: True). Reject booleans, NaN,
+    infinity, zero, negatives and anything that needs more than 2 decimals or 10 digits before the point.
+    A comma is allowed only before groups of three digits. "99,90" is a European 99.90: reject it, do not guess 9990.
+    Build the Decimal from text: Decimal(0.1) is not 0.1.
+    """
+    # TODO M1
+    raise NotImplementedError("M1")
 
-    if not isinstance(parsed, dict):
-        dlq.append(
-            {
-                "tenant_id": tenant_id,
-                "order_id": None,
-                "reason_code": "MALFORMED_ROW",
-                "safe_summary": "Expected JSON object payload",
-            }
-        )
-        return {"http_status": 202, "bucket": "dlq", "reason_code": "MALFORMED_ROW"}
 
-    mapped = remap_fields(parsed, tenant_config.get("field_map", {}))
-    order_id = str(mapped["order_id"]).strip() if isinstance(mapped["order_id"], str) else ""
-    if not order_id:
-        dlq.append(
-            {
-                "tenant_id": tenant_id,
-                "order_id": None,
-                "reason_code": "MISSING_IDENTITY",
-                "safe_summary": redact_pii(mapped["note"] or "Missing canonical order_id"),
-            }
-        )
-        return {"http_status": 202, "bucket": "dlq", "reason_code": "MISSING_IDENTITY"}
+def triage_order(raw: Any, field_map: dict[str, str]) -> Order | Quarantined:
+    """Map the customer's field names to ours and check every value.
 
-    amount, warnings = _parse_amount(mapped["amount"])
-    if amount is None:
-        dlq.append(
-            {
-                "tenant_id": tenant_id,
-                "order_id": order_id,
-                "reason_code": "INVALID_AMOUNT",
-                "safe_summary": redact_pii(mapped["note"] or f"Invalid amount on order {order_id}"),
-            }
-        )
-        return {"http_status": 202, "bucket": "dlq", "reason_code": "INVALID_AMOUNT"}
-
-    raw_status = mapped["status"]
-    if raw_status is None or (isinstance(raw_status, str) and not raw_status.strip()):
-        status = "pending"
-        warnings.append("DEFAULTED_EMPTY_STATUS")
-    elif isinstance(raw_status, str) and raw_status.strip().lower() in ALLOWED_STATUSES:
-        status = raw_status.strip().lower()
-    else:
-        dlq.append(
-            {
-                "tenant_id": tenant_id,
-                "order_id": order_id,
-                "reason_code": "UNKNOWN_STATUS",
-                "safe_summary": redact_pii(mapped["note"] or f"Unknown status on order {order_id}"),
-            }
-        )
-        return {"http_status": 202, "bucket": "dlq", "reason_code": "UNKNOWN_STATUS"}
-
-    raw_ts = mapped["updated_at_ms"]
-    updated_at_ms = int(raw_ts) if isinstance(raw_ts, (int, float)) else int(now_ms)
-
-    composite_key = f"{tenant_id}::{order_id}"
-    existing = orders.get(composite_key)
-    if existing and existing["updated_at_ms"] >= updated_at_ms:
-        return {"http_status": 200, "bucket": "skipped_stale", "order_id": order_id}
-
-    orders[composite_key] = {
-        "tenant_id": tenant_id,
-        "order_id": order_id,
-        "amount": amount,
-        "status": status,
-        "updated_at_ms": updated_at_ms,
-        "warnings": warnings,
-    }
-    return {"http_status": 200, "bucket": "upserted", "order_id": order_id, "warnings": warnings}
+    field_map maps our name to theirs, for example {"order_id": "erp_ref"}. Check in this order:
+    - not a JSON object              -> Quarantined("NOT_AN_OBJECT")
+    - order_id not a non-empty text, or not storable() -> Quarantined("MISSING_ORDER_ID"). Remove outer spaces.
+    - amount unusable                -> Quarantined("INVALID_AMOUNT")
+    - status unknown                 -> Quarantined("UNKNOWN_STATUS"). Missing or blank means "pending"
+                                        with the warning "STATUS_DEFAULTED". Ignore upper/lower case.
+    - updated_at_ms not an int from 1 to YEAR_2100_MS -> Quarantined("INVALID_TIMESTAMP"). Do not invent a
+                                        time: it decides which update wins. A huge one is often in microseconds.
+    account_ref is optional, in the record and in field_map: use None unless it is a storable() text.
+    A cleaned amount adds the warning "AMOUNT_CLEANED". The safe_summary is the redacted "note" of the
+    record, or the reason code when there is no storable() note. It must never contain other raw fields.
+    """
+    # TODO M1
+    raise NotImplementedError("M1")

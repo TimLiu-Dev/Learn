@@ -1,5 +1,6 @@
 .section .text
 .extern el0_sync_handler
+.extern trap_panic
 
 .macro SAVE_PT_REGS
   sub sp, sp, #272
@@ -47,53 +48,52 @@
   add sp, sp, #272
 .endm
 
+/*
+ * Each vector slot is 0x80 bytes: room for 32 instructions. Saving and
+ * restoring pt_regs needs more than that, so every slot only branches to
+ * code that lives after the table.
+ */
+.macro VECTOR target
+  .balign 0x80
+  b \target
+.endm
+
 .align 11
 .global vectors
 vectors:
   /* 0x000: Current EL with SP0 */
-  .balign 0x80
-  b exc_unhandled
-  .balign 0x80
-  b exc_unhandled
-  .balign 0x80
-  b exc_unhandled
-  .balign 0x80
-  b exc_unhandled
+  VECTOR exc_unhandled
+  VECTOR exc_unhandled
+  VECTOR exc_unhandled
+  VECTOR exc_unhandled
 
-  /* 0x200: Current EL with SPx */
-  .balign 0x80
-  b exc_unhandled
-  .balign 0x80
-  b exc_unhandled
-  .balign 0x80
-  b exc_unhandled
-  .balign 0x80
-  b exc_unhandled
+  /* 0x200: Current EL with SPx (the kernel itself) */
+  VECTOR exc_unhandled      /* 0x200 sync: a bug in kernel code */
+  VECTOR exc_unhandled      /* 0x280 IRQ: Milestone 1 goes here */
+  VECTOR exc_unhandled
+  VECTOR exc_unhandled
 
-  /* 0x400: Lower EL using AArch64 */
-  .balign 0x80
+  /* 0x400: Lower EL using AArch64 (user space) */
+  VECTOR el0_sync           /* 0x400 sync: SVC #0 and user faults */
+  VECTOR exc_unhandled      /* 0x480 IRQ: Milestone 1 goes here */
+  VECTOR exc_unhandled
+  VECTOR exc_unhandled
+
+  /* 0x600: Lower EL using AArch32 */
+  VECTOR exc_unhandled
+  VECTOR exc_unhandled
+  VECTOR exc_unhandled
+  VECTOR exc_unhandled
+
+el0_sync:
   SAVE_PT_REGS
   mov x0, sp
   bl el0_sync_handler
   RESTORE_PT_REGS
   eret
-  .balign 0x80
-  b exc_unhandled
-  .balign 0x80
-  b exc_unhandled
-  .balign 0x80
-  b exc_unhandled
 
-  /* 0x600: Lower EL using AArch32 */
-  .balign 0x80
-  b exc_unhandled
-  .balign 0x80
-  b exc_unhandled
-  .balign 0x80
-  b exc_unhandled
-  .balign 0x80
-  b exc_unhandled
-
+/* Print the fault registers and stop. Never returns. */
 exc_unhandled:
-  wfe
-  b exc_unhandled
+  SAVE_PT_REGS
+  mov x0, sp
+  bl trap_panic

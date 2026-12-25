@@ -1,22 +1,40 @@
-# Mission: Computer Networking, from Android Developer to Senior-Level Network Engineering
+# Mission: Junior Android Developer → Mid-Level Network Engineer (2027) → Senior / CCNP (2028)
 
 ## Why
-Move from Junior Android Developer toward senior roles: first a senior software developer who debugs and designs networked systems end to end (sockets → TLS → HTTP/3 → proxies → mobile edge), then a network engineer who can build, automate and troubleshoot production enterprise, data-centre and cloud networks. Seniority itself comes from years of production ownership. This course aims at **senior-level knowledge, interview readiness and a public portfolio** to earn those roles.
+Transition from **Junior Android Developer** into **Mid-Level Network / Cloud Network / NetDevOps Engineering in 2027**, and build **Senior-Level Network Engineering capability + CCNP Enterprise** into 2028—while leveraging an existing JVM/Kotlin/Git software background as a hiring differentiator over CLI-only candidates. Senior job titles require production on-call and change-window ownership; this workspace builds **senior-grade protocol depth, troubleshooting instincts, certifications, and a reproducible public portfolio** to earn the Mid-Level role in 2027 and accelerate to Senior.
 
-## Success looks like
-- **Part 1 done (Steps 1–41) by ~end of April 2027.** Explain and debug any request from Android app to backend: delay, TCP, DNS, TLS 1.3, HTTP/1.1–3, client resilience, mobile edge.
-- **Capstone 1 published (by ~May 2027).** A Java 25 raw-socket HTTP/1.1 server with virtual threads, static files, `/api/*` reverse proxy, `/healthz` and SIGTERM graceful draining, in a public repo.
-- **CCNA 200-301 v2.0 passed (~Q4 2027).** It goes live 2027-02-03 and maps to the first half of Part 2 (switching, VLANs, STP, OSPF, FHRP, NAT/ACLs, wireless, security, automation basics).
-- **A public Containerlab repo** with a working EVPN-VXLAN spine-leaf fabric on FRR (BGP, BFD), reproducible on a Mac.
-- **Part 2 and Capstone 2 completed (~Q1 2028).** An automated multi-site hybrid fabric with chaos-tested failover.
-- **Optional, 2028:** CCNP ENCOR 350-401 or AWS Advanced Networking Specialty, chosen by the job market at that point.
+## Recommended Study Order (NetEng & CCNA Accelerated — 94 Steps)
+Every lesson keeps its stable `Step 1–94` ID (matching `labs/*/step-NN` and reference sheets), studied in four focused stages at **6–8 hours/week** (~26 weeks for all 94 steps):
+
+1. **Stage 1 · Core Packet, Transport, DNS, HTTP & TLS Foundations (28 steps, ~35 h · Weeks 1–5, Jan–early Feb 2027)**
+   `Steps 1–24` → `Steps 30–32` → `Step 39` (Diagnostic Playbook).
+   *Checkpoint:* Pass the free **CompTIA Network+ (`N10-009`)** readiness self-check without paying \$399 for the exam.
+2. **Stage 2 · Core Enterprise Network Engineering & CCNA v2.0 (28 steps, ~55 h · Weeks 6–14, Feb–Apr 2027)**
+   `Steps 42–69` (Linux `iproute2`/`netns`/`nftables` in OrbStack → Containerlab/FRR → Optics/LACP → Switching, VLANs, SVIs, STP/RSTP/MSTP, OSPF, FHRP, IS-IS/BFD → BGP, RPKI, MPLS L3VPN/VRFs, VXLAN, MP-BGP EVPN → Firewalls, IPsec/WireGuard, NGFW/SD-WAN, QoS, AI/RoCEv2 Fabrics, Telemetry, Observability, 802.1X/AAA, Wi-Fi 7, Multicast, Enterprise Design & Interleaved Review).
+   *Milestone:* **Pass Cisco CCNA `200-301 v2.0` (~May 2027).**
+3. **Stage 3 · Cloud VPC, Kubernetes/eBPF, NetDevOps & Hybrid Capstone 2 (25 steps, ~50 h · Weeks 15–22, May–Jul 2027)**
+   `Steps 70–94` (SDN → Cloud VPC, Regional NAT, SG/NACL, TGW, PrivateLink, Direct Connect/VPN, Anycast/CDN, ALB/NLB → Kubernetes CNI, `nftables` `kube-proxy`, Gateway API & NetworkPolicy, Cilium eBPF, Istio Ambient Mesh → YANG/NETCONF/gNMI, Python Netmiko/NAPALM/Nornir, Ansible, Terraform/OpenTofu & Batfish → 3 Outage Autopsies + Agentic AI NetOps Guardrails → **Capstone 2 Hybrid Fabric** → **Step 94 Final Master Challenge**).
+   *Milestone:* **Publish Containerlab EVPN-VXLAN + Hybrid Fabric portfolio repo & start Mid-Level Network / Cloud Network / NetDevOps interviews (~Jul–Aug 2027).**
+4. **Stage 4 · App/Mobile Edge, L7 Proxies & Raw-Socket Server Capstone 1 (13 steps, ~25 h · Weeks 23–26, Aug 2027)**
+   `Steps 25–29` (Cookies/CSRF, CORS, HTTP/2, HTTP/3 & QUIC, WebSockets/SSE) → `Steps 33–38` (gRPC, Client Resilience, Dev Review, Mobile/Android Edge, Reverse Proxies & Draining, URL Synthesis) → `Steps 40–41` (**Capstone 1**).
+   *Milestone:* **Publish Capstone 1 (Java 25 virtual-thread HTTP/1.1 server + `/api/*` proxy + `/healthz` + `SIGTERM` drain)** to prove full-stack L1–L7 authority.
+
+## Certification Ladder (Option A — High-ROI Path)
+- **Skip paid CompTIA Network+ (`N10-009`, \$399):** Overlaps ~85% with CCNA and carries lower hiring weight for Network Engineer roles; use [`reference/cert-roadmap-2027.html`](reference/cert-roadmap-2027.html) as a free self-check after Stage 1.
+- **#1 · Cisco CCNA `200-301 v2.0` (\$300 · Target: ~May 2027):** Live from `2027-02-03`. Directly covered by Stage 1 + Stage 2 (plus Step 88 Ansible & Step 92 §6 Agentic/GenAI NetOps).
+- **#2 · Cisco CCNP Enterprise (`1 Core + 1 Concentration` · Target: Q4 2027 – H1 2028):**
+  - **Core:** `350-401 ENCOR v1.2` (\$400 · Target: **~Nov/Dec 2027**; earns Cisco Enterprise Core Specialist badge immediately).
+  - **Concentration (\$300 · Target: Q1/H1 2028 — pick one matching your first NetEng role):**
+    - `300-435 ENAUTO` (NetDevOps: Python, YANG, NETCONF/RESTCONF, Ansible — fastest leverage of your Java/Kotlin background),
+    - `300-410 ENARSI` (Advanced Routing: deep BGP/OSPF/MP-BGP, MPLS L3VPN, redistribution, route-maps), or
+    - `300-440 ENCC` (Cloud Connectivity: AWS/Azure IPsec, Direct Connect, TGW, SD-WAN cloud on-ramp) — *or pair CCNA + ENCOR with **AWS Certified Advanced Networking – Specialty (`ANS-C01`)** for Cloud/Platform Network Engineering*.
 
 ## Constraints
-- About **3–5 hours per week**. Realistic lesson length is 60–90 min (Part 1) and 90–180 min (Part 2), about 150–220 hours in total.
-- macOS Apple Silicon. OpenJDK 25 and Homebrew. OrbStack/Docker plus Containerlab (in a Linux VM) for Part 2 labs. No paid cloud account assumed; cloud lessons use free local replicas where possible.
-- Starts from zero networking knowledge; strong in Kotlin/Java, HTTP clients and REST.
+- **6–8 hours per week** (~165–200 hours total across 94 steps: ~60–90 min per Part 1 step, ~90–180 min per Part 2 step).
+- macOS Apple Silicon, OpenJDK 25, Homebrew, Wireshark, plus OrbStack Ubuntu VM (`clab`) running Docker and Containerlab for Part 2 labs. Zero paid cloud account required.
+- Starts from zero networking background; strong in Kotlin/Java, HTTP clients, and REST.
 
 ## Out of scope
-- Vendor-specific exam cramming beyond CCNA (no CCIE-depth Cisco CLI memorisation).
-- Radio/RF engineering beyond what an enterprise network engineer needs for Wi-Fi design.
-- Writing production network operating systems or ASIC programming.
+- Paying for entry-level IT generalist exams (CompTIA A+ / Network+) unless required by a DoD 8570/8140 employer.
+- CCIE-level vendor CLI trivia memorisation or ASIC/NOS kernel driver development.
+- Deep RF physics beyond enterprise 802.11ax/be Wi-Fi design and troubleshooting.

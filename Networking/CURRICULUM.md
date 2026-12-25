@@ -1,22 +1,21 @@
-# Course Curriculum: the 94-Step Map
+# Course Curriculum: the 94-Step Map (2027 NetEng-Accelerated Edition)
 
-Two parts take a **Junior Android Developer** to senior-level knowledge: **Part 1 (Steps 1–41)** makes you a senior software developer who can debug any request from an Android app to a backend; **Part 2 (Steps 42–94)** makes you a network engineer who builds, automates and troubleshoots enterprise, data-centre and cloud networks. The map is benchmarked against `roadmap.sh/network-engineer`, and Part 2's first half maps to the CCNA 200-301 v2.0 blueprint (live 2027-02-03).
+Designed to take a **Junior Android Developer** to **Mid-Level Network / Cloud Network / NetDevOps Engineer in 2027** and **Senior-Level Network Engineering + CCNP Enterprise into 2028**, benchmarked against `roadmap.sh/network-engineer`, **Cisco CCNA 200-301 v2.0** (live 2027-02-03), and **Cisco CCNP ENCOR 350-401 v1.2**.
 
 ## How to use this map
-- **Learners see Step N.** Steps follow `scripts/lesson-order.txt`; filenames keep their old `00NN` numbers so links and saved progress stay stable. Open a step with `./scripts/open-lesson.sh N` and tick it on `index.html`.
-- **Every step runs the same loop:** read, do the hands-on part (macOS Terminal in Part 1, the OrbStack Linux VM and Containerlab in Part 2), do the graded lab, take the quiz, write the free-recall answer from memory, then read the primary source. Review steps interleave earlier material on purpose.
-- **Pace:** about 3–5 hours a week. Part 1 steps take 60–90 min, Part 2 steps 90–180 min; about 150–220 hours in total.
-- **Row format:** Step N · Title — what it covers (CCNA v2.0 blueprint sections, where the lesson maps to them). ✦ marks the five sessions added in the v4 overhaul (Steps 55, 62, 64, 68, 82).
+- **Learners see Step N.** Steps keep their stable `1–94` numbers from `scripts/lesson-order.txt` (matching every `labs/*/step-NN` folder and glossary tag), while `index.html` and `assets/progress.js` guide you along the **4-Stage NetEng-Accelerated Study Order** below by default (or toggle to sequential `1→94` anytime).
+- **Every step runs the same loop:** read, run the hands-on steps (macOS Terminal in Part 1, OrbStack Linux VM + Containerlab in Part 2), pass the graded Java 25 lab, take the persisted quiz, write the free-recall + spaced-review answers from memory, read the primary source, and click **Mark Step N complete** right inside the lesson.
+- **Pace:** **6–8 hours a week** (~165–200 hours total: 60–90 min per Part 1 step, 90–180 min per Part 2 step — finishing all 94 steps in ~26 weeks, Jan–Aug 2027).
+- **Row format:** Step N · Title — what it covers (CCNA v2.0 blueprint sections where mapped). ✦ marks the five sessions added in v4 (Steps 55, 62, 64, 68, 82).
 
-## Milestones (from `MISSION.md`)
-| When | Milestone |
-|---|---|
-| ~end of April 2027 | Part 1 done (Steps 1–41) |
-| ~May 2027 | Capstone 1 published: Java 25 raw-socket HTTP/1.1 server with virtual threads, static files, `/api/*` reverse proxy, `/healthz` and SIGTERM draining (Steps 40–41) |
-| ~Q4 2027 | CCNA 200-301 v2.0 passed, after Part 2's switching, routing, security, wireless and automation steps |
-| during Part 2 | A public Containerlab repo with an EVPN-VXLAN spine-leaf fabric on FRR (BGP, BFD), reproducible on a Mac (Steps 43–57) |
-| ~Q1 2028 | Part 2 and Capstone 2 completed: an automated multi-site hybrid fabric with chaos-tested failover (Step 93) |
-| optional, 2028 | CCNP ENCOR 350-401 or AWS Advanced Networking Specialty, chosen by the job market then |
+## Recommended 4-Stage Study Order & 2027 Certification Milestones (`MISSION.md`)
+| Stage & Window (6–8 h/wk) | Steps to Complete | Certification / Career Milestone |
+|---|---|---|
+| **Stage 1 · Foundations** (~Weeks 1–5, Jan–early Feb 2027) | `Steps 1–24` → `Steps 30–32` → `Step 39` *(28 steps)* | Pass free **CompTIA Network+ (`N10-009`)** self-check in [`reference/cert-roadmap-2027.html`](reference/cert-roadmap-2027.html) (save \$399 exam fee) |
+| **Stage 2 · Core NetEng & CCNA** (~Weeks 6–14, Feb–Apr 2027) | `Steps 42–69` *(28 steps; skim Step 88 & Step 92 §6 before exam day)* | **Pass Cisco CCNA `200-301 v2.0` (~May 2027)** + publish FRR/Containerlab OSPF & EVPN labs |
+| **Stage 3 · Cloud, K8s, NetDevOps & Hybrid Capstone 2** (~Weeks 15–22, May–Jul 2027) | `Steps 70–94` *(25 steps, incl. Outage Autopsies, Capstone 2 & Final Exam)* | **Publish Capstone 2 Multi-Site Hybrid Fabric repo → Apply for Mid-Level NetEng / Cloud NetEng / NetDevOps roles (~Jul–Aug 2027)** |
+| **Stage 4 · App/Mobile Edge & Capstone 1** (~Weeks 23–26, Aug 2027) | `Steps 25–29` → `Steps 33–38` → `Steps 40–41` *(13 steps)* | **Publish Capstone 1 (Java 25 virtual-thread HTTP/1.1 server + `/api/*` proxy + `SIGTERM` drain)** |
+| **Stage 5 · CCNP Enterprise** (Sep 2027 – H1 2028) | Targeted lab review + Cisco ENCOR / concentration practice | **Pass CCNP `350-401 ENCOR v1.2` (~Q4 2027)** + **`300-435 ENAUTO` / `300-410 ENARSI` / `300-440 ENCC`** *(or AWS `ANS-C01`)* in **H1 2028** |
 
 ---
 

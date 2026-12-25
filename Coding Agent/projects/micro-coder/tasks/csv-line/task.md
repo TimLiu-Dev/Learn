@@ -1,0 +1,1 @@
+split_line() reads one line of a CSV export. Our partner now sends fields in double quotes, and the import breaks. A quoted field may contain commas. Two double quotes inside a quoted field mean one double quote. Spaces belong to the field. A quote that is never closed raises ValueError. Do not use the csv module: this file also runs on a device that does not have it.

@@ -1,21 +1,26 @@
-# Mission: Junior Android Developer to Senior Go Cloud Engineer (2027)
+# Mission: Junior Android &rarr; Mid-Level Go Cloud Engineer (2027) &rarr; Senior
 
 ## Why
-Transition from a Junior Android Developer background (Kotlin/Java, mobile REST clients, Room/SQLite) into a 2027-ready Senior Go Cloud & Distributed Systems Engineer. Build the missing bridge—idiomatic Go semantics, automated testing, `net/http` servers, SQL modeling, and Linux container mechanics—then master Go runtime internals, resilient microservices, Kubernetes production operations, and an interview-defensible distributed capstone.
+Move from a junior Android role to a **mid-level Go cloud engineer job in 2027**, and to senior after that. The course teaches the knowledge and gives practice on a real service. Senior also needs time running production systems, which only a job can give.
 
 ## Success looks like
-- Write idiomatic, race-free, tested Go services (`go test -race`, table-driven tests, `testing/synctest`, `net/http`, `pgx` + `sqlc`) without importing JVM/Android OOP anti-patterns.
-- Profile and tune Go services for cloud production using escape analysis, memory layout, `sync.Pool`, Go 1.25+ container-aware `GOMAXPROCS`, `GOMEMLIMIT`, and PGO.
-- Build and operate resilient cloud microservices (ConnectRPC/gRPC, SSE streaming, circuit breakers, transactional outbox, OpenTelemetry, eBPF profiling, Kubernetes, and Terraform).
-- Complete, test (`go test -race -bench=.`), and defend the **CloudScale Ledger** capstone project for Senior/Staff Go Cloud roles.
+**Stage 1, mid-level (2027)**
+- Write idiomatic, tested, race-free Go services with `net/http`, PostgreSQL (`pgx` + `sqlc`), `context` and structured logs, without looking up the basics.
+- Ship the CloudScale Ledger through Milestone 5: real database and outbox, integration tests, login, CI, Kubernetes, tracing and an AWS deployment made with Terraform.
+- Explain every design choice in that project, with numbers measured by the learner, and pass mid-level interviews.
+
+**Stage 2, toward senior (alongside a job)**
+- Diagnose production problems with profiles and traces, and explain how the Go runtime behaves under load.
+- Build event-driven systems that stay correct when processes and networks fail.
+- Extend the platform (controllers, supply chain, progressive delivery) and lead through design documents and incident reviews.
 
 ## Constraints
-- **Bridge first, no fluff**: Leverage Kotlin/Java programming intuition (skip "what is an `if` statement"), while thoroughly teaching Go-specific semantics (value/pointer semantics, slices, error values, CSP concurrency) and Linux/cloud fundamentals Android devs haven't operated.
-- **2027 Standards**: Calibrated to Go 1.23–1.27 (`iter.Seq`, Swiss Tables, `weak.Pointer`, `testing/synctest`, native container-aware `GOMAXPROCS`, `new(expr)`, `errors.AsType`) and CNCF open standards.
-- **Real verification**: Every lesson pairs an interactive browser lesson (honest static pre-checks + balanced A/B/C/D rationale quizzes) with real runnable Go labs and `_test.go` suites in `./labs/` verified via `go test -race`.
-- **Adaptive rollout**: Module 00 (bridge) + Modules 01–02 + Capstone are ready immediately; Modules 03–06 are generated step-by-step based on verified mastery in `./learning-records/`.
+- **Starting point**: junior Android developer. Knows Kotlin or Java basics, Retrofit, some Room and coroutines. New to Go, servers, Linux containers, SQL at depth and cloud.
+- **Order**: what the daily job needs comes first. Runtime internals wait until there is a real service to profile.
+- **Real verification**: each lesson has a browser pre-check (text scan only), quizzes, and a real Go lab with tests in `labs/`.
+- **All 41 lessons are written** (since 2026-12-24, at the learner's request). Adapt them, and add practice, based on `learning-records/`.
+- **Current Go**: calibrated to Go 1.27. Go releases every February and August, so recheck when a module is written.
 
 ## Out of scope
-- Generic CS 101 syntax tutorials (basic loops, conditionals, boolean logic).
-- Legacy Go web-framework churn (`Beego`, `Buffalo`, `Fiber`, `Echo`), heavy reflection ORMs (`GORM`), `go plugin`, `encoding/xml`, SSR HTML templates, and deep `CGO`.
-- Mobile/Android UI topics or proprietary cloud vendor lock-in.
+- Web framework tours (Gin, Echo, Fiber), heavy ORMs, `plugin`, CGO, HTML templates and GUI toolkits.
+- Topics the sibling courses teach in depth: SQL theory, networking, Linux administration, algorithms, behavioral interviews.

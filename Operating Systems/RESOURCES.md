@@ -20,12 +20,22 @@
   Reference for `s2idle`, `cpuidle`, `wakeup_source`, `schedutil`, and Intelligent Power Allocation (IPA).
 - [Reference: man7 signal-safety(7) & ELF / Bionic Linker Docs](https://man7.org/linux/man-pages/man7/signal-safety.7.html)
   Authoritative list of async-signal-safe primitives, `rt_sigreturn`, and `bionic` ELF/RELRO linker rules.
+- [Book: _The Linux Kernel Module Programming Guide_](https://sysprog21.github.io/lkmpg/)
+  Small modules for current kernels, step by step. Use for: Lesson 21 and the practice modules.
+- [Official Docs: Generic Kernel Image and Android Common Kernels](https://source.android.com/docs/core/architecture/kernel/android-common)
+  Which kernel branches Android uses and how long they are supported. Use for: GKI, KMI, `android17-6.18`.
+- [Official Docs: Kernel Development Tools](https://docs.kernel.org/dev-tools/index.html)
+  KASAN, KCSAN, KUnit, lockdep and others. Use for: Lesson 22.
+- [Official Docs: Submitting Patches](https://docs.kernel.org/process/submitting-patches.html)
+  The rules for a patch that maintainers accept. Use for: Lesson 22 and the first contribution.
+- [Brendan Gregg: Linux Performance](https://www.brendangregg.com/linuxperf.html)
+  Method and tools for performance work. Use for: Lessons 15 and 16.
 
 ## Wisdom (Communities)
 
 - [LWN.net (Linux Weekly News)](https://lwn.net/Kernel/)
   Deep, peer-reviewed journalism on Linux kernel patches (EEVDF, MGLRU, `io_uring`, `sched_ext`, Rust-in-Linux). Use for: understanding *why* kernel designs evolved.
-- [r/osdev & OSDev Wiki](https://wiki.osdev.org/)
+- [OSDev Wiki and forum](https://wiki.osdev.org/)
   Active systems/kernel-building practitioner community. Use for: QEMU bare-metal bring-up, ELF loading, linker scripts, and `AegisOS-64` debugging.
-- [Systems & Kernel Engineering Discord / mailing lists (LKML)](https://lore.kernel.org/)
+- [Linux kernel mailing lists (lore.kernel.org)](https://lore.kernel.org/)
   Primary Linux kernel patch review archive for reading real senior maintainer code reviews.

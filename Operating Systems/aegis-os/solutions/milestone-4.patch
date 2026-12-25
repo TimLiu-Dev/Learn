@@ -1,0 +1,832 @@
+diff --git a/Makefile b/Makefile
+index 7be88f0..593c060 100644
+--- a/Makefile
++++ b/Makefile
+@@ -9,6 +9,11 @@ ARM_CFLAGS  = -std=c11 -Wall -Wextra -Werror -ffreestanding -nostdlib -mgeneral-
+ # gic-version=3 is needed: the default on -M virt is a GICv2, which has no ICC_* registers
+ QEMU       ?= qemu-system-aarch64
+ QEMU_FLAGS  = -M virt,gic-version=3 -cpu cortex-a72 -nographic -m 256M
++# The disk. QEMU uses the old version of the MMIO interface unless you switch it off.
++QEMU_FLAGS += -global virtio-mmio.force-legacy=false
++QEMU_FLAGS += -drive if=none,file=build/disk.img,format=raw,readonly=on,id=d0 -device virtio-blk-device,drive=d0
++
++USER_PROGS = init hello
+ 
+ HOST_TEST_SRCS = \
+ 	kernel/uart.c \
+@@ -19,6 +24,7 @@ HOST_TEST_SRCS = \
+ 	kernel/ipc_binder.c \
+ 	kernel/vfs.c \
+ 	kernel/io_ring.c \
++	kernel/elf.c \
+ 	tests/test_kernel_subsystems.c
+ 
+ ARM_OBJS = \
+@@ -38,10 +44,12 @@ ARM_OBJS = \
+ 	build/task.o \
+ 	build/mmu.o \
+ 	build/proc.o \
+-	build/user_image.o \
++	build/blk.o \
++	build/elf.o \
++	build/exec.o \
+ 	build/main.o
+ 
+-.PHONY: all test-host check-arm64 build-arm64 run debug test-qemu clean
++.PHONY: all test-host check-arm64 build-arm64 disk run debug test-qemu clean
+ 
+ all: test-host check-arm64
+ 
+@@ -71,25 +79,33 @@ check-arm64: build
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/task.c -o build/task.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/mmu.c -o build/mmu.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/proc.c -o build/proc.o
++	$(ARM_CC) $(ARM_CFLAGS) -c kernel/blk.c -o build/blk.o
++	$(ARM_CC) $(ARM_CFLAGS) -c kernel/elf.c -o build/elf.o
++	$(ARM_CC) $(ARM_CFLAGS) -c kernel/exec.c -o build/exec.o
+ 	$(ARM_CC) $(ARM_CFLAGS) -c kernel/main.c -o build/main.o
+-	$(ARM_CC) $(ARM_CFLAGS) -c user/init.c -o build/user_init.o
+ 	$(ARM_CC) -c user/start.S -o build/user_start.o
++	for p in $(USER_PROGS); do $(ARM_CC) $(ARM_CFLAGS) -c user/$$p.c -o build/user_$$p.o || exit 1; done
+ 
+ # Link full QEMU ELF binary (requires lld / aarch64-elf-ld)
+ build-arm64: check-arm64
+-	$(ARM_LD) -T user/user.ld --oformat binary -o build/init.bin build/user_start.o build/user_init.o
+-	$(ARM_CC) -c arch/arm64/user_image.S -o build/user_image.o
+ 	$(ARM_LD) -T arch/arm64/linker.ld -o build/aegis.elf $(ARM_OBJS)
+ 
++# The disk is a tar archive with the user programs, and one file that is broken on purpose
++disk: check-arm64
++	rm -rf build/disk && mkdir -p build/disk
++	for p in $(USER_PROGS); do $(ARM_LD) -s -z max-page-size=4096 -T user/user.ld -o build/disk/$$p.elf build/user_start.o build/user_$$p.o || exit 1; done
++	head -c 200 build/disk/hello.elf > build/disk/broken.elf
++	cd build/disk && COPYFILE_DISABLE=1 tar --format=ustar -cf ../disk.img *.elf
++
+ # Quit QEMU with Ctrl-A, then X
+-run: build-arm64
++run: build-arm64 disk
+ 	$(QEMU) $(QEMU_FLAGS) -kernel build/aegis.elf
+ 
+ # Wait for a debugger on port 1234: lldb build/aegis.elf -o "gdb-remote 1234"
+-debug: build-arm64
++debug: build-arm64 disk
+ 	$(QEMU) $(QEMU_FLAGS) -s -S -kernel build/aegis.elf
+ 
+-test-qemu: build-arm64
++test-qemu: build-arm64 disk
+ 	python3 tests/run_qemu_tests.py $(QEMU) $(QEMU_FLAGS) -kernel build/aegis.elf
+ 
+ clean:
+diff --git a/arch/arm64/user_image.S b/arch/arm64/user_image.S
+deleted file mode 100644
+index 1405ff7..0000000
+--- a/arch/arm64/user_image.S
++++ /dev/null
+@@ -1,8 +0,0 @@
+-/* The first user program, inside the kernel. Milestone 4 reads it from a disk. */
+-.section .rodata
+-.global user_image_start
+-.global user_image_end
+-.balign 4096
+-user_image_start:
+-  .incbin "build/init.bin"
+-user_image_end:
+diff --git a/include/aegis/kernel.h b/include/aegis/kernel.h
+index 81c452c..919ce11 100644
+--- a/include/aegis/kernel.h
++++ b/include/aegis/kernel.h
+@@ -112,10 +112,9 @@ void task_exit(void);
+ 
+ /* ---------------- Processes & MMU (Milestone 3) ---------------- */
+ #define USER_BASE        0x100000000ULL /* 4 GB: far away from devices and RAM */
+-#define USER_DATA        0x100010000ULL
+ #define USER_STACK_TOP   0x140000000ULL
+ #define USER_STACK_BYTES 0x10000ULL
+-#define PROC_MAX_REGIONS 4
++#define PROC_MAX_REGIONS 5 /* a stack and up to 4 segments */
+ 
+ /* A part of the address space. Bytes behind file_len are zero. */
+ struct vm_region {
+@@ -142,9 +141,13 @@ int       mmu_break_cow(uint64_t *l1, uint64_t va);
+ int       mmu_fork(uint64_t *parent, uint64_t *child);
+ void      mmu_free(uint64_t *l1);
+ void     *frame_alloc(void);
++void      frame_free(void *frame);
++void     *pages_alloc(uint32_t order);
++void      pages_free(void *pages, uint32_t order);
+ uint32_t  frames_used(void);
+ 
+-int  proc_create(const struct vm_region *regions, uint64_t entry); /* returns the pid */
++int  proc_create(uint64_t *l1, const struct vm_region *regions, uint64_t entry, uint64_t sp); /* returns the pid */
++bool proc_load_regions(uint64_t *l1, struct vm_region *regions);
+ int  proc_fork(void);
+ void proc_exit(int code);
+ int  proc_wait(uint32_t pid, int *code);
+@@ -154,6 +157,14 @@ uint64_t *proc_table(int slot);
+ uint32_t  proc_pid(void);
+ uint32_t  proc_cow_copies(void);
+ 
++/* ---------------- Disk & ELF (Milestone 4) ---------------- */
++int  blk_init(void);
++int  blk_read(uint64_t sector, void *buf, uint32_t sectors);
++bool blk_irq(uint32_t intid);
++void gic_enable_shared(uint32_t intid);
++int  elf_parse(const uint8_t *file, size_t size, struct vm_region *regions, int max, uint64_t *entry);
++int  proc_spawn(const char *name); /* returns the pid */
++
+ /* ---------------- Futex ---------------- */
+ #define FUTEX_WAIT 0
+ #define FUTEX_WAKE 1
+diff --git a/include/aegis/types.h b/include/aegis/types.h
+index e6473c5..7c077a2 100644
+--- a/include/aegis/types.h
++++ b/include/aegis/types.h
+@@ -30,7 +30,9 @@ typedef _Bool              bool;
+ /* POSIX-compatible negative errno values */
+ #define EPERM   1
+ #define ENOENT  2
++#define EIO     5
+ #define E2BIG   7
++#define ENOEXEC 8
+ #define EBADF   9
+ #define EAGAIN  11
+ #define ENOMEM  12
+diff --git a/kernel/blk.c b/kernel/blk.c
+new file mode 100644
+index 0000000..c70b291
+--- /dev/null
++++ b/kernel/blk.c
+@@ -0,0 +1,151 @@
++#include "aegis/kernel.h"
++
++/* VirtIO block device, registers in memory (MMIO), version 2 of the interface.
++ * QEMU virt has 32 slots, and slot n uses the shared interrupt 48 + n.
++ * Specification: "Virtio Over MMIO", "Split Virtqueues", "Block Device". */
++#define SLOT_BASE(n) (0x0A000000ULL + 0x200ULL * (n))
++#define SLOTS        32U
++#define SLOT_INTID   48U
++
++#define R_MAGIC         0x000U
++#define R_VERSION       0x004U
++#define R_DEVICE_ID     0x008U
++#define R_FEATURES      0x020U
++#define R_FEATURES_SEL  0x024U
++#define R_QUEUE_SEL     0x030U
++#define R_QUEUE_NUM_MAX 0x034U
++#define R_QUEUE_NUM     0x038U
++#define R_QUEUE_READY   0x044U
++#define R_QUEUE_NOTIFY  0x050U
++#define R_INT_STATUS    0x060U
++#define R_INT_ACK       0x064U
++#define R_STATUS        0x070U
++#define R_QUEUE_DESC    0x080U
++#define R_QUEUE_AVAIL   0x090U
++#define R_QUEUE_USED    0x0A0U
++
++#define ST_ACKNOWLEDGE 1U
++#define ST_DRIVER      2U
++#define ST_DRIVER_OK   4U
++#define ST_FEATURES_OK 8U
++
++#define DESC_NEXT  1U /* the request goes on in descriptor "next" */
++#define DESC_WRITE 2U /* the device writes to this buffer */
++
++#define QUEUE_LEN 4U /* a power of 2, and at least 3 */
++
++struct virtq_desc {
++  uint64_t addr;
++  uint32_t len;
++  uint16_t flags;
++  uint16_t next;
++};
++struct virtq_avail {
++  uint16_t flags;
++  uint16_t idx;
++  uint16_t ring[QUEUE_LEN];
++};
++struct virtq_used {
++  uint16_t flags;
++  uint16_t idx;
++  struct { uint32_t id, len; } ring[QUEUE_LEN];
++};
++struct blk_header {
++  uint32_t type; /* 0: read */
++  uint32_t reserved;
++  uint64_t sector;
++};
++
++static struct virtq_desc g_desc[QUEUE_LEN] __attribute__((aligned(16)));
++static struct virtq_avail g_avail __attribute__((aligned(16)));
++static struct virtq_used g_dev_used __attribute__((aligned(16)));
++static struct blk_header g_header;
++static volatile uint8_t g_status;
++
++static uint64_t g_base;            /* 0: no disk */
++static volatile uint32_t g_irqs;   /* futex word: counts interrupts */
++static volatile uint32_t g_busy;   /* futex word: one request at a time */
++
++static volatile uint32_t *reg(uint32_t offset) {
++  return (volatile uint32_t *)(uintptr_t)(g_base + offset);
++}
++
++static void set_queue_address(uint32_t offset, const void *p) {
++  uint64_t a = (uint64_t)(uintptr_t)p;
++  *reg(offset) = (uint32_t)a;
++  *reg(offset + 4U) = (uint32_t)(a >> 32);
++}
++
++int blk_init(void) {
++  uint32_t slot = 0;
++  for (; slot < SLOTS; slot++) {
++    g_base = SLOT_BASE(slot);
++    if (*reg(R_MAGIC) == 0x74726976U && *reg(R_VERSION) == 2U && *reg(R_DEVICE_ID) == 2U) break;
++  }
++  if (slot == SLOTS) {
++    g_base = 0;
++    return -ENOENT;
++  }
++
++  *reg(R_STATUS) = 0; /* reset */
++  *reg(R_STATUS) = ST_ACKNOWLEDGE | ST_DRIVER;
++  *reg(R_FEATURES_SEL) = 0;
++  *reg(R_FEATURES) = 0;
++  *reg(R_FEATURES_SEL) = 1;
++  *reg(R_FEATURES) = 1; /* bit 32: VIRTIO_F_VERSION_1, the only feature we need */
++  *reg(R_STATUS) = ST_ACKNOWLEDGE | ST_DRIVER | ST_FEATURES_OK;
++
++  *reg(R_QUEUE_SEL) = 0;
++  if (!(*reg(R_STATUS) & ST_FEATURES_OK) || *reg(R_QUEUE_NUM_MAX) < QUEUE_LEN) {
++    g_base = 0;
++    return -EINVAL;
++  }
++  *reg(R_QUEUE_NUM) = QUEUE_LEN;
++  set_queue_address(R_QUEUE_DESC, g_desc);
++  set_queue_address(R_QUEUE_AVAIL, &g_avail);
++  set_queue_address(R_QUEUE_USED, &g_dev_used);
++  *reg(R_QUEUE_READY) = 1;
++  *reg(R_STATUS) = ST_ACKNOWLEDGE | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK;
++  gic_enable_shared(SLOT_INTID + slot);
++  return 0;
++}
++
++bool blk_irq(uint32_t intid) {
++  if (!g_base || intid != SLOT_INTID + (uint32_t)((g_base - SLOT_BASE(0)) / 0x200ULL)) return false;
++  *reg(R_INT_ACK) = *reg(R_INT_STATUS);
++  g_irqs++;
++  task_futex_wake(&g_irqs, AEGIS_MAX_WAITERS);
++  return true;
++}
++
++/* Sleeps until the device is done. buf must be kernel memory. */
++int blk_read(uint64_t sector, void *buf, uint32_t sectors) {
++  if (!g_base) return -ENOENT;
++  uint64_t flags = irq_save();
++  while (g_busy) task_futex_wait(&g_busy, 1);
++  g_busy = 1;
++
++  g_header = (struct blk_header){ .type = 0, .sector = sector };
++  g_status = 0xFF;
++  g_desc[0] = (struct virtq_desc){ (uint64_t)(uintptr_t)&g_header, sizeof(g_header), DESC_NEXT, 1 };
++  g_desc[1] = (struct virtq_desc){ (uint64_t)(uintptr_t)buf, sectors * 512U, DESC_NEXT | DESC_WRITE, 2 };
++  g_desc[2] = (struct virtq_desc){ (uint64_t)(uintptr_t)&g_status, 1, DESC_WRITE, 0 };
++
++  /* The device must see the descriptors before the new index, and the index before the notify */
++  volatile uint16_t *used_idx = &g_dev_used.idx;
++  uint16_t before = *used_idx;
++  g_avail.ring[g_avail.idx % QUEUE_LEN] = 0; /* the chain starts at descriptor 0 */
++  __asm__ volatile("dmb ishst" : : : "memory");
++  *(volatile uint16_t *)&g_avail.idx = (uint16_t)(g_avail.idx + 1U);
++  __asm__ volatile("dsb sy" : : : "memory");
++  *reg(R_QUEUE_NOTIFY) = 0;
++
++  while (*used_idx == before) task_futex_wait(&g_irqs, g_irqs);
++  __asm__ volatile("dmb ishld" : : : "memory"); /* read the data only after the index */
++  int r = g_status == 0 ? 0 : -EIO;
++
++  g_busy = 0;
++  task_futex_wake(&g_busy, 1);
++  irq_restore(flags);
++  return r;
++}
+diff --git a/kernel/elf.c b/kernel/elf.c
+new file mode 100644
+index 0000000..acdf608
+--- /dev/null
++++ b/kernel/elf.c
+@@ -0,0 +1,75 @@
++#include "aegis/kernel.h"
++
++/* The parts of ELF64 that a loader needs. See elf(5). */
++struct elf_header {
++  uint8_t  ident[16];
++  uint16_t type;
++  uint16_t machine;
++  uint32_t version;
++  uint64_t entry;
++  uint64_t phoff;
++  uint64_t shoff;
++  uint32_t flags;
++  uint16_t ehsize;
++  uint16_t phentsize;
++  uint16_t phnum;
++  uint16_t shentsize;
++  uint16_t shnum;
++  uint16_t shstrndx;
++};
++struct elf_segment {
++  uint32_t type;
++  uint32_t flags;
++  uint64_t offset;
++  uint64_t vaddr;
++  uint64_t paddr;
++  uint64_t filesz;
++  uint64_t memsz;
++  uint64_t align;
++};
++
++#define PT_LOAD    1U
++#define PF_X       1U
++#define PF_W       2U
++#define ET_EXEC    2U
++#define EM_AARCH64 183U
++
++#define PAGE_DOWN(x) ((x) & ~(AEGIS_PAGE_SIZE - 1ULL))
++#define PAGE_UP(x)   PAGE_DOWN((x) + AEGIS_PAGE_SIZE - 1ULL)
++
++/* The file comes from outside, so every number in it may be a lie. All checks
++ * are written as "a > limit - b", because "a + b > limit" can overflow.
++ * Fills up to max regions. Returns how many, or -ENOEXEC. */
++int elf_parse(const uint8_t *file, size_t size, struct vm_region *regions, int max, uint64_t *entry) {
++  static const uint8_t magic[7] = { 0x7F, 'E', 'L', 'F', 2 /* 64 bit */, 1 /* little endian */, 1 };
++  if (size < sizeof(struct elf_header)) return -ENOEXEC;
++  const struct elf_header *eh = (const struct elf_header *)(const void *)file;
++  for (int i = 0; i < 7; i++) {
++    if (eh->ident[i] != magic[i]) return -ENOEXEC;
++  }
++  if (eh->type != ET_EXEC || eh->machine != EM_AARCH64) return -ENOEXEC;
++  if (eh->phentsize != sizeof(struct elf_segment) || eh->phoff % 8U != 0) return -ENOEXEC;
++  if (eh->phoff > size || eh->phnum > (size - eh->phoff) / sizeof(struct elf_segment)) return -ENOEXEC;
++
++  const struct elf_segment *seg = (const struct elf_segment *)(const void *)(file + eh->phoff);
++  uint64_t stack_low = USER_STACK_TOP - USER_STACK_BYTES;
++  bool entry_ok = false;
++  int n = 0;
++  for (uint32_t i = 0; i < eh->phnum; i++, seg++) {
++    if (seg->type != PT_LOAD || seg->memsz == 0) continue;
++    if (n == max) return -ENOEXEC;
++    if (seg->filesz > seg->memsz || seg->offset > size || seg->filesz > size - seg->offset) return -ENOEXEC;
++    if (seg->vaddr < USER_BASE || seg->vaddr >= stack_low || seg->memsz > stack_low - seg->vaddr) return -ENOEXEC;
++    bool write = (seg->flags & PF_W) != 0, exec = (seg->flags & PF_X) != 0;
++    if (write && exec) return -ENOEXEC; /* W^X */
++    uint64_t end = seg->vaddr + seg->memsz;
++    for (int j = 0; j < n; j++) { /* one page cannot have the permissions of two segments */
++      if (PAGE_DOWN(seg->vaddr) < PAGE_UP(regions[j].end) && PAGE_DOWN(regions[j].start) < PAGE_UP(end)) return -ENOEXEC;
++    }
++    regions[n++] = (struct vm_region){ seg->vaddr, end, file + seg->offset, seg->filesz, write, exec };
++    if (exec && eh->entry >= seg->vaddr && eh->entry < end) entry_ok = true;
++  }
++  if (!entry_ok) return -ENOEXEC;
++  *entry = eh->entry;
++  return n;
++}
+diff --git a/kernel/exec.c b/kernel/exec.c
+new file mode 100644
+index 0000000..60ba188
+--- /dev/null
++++ b/kernel/exec.c
+@@ -0,0 +1,90 @@
++#include "aegis/kernel.h"
++
++/* The disk is a plain "ustar" archive, so tar can make it. Every file has a
++ * header of one sector, then its data, filled up to full sectors. */
++struct tar_header {
++  char name[100];
++  char mode[8], uid[8], gid[8];
++  char size[12]; /* octal digits */
++  char mtime[12], checksum[8];
++  char type;
++  char linkname[100];
++  char magic[6]; /* "ustar" */
++  char rest[249];
++};
++
++#define FILE_ORDER 4U /* the largest program: 16 pages = 64 KB */
++#define FILE_MAX   (AEGIS_PAGE_SIZE << FILE_ORDER)
++
++static bool same(const char *a, const char *b) {
++  while (*a && *a == *b) { a++; b++; }
++  return *a == *b;
++}
++
++/* Reads a file into file (FILE_MAX bytes). Returns its size. */
++static int64_t disk_read_file(const char *name, uint8_t *file) {
++  uint64_t sector = 0;
++  for (;;) {
++    int r = blk_read(sector, file, 1);
++    if (r < 0) return r;
++    struct tar_header *h = (struct tar_header *)(void *)file;
++    h->magic[5] = '\0';
++    if (!same(h->magic, "ustar")) return -ENOENT; /* two empty sectors end the archive */
++    uint64_t size = 0;
++    for (int i = 0; i < 11 && h->size[i] >= '0' && h->size[i] <= '7'; i++) size = size * 8U + (uint64_t)(h->size[i] - '0');
++    h->mode[0] = '\0'; /* ends a name of 100 letters */
++    if (same(h->name, name)) {
++      if (size > FILE_MAX) return -E2BIG;
++      r = blk_read(sector + 1U, file, (uint32_t)((size + 511U) / 512U));
++      return r < 0 ? r : (int64_t)size;
++    }
++    sector += 1U + (size + 511U) / 512U;
++  }
++}
++
++/* What the program finds at sp: argc, argv[0], NULL, then an empty environment */
++static uint64_t build_stack(uint64_t *l1, const char *name) {
++  uint8_t *frame = frame_alloc();
++  if (!frame) return 0;
++  uint64_t page = USER_STACK_TOP - AEGIS_PAGE_SIZE;
++  if (mmu_map(l1, page, frame, true, false) < 0) {
++    frame_free(frame);
++    return 0;
++  }
++  const uint64_t name_at = AEGIS_PAGE_SIZE - 128U, sp_at = name_at - 32U; /* sp: a multiple of 16 */
++  for (int i = 0; i < 100 && name[i]; i++) frame[name_at + (uint64_t)i] = (uint8_t)name[i];
++  uint64_t *sp = (uint64_t *)(void *)(frame + sp_at);
++  sp[0] = 1;
++  sp[1] = page + name_at;
++  return page + sp_at;
++}
++
++/* Starts a program from the disk. Returns its pid. */
++int proc_spawn(const char *name) {
++  uint64_t flags = irq_save();
++  int r = -ENOMEM;
++  uint64_t *l1 = NULL;
++  uint8_t *file = pages_alloc(FILE_ORDER);
++  if (!file) goto out;
++  int64_t size = disk_read_file(name, file);
++  if (size < 0) { r = (int)size; goto out; }
++
++  struct vm_region regions[PROC_MAX_REGIONS] = {
++    { USER_STACK_TOP - USER_STACK_BYTES, USER_STACK_TOP, NULL, 0, true, false },
++  };
++  uint64_t entry = 0;
++  r = elf_parse(file, (size_t)size, &regions[1], PROC_MAX_REGIONS - 1, &entry);
++  if (r < 0) goto out;
++
++  r = -ENOMEM;
++  l1 = mmu_new();
++  if (!l1) goto out;
++  uint64_t sp = build_stack(l1, name);
++  if (sp && proc_load_regions(l1, regions)) r = proc_create(l1, regions, entry, sp);
++
++out:
++  if (r < 0 && l1) mmu_free(l1);
++  if (file) pages_free(file, FILE_ORDER);
++  irq_restore(flags);
++  return r;
++}
+diff --git a/kernel/main.c b/kernel/main.c
+index d016074..f0358e4 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -37,28 +37,37 @@ static int64_t sys_cow_count_impl(uint64_t a0, uint64_t a1, uint64_t a2) {
+   return (int64_t)proc_cow_copies();
+ }
+ 
+-/* ---------------- Milestone 3: the first user program ---------------- */
+-extern const uint8_t user_image_start[], user_image_end[];
+-
+-static void m3_task(void) {
+-  uint64_t text = USER_DATA - USER_BASE;
+-  uint64_t size = (uint64_t)(user_image_end - user_image_start);
+-  struct vm_region regions[PROC_MAX_REGIONS] = {
+-    { USER_BASE, USER_DATA, user_image_start, text, false, true },
+-    { USER_DATA, USER_DATA + 0x100000ULL, user_image_start + text, size - text, true, false },
+-    { USER_STACK_TOP - USER_STACK_BYTES, USER_STACK_TOP, NULL, 0, true, false },
+-  };
+-  uint32_t before = frames_used();
+-  int code = -1;
+-  int pid = proc_create(regions, USER_BASE);
+-  if (pid > 0) proc_wait((uint32_t)pid, &code);
+-  if (code == 0 && frames_used() == before) {
+-    uart_puts("M3_PASS\n");
+-  } else {
+-    uart_puts("M3_FAIL exit code or leaked frames: ");
+-    uart_put_hex((uint64_t)(code ? code : (int)(frames_used() - before)));
+-    uart_puts("\n");
+-  }
++/* Starts a program and waits for it. Returns its exit code or a negative errno. */
++static int run(const char *name) {
++  int code = 0;
++  int pid = proc_spawn(name);
++  if (pid < 0) return pid;
++  int r = proc_wait((uint32_t)pid, &code);
++  return r < 0 ? r : code;
++}
++
++static bool check(const char *what, int got, int expected) {
++  if (got == expected) return true;
++  uart_puts("FAIL ");
++  uart_puts(what);
++  uart_puts(" returned ");
++  uart_put_hex((uint64_t)got);
++  uart_puts("\n");
++  return false;
++}
++
++/* ---------------- Milestones 3 and 4: user programs ---------------- */
++static void programs_task(void) {
++  int used = (int)frames_used();
++  if (!check("blk_init", blk_init(), 0)) return;
++  if (!check("init.elf", run("init.elf"), 0) || !check("frames after exit", (int)frames_used(), used)) return;
++  uart_puts("M3_PASS\n");
++
++  if (!check("hello.elf", run("hello.elf"), 0)) return;
++  if (!check("broken.elf", run("broken.elf"), -ENOEXEC)) return;
++  if (!check("missing.elf", run("missing.elf"), -ENOENT)) return;
++  if (!check("frames after errors", (int)frames_used(), used)) return;
++  uart_puts("M4_PASS\n");
+ }
+ 
+ /* ---------------- Milestone 2: 100,000 messages ---------------- */
+@@ -90,7 +99,7 @@ static void consumer(void) {
+     ipc_free(&g_consumer_port, &tx);
+   }
+   uart_puts("\nM2_PASS\n");
+-  task_create(5, 1024, m3_task);
++  task_create(5, 1024, programs_task);
+ }
+ 
+ static void m2_start(void) {
+diff --git a/kernel/mmu.c b/kernel/mmu.c
+index 0f646ac..adf054e 100644
+--- a/kernel/mmu.c
++++ b/kernel/mmu.c
+@@ -43,13 +43,26 @@ void *frame_alloc(void) {
+   return g_frames[pfn];
+ }
+ 
+-static void frame_put(void *frame) {
++void frame_free(void *frame) {
+   uint32_t pfn = frame_index(frame);
+   if (--g_refs[pfn] > 0) return;
+   buddy_free_pages(&g_buddy, pfn, 0);
+   g_used--;
+ }
+ 
++/* 2^order pages in a row. Never shared, so they need no reference count. */
++void *pages_alloc(uint32_t order) {
++  int pfn = buddy_alloc_pages(&g_buddy, order);
++  if (pfn < 0) return NULL;
++  g_used += 1U << order;
++  return g_frames[pfn];
++}
++
++void pages_free(void *pages, uint32_t order) {
++  buddy_free_pages(&g_buddy, frame_index(pages), order);
++  g_used -= 1U << order;
++}
++
+ uint32_t frames_used(void) { return g_used; }
+ 
+ /* ---------------- Tables ---------------- */
+@@ -146,7 +159,7 @@ int mmu_break_cow(uint64_t *l1, uint64_t va) {
+     uint64_t *copy = frame_alloc();
+     if (!copy) return -ENOMEM;
+     for (uint32_t i = 0; i < AEGIS_PAGE_SIZE / 8U; i++) copy[i] = old[i];
+-    frame_put(old);
++    frame_free(old);
+     *pte = (*pte & ~ADDR_MASK) | (uint64_t)(uintptr_t)copy;
+     copied = 1;
+   }
+@@ -183,11 +196,11 @@ void mmu_free(uint64_t *l1) {
+       if (!(l2[i] & DESC_VALID)) continue;
+       uint64_t *l3 = table_of(l2[i]);
+       for (uint32_t j = 0; j < 512; j++) {
+-        if (l3[j] & DESC_VALID) frame_put(table_of(l3[j]));
++        if (l3[j] & DESC_VALID) frame_free(table_of(l3[j]));
+       }
+-      frame_put(l3);
++      frame_free(l3);
+     }
+-    frame_put(l2);
++    frame_free(l2);
+   }
+-  frame_put(l1);
++  frame_free(l1);
+ }
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 9dbc923..4bbcf19 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -27,18 +27,35 @@ static int start(uint64_t *l1, const struct vm_region *regions, const struct pt_
+   return (int)p->pid;
+ }
+ 
+-/* A new process. No page is mapped yet: every page comes with its first fault. */
+-int proc_create(const struct vm_region *regions, uint64_t entry) {
+-  uint64_t flags = irq_save();
+-  int r = -ENOMEM;
+-  uint64_t *l1 = mmu_new();
+-  if (l1) {
+-    struct pt_regs regs = { .elr = entry, .sp_el0 = USER_STACK_TOP }; /* spsr 0: EL0, IRQs on */
+-    r = start(l1, regions, &regs);
+-    if (r < 0) mmu_free(l1);
++int proc_create(uint64_t *l1, const struct vm_region *regions, uint64_t entry, uint64_t sp) {
++  struct pt_regs regs = { .elr = entry, .sp_el0 = sp }; /* spsr 0: EL0, IRQs on */
++  return start(l1, regions, &regs);
++}
++
++static bool load_page(uint64_t *l1, const struct vm_region *r, uint64_t page) {
++  uint8_t *frame = frame_alloc();
++  if (!frame) return false;
++  for (uint64_t i = 0; i < AEGIS_PAGE_SIZE; i++) {
++    uint64_t va = page + i;
++    if (va >= r->start && va - r->start < r->file_len) frame[i] = r->file[va - r->start];
+   }
+-  irq_restore(flags);
+-  return r;
++  if (mmu_map(l1, page, frame, r->write, r->exec) == 0) return true;
++  frame_free(frame);
++  return false;
++}
++
++/* Copies everything that comes from the file, so that the file can be freed.
++ * The rest (.bss, stack) still comes with the first fault. */
++bool proc_load_regions(uint64_t *l1, struct vm_region *regions) {
++  for (int i = 0; i < PROC_MAX_REGIONS; i++) {
++    struct vm_region *r = &regions[i];
++    for (uint64_t page = r->start & ~(AEGIS_PAGE_SIZE - 1ULL); r->file_len > 0 && page < r->start + r->file_len; page += AEGIS_PAGE_SIZE) {
++      if (!load_page(l1, r, page)) return false;
++    }
++    r->file = NULL;
++    r->file_len = 0;
++  }
++  return true;
+ }
+ 
+ int proc_fork(void) {
+@@ -102,13 +119,7 @@ bool proc_fault(uint64_t far, bool write) {
+     return copied >= 0;
+   }
+ 
+-  uint8_t *frame = frame_alloc();
+-  if (!frame) return false;
+-  for (uint64_t i = 0; i < AEGIS_PAGE_SIZE; i++) {
+-    uint64_t va = page + i;
+-    if (va >= r->start && va - r->start < r->file_len) frame[i] = r->file[va - r->start];
+-  }
+-  return mmu_map(p->l1, page, frame, r->write, r->exec) == 0;
++  return load_page(p->l1, r, page);
+ }
+ 
+ /* Checks the address against the regions of the process. A page that is not
+diff --git a/kernel/timer.c b/kernel/timer.c
+index 524e9df..6f03157 100644
+--- a/kernel/timer.c
++++ b/kernel/timer.c
+@@ -2,6 +2,10 @@
+ 
+ /* GICv3 addresses on the QEMU virt machine */
+ #define GICD_CTLR       (*(volatile uint32_t *)0x08000000ULL)
++#define GICD_IGROUPR(n)   (*(volatile uint32_t *)(0x08000080ULL + 4ULL * ((n) / 32U)))
++#define GICD_ISENABLER(n) (*(volatile uint32_t *)(0x08000100ULL + 4ULL * ((n) / 32U)))
++#define GICD_IPRIORITY(n) (*(volatile uint8_t *)(0x08000400ULL + (n)))
++#define GICD_IROUTER(n)   (*(volatile uint64_t *)(0x08006000ULL + 8ULL * (n)))
+ #define GICR_WAKER      (*(volatile uint32_t *)0x080A0014ULL)
+ #define GICR_IGROUPR0   (*(volatile uint32_t *)0x080B0080ULL)
+ #define GICR_ISENABLER0 (*(volatile uint32_t *)0x080B0100ULL)
+@@ -42,11 +46,20 @@ void timer_init(void) {
+   __asm__ volatile("msr cntp_ctl_el0, %0\n isb" : : "r"(1ULL));
+ }
+ 
++/* Shared interrupts belong to the distributor, private ones to the redistributor */
++void gic_enable_shared(uint32_t intid) {
++  GICD_IGROUPR(intid) |= 1U << (intid % 32U);
++  GICD_IPRIORITY(intid) = 0x80;
++  GICD_IROUTER(intid) = 0; /* send it to core 0 */
++  GICD_ISENABLER(intid) = 1U << (intid % 32U);
++}
++
+ void irq_handler(void) {
+   uint64_t intid = 0;
+   __asm__ volatile("mrs %0, icc_iar1_el1" : "=r"(intid));
+   if (intid >= 1020U) return; /* spurious: nothing to acknowledge */
+   if (intid == TIMER_INTID) timer_arm();
++  else blk_irq((uint32_t)intid);
+ 
+   /* EOI before the switch: the next task must be able to get interrupts */
+   __asm__ volatile("msr icc_eoir1_el1, %0\n isb" : : "r"(intid));
+diff --git a/tests/test_kernel_subsystems.c b/tests/test_kernel_subsystems.c
+index 6034b43..a63db0c 100644
+--- a/tests/test_kernel_subsystems.c
++++ b/tests/test_kernel_subsystems.c
+@@ -191,6 +191,47 @@ static void test_vfs_and_io_ring(void) {
+   printf("[PASS] VFS + io_uring SQ/CQ async ring\n");
+ }
+ 
++/* One segment: 16 bytes at offset 120, 4096 bytes in memory */
++static _Alignas(8) const uint16_t g_elf[68] = {
++  0x457F, 0x464C, 0x0102, 0x0001, 0, 0, 0, 0,          /* magic, 64 bit, little endian */
++  2, 183, 1, 0, 8, 0, 1, 0, 64, 0, 0, 0, 0, 0, 0, 0,   /* entry 0x100000008, phoff 64 */
++  0, 0, 64, 56, 1, 0, 0, 0,                            /* one entry of 56 bytes */
++  1, 0, 5, 0, 120, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0,    /* PT_LOAD, R+X, vaddr 0x100000000 */
++  16, 0, 0, 0, 4096, 0, 0, 0, 4096, 0, 0, 0,           /* filesz, memsz, align */
++};
++
++static int parse_changed(size_t at, uint16_t value) {
++  _Alignas(8) uint16_t copy[68];
++  struct vm_region r[4];
++  uint64_t entry = 0;
++  memcpy(copy, g_elf, sizeof(copy));
++  copy[at / 2U] = value;
++  return elf_parse((const uint8_t *)copy, sizeof(copy), r, 4, &entry);
++}
++
++static void test_elf_loader(void) {
++  struct vm_region r[4];
++  uint64_t entry = 0;
++  assert(elf_parse((const uint8_t *)g_elf, sizeof(g_elf), r, 4, &entry) == 1);
++  assert(entry == USER_BASE + 8 && r[0].start == USER_BASE && r[0].end == USER_BASE + 4096);
++  assert(r[0].file_len == 16 && r[0].exec && !r[0].write);
++
++  for (size_t n = 0; n < sizeof(g_elf); n++) { /* a file that ends too early */
++    assert(elf_parse((const uint8_t *)g_elf, n, r, 4, &entry) == -ENOEXEC);
++  }
++  assert(parse_changed(0, 0) == -ENOEXEC);         /* magic */
++  assert(parse_changed(18, 62) == -ENOEXEC);       /* a program for x86-64 */
++  assert(parse_changed(38, 0xFFFF) == -ENOEXEC);   /* phoff near 2^64 */
++  assert(parse_changed(56, 0xFFFF) == -ENOEXEC);   /* too many segments */
++  assert(parse_changed(68, 7) == -ENOEXEC);        /* writable and executable */
++  assert(parse_changed(78, 0xFFFF) == -ENOEXEC);   /* offset near 2^64 */
++  assert(parse_changed(84, 0) == -ENOEXEC);        /* maps address 0 */
++  assert(parse_changed(110, 0xFFFF) == -ENOEXEC);  /* memsz near 2^64 */
++  assert(parse_changed(28, 0) == -ENOEXEC);        /* entry outside of the program */
++
++  printf("[PASS] ELF loader refuses broken files\n");
++}
++
+ int main(void) {
+   test_trap_seccomp_uaccess();
+   test_eevdf_scheduler();
+@@ -198,6 +239,7 @@ int main(void) {
+   test_mm_buddy_slab_cow();
+   test_binder_ipc();
+   test_vfs_and_io_ring();
++  test_elf_loader();
+   printf("ALL_AEGIS_HOST_TESTS_PASSED\n");
+   return 0;
+ }
+diff --git a/user/hello.c b/user/hello.c
+new file mode 100644
+index 0000000..42def82
+--- /dev/null
++++ b/user/hello.c
+@@ -0,0 +1,13 @@
++#include "libaegis.h"
++
++/* argv comes from the stack that the kernel built */
++int main(int argc, char **argv) {
++  static const char text[] = "[hello] I am a second program, my name is ";
++  if (argc != 1 || argv[1] != NULL) return 1;
++  size_t len = 0;
++  while (argv[0][len]) len++;
++  sys_write(1, text, sizeof(text) - 1U);
++  sys_write(1, argv[0], len);
++  sys_write(1, "\n", 1);
++  return len == 9 ? 0 : 2; /* "hello.elf" */
++}
+diff --git a/user/start.S b/user/start.S
+index 4abacc2..a9814fa 100644
+--- a/user/start.S
++++ b/user/start.S
+@@ -1,7 +1,9 @@
+-/* The kernel jumps here with an empty stack. */
++/* The kernel jumps here. sp points to argc, and argv comes after it. */
+ .section .text.start
+ .global _start
+ _start:
++  ldr x0, [sp]
++  add x1, sp, #8
+   bl main
+   mov x8, #93 /* SYS_EXIT, the code is already in x0 */
+   svc #0
+diff --git a/user/user.ld b/user/user.ld
+index f12d6d6..71e6d73 100644
+--- a/user/user.ld
++++ b/user/user.ld
+@@ -1,11 +1,12 @@
+ ENTRY(_start)
+ 
++/* Every part starts a new page, because it has its own permissions */
+ SECTIONS
+ {
+   . = 0x100000000; /* USER_BASE */
+   .text : { *(.text.start) *(.text .text.*) }
+-  .rodata : { *(.rodata .rodata.*) }
+-  . = 0x100010000; /* USER_DATA: other permissions, so other pages */
++  .rodata : ALIGN(4096) { *(.rodata .rodata.*) }
++  . = ALIGN(4096); /* also needed for .bss when .data is empty */
+   .data : { *(.data .data.*) }
+   .bss : { *(.bss .bss.*) *(COMMON) }
+ }

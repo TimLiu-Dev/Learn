@@ -1,0 +1,1 @@
+Customers complain that the total of the cart is sometimes one cent wrong, and the app crashes for an empty cart with a coupon. Prices are in cents. A coupon takes a percentage off the whole cart, and half a cent is rounded up (in favour of the shop: the customer pays the higher cent). Shipping is free from 5000 cents after the discount.

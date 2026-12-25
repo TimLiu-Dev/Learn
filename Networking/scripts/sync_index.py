@@ -47,7 +47,7 @@ def renumber(m):
 html = ROW.sub(renumber, html)
 total, p1 = len(order), 41
 html = re.sub(r'data-filter="all">All Steps \(\d+\)', f'data-filter="all">All Steps ({total})', html)
-html = re.sub(r'data-filter="part2">Part 2 · Senior Network Eng \(\d+\)', f'data-filter="part2">Part 2 · Senior Network Eng ({total - p1})', html)
+html = re.sub(r'data-filter="part2">Part 2(?: · Senior Network Eng)? \(\d+\)', f'data-filter="part2">Part 2 ({total - p1})', html)
 html = re.sub(r'<span class="stat-val">\d+</span><span class="stat-lbl">Steps: 41 in Part 1, \d+ in Part 2</span>',
               f'<span class="stat-val">{total}</span><span class="stat-lbl">Steps: 41 in Part 1, {total - p1} in Part 2</span>', html)
 html = re.sub(r"0 / \d+ steps done", f"0 / {total} steps done", html)

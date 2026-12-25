@@ -57,6 +57,9 @@ func TestOutboxProcessor_ConcurrentEnqueueAndProcess(t *testing.T) {
 	if published != 200 || failed != 0 {
 		t.Fatalf("expected 200 published / 0 failed, got %d / %d", published, failed)
 	}
+	if left := len(proc.events); left != 0 {
+		t.Fatalf("%d published events still held in memory", left)
+	}
 }
 
 func TestOutboxProcessor_RetryAndDeadLetter(t *testing.T) {

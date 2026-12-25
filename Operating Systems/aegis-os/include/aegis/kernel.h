@@ -49,6 +49,7 @@ int copy_to_user_checked(uintptr_t uaddr, const void *ksrc, size_t len,
 int64_t dispatch_syscall(const struct aegis_task_seccomp *sc, uint64_t nr,
                          uint64_t a0, uint64_t a1, uint64_t a2);
 void el0_sync_handler(struct pt_regs *regs);
+void trap_panic(struct pt_regs *regs); /* prints ESR/ELR/FAR, never returns */
 
 /* ---------------- EEVDF-lite Scheduler ---------------- */
 #define AEGIS_MAX_TASKS 16

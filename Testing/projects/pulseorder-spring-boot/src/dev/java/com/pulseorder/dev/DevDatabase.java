@@ -7,6 +7,7 @@ import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
 import java.io.IOException;
 import java.util.List;
 import org.springframework.beans.factory.SmartInitializingSingleton;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
@@ -16,8 +17,8 @@ import org.springframework.context.annotation.Profile;
 @Profile("dev")
 class DevDatabase {
     @Bean(destroyMethod = "close")
-    EmbeddedPostgres postgres() throws IOException {
-        return EmbeddedPostgres.start();
+    EmbeddedPostgres postgres(@Value("${pulseorder.dev.db-port}") int port) throws IOException {
+        return EmbeddedPostgres.builder().setPort(port).start();
     }
 
     @Bean

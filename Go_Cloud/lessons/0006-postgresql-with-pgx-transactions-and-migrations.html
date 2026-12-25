@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 0006: PostgreSQL with pgx: Transactions, Locks &amp; Migrations | Go Cloud Engineering</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🧩</text></svg>">
+</head>
+<body>
+
+  <header class="site-header">
+    <div class="header-container">
+      <a href="../index.html" class="brand">
+        <span class="brand-badge">GO-CLOUD-2027</span>
+        <span>Go Cloud Engineering</span>
+      </a>
+      <nav class="nav-links">
+        <a href="../index.html">Master Plan</a>
+        <a href="../reference/01-go-cloud-architecture-cheat-sheet.html">Cheat Sheet</a>
+        <a href="../capstone/index.html">Capstone</a>
+        <button id="themeToggleBtn" class="theme-toggle-btn">☀️ Light Mode</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="main-wrapper">
+    <div class="lesson-meta-bar">
+      <div class="breadcrumbs">
+        <a href="../index.html">Master Plan</a> &gt; <span>Module 02: Data &amp; APIs</span> &gt; <span>Lesson 0006</span>
+      </div>
+      <div style="display: flex; gap: 0.5rem; align-items: center;">
+        <span class="badge-pill badge-bridge">Stage 1 &bull; Mid-Level</span>
+        <span class="badge-pill badge-cloud">PostgreSQL</span>
+        <span id="lessonStatusIndicator" class="badge-pill">⏳ Not Completed</span>
+      </div>
+    </div>
+
+    <h1>0006. PostgreSQL with <code>pgx</code>: Transactions, Locks &amp; Migrations</h1>
+    <p class="lead-paragraph">By the end you can move money between two rows safely while hundreds of other requests do the same. This is the most valuable lesson in Stage 1: almost every backend interview goes here.</p>
+
+    <div class="callout callout-android">
+      <div class="callout-title"><span>📱</span><span>Android / Kotlin Bridge: Room has one user, PostgreSQL has thousands</span></div>
+      <p style="margin-bottom: 0;"><code>@Transaction</code> in Room protects you from your own app. On a server, many processes change the same rows at the same moment, so you must also think about <strong>locks</strong>, <strong>deadlocks</strong> and <strong>retries</strong>. <code>pgxpool.Pool</code> is the shared database handle: create one per process, never one per request.</p>
+    </div>
+
+    <h2>1. Connect Once, Fail Early</h2>
+    <p>A pool keeps connections open and lends them out. PostgreSQL accepts 100 connections by default, shared by <strong>all</strong> your pods, so a bigger pool is not a faster pool.</p>
+
+    <div class="code-header"><span>db.go</span></div>
+    <pre><code class="language-go">func NewPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+    cfg, err := pgxpool.ParseConfig(databaseURL)
+    if err != nil {
+        return nil, fmt.Errorf("parse database url: %w", err)
+    }
+    cfg.MaxConns = 8                // pods x MaxConns must stay below the server's max_connections
+    cfg.MaxConnLifetime = time.Hour // reconnect now and then, so a failover is picked up
+    pool, err := pgxpool.NewWithConfig(ctx, cfg)
+    if err != nil {
+        return nil, fmt.Errorf("create pool: %w", err)
+    }
+    if err := pool.Ping(ctx); err != nil { // New does not connect; fail at startup, not on the first request
+        pool.Close()
+        return nil, fmt.Errorf("ping database: %w", err)
+    }
+    return pool, nil
+}</code></pre>
+
+    <h2>2. Migrations: Change the Schema With Files</h2>
+    <p>Every schema change is a numbered file in Git, applied in order by a tool such as <code>goose</code>. Never edit a migration that has already run somewhere; add a new one. Constraints like <code>CHECK</code> and <code>UNIQUE</code> are your last line of defence when the Go code has a bug.</p>
+
+    <div class="code-header"><span>migrations/00001_ledger.sql</span></div>
+    <pre><code class="language-sql">-- +goose Up
+CREATE TABLE accounts (
+    id            bigint PRIMARY KEY,
+    owner_id      text   NOT NULL,
+    balance_cents bigint NOT NULL CHECK (balance_cents &gt;= 0)
+);
+
+CREATE TABLE transfers (
+    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    idempotency_key text   NOT NULL UNIQUE,
+    from_id         bigint NOT NULL REFERENCES accounts,
+    to_id           bigint NOT NULL REFERENCES accounts,
+    amount_cents    bigint NOT NULL CHECK (amount_cents &gt; 0),
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    CHECK (from_id &lt;&gt; to_id)
+);
+
+CREATE TABLE outbox_events (
+    id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    event_type   text  NOT NULL,
+    payload      jsonb NOT NULL,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    published_at timestamptz
+);
+CREATE INDEX outbox_unpublished ON outbox_events (id) WHERE published_at IS NULL;
+
+-- +goose Down
+DROP TABLE outbox_events, transfers, accounts;</code></pre>
+
+    <div class="callout callout-warning">
+      <div class="callout-title">⚠️ Migrating a live table</div>
+      <p style="margin-bottom: 0;">Old and new versions of your service run side by side during a deploy, so a migration must work with both. Add the new column, deploy code that writes both, copy old data, switch reads, and only then drop the old column. On big tables use <code>CREATE INDEX CONCURRENTLY</code>, and set <code>lock_timeout</code> so a blocked migration gives up instead of blocking everyone behind it.</p>
+    </div>
+
+    <h2>3. One Transfer, One Transaction</h2>
+    <p>Read the four numbered steps before the details. Everything between <code>BEGIN</code> and <code>COMMIT</code> succeeds together or disappears together.</p>
+
+    <div class="code-header"><span>store.go</span></div>
+    <pre><code class="language-go">func (s *Store) Transfer(ctx context.Context, key string, from, to, cents int64) error {
+    // BeginFunc commits when the function returns nil and rolls back otherwise.
+    return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+        // 1. Lock both rows, always in id order, so A-&gt;B and B-&gt;A cannot deadlock.
+        rows, err := tx.Query(ctx,
+            `SELECT id, balance_cents FROM accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE`,
+            []int64{from, to})
+        if err != nil {
+            return fmt.Errorf("lock accounts: %w", err)
+        }
+        balances := map[int64]int64{}
+        var id, balance int64
+        if _, err := pgx.ForEachRow(rows, []any{&amp;id, &amp;balance}, func() error {
+            balances[id] = balance
+            return nil
+        }); err != nil {
+            return fmt.Errorf("read balances: %w", err)
+        }
+        if len(balances) != 2 {
+            return ErrNotFound
+        }
+
+        // 2. The UNIQUE key decides whether this request ran before. No row inserted = duplicate.
+        tag, err := tx.Exec(ctx, `
+            INSERT INTO transfers (idempotency_key, from_id, to_id, amount_cents)
+            VALUES ($1, $2, $3, $4) ON CONFLICT (idempotency_key) DO NOTHING`, key, from, to, cents)
+        if err != nil {
+            return fmt.Errorf("insert transfer: %w", err)
+        }
+        if tag.RowsAffected() == 0 {
+            return ErrDuplicate
+        }
+        if balances[from] &lt; cents {
+            return ErrInsufficientFunds // rolls back the insert too, so the key can be retried
+        }
+
+        // 3. Move the money.
+        if _, err := tx.Exec(ctx, `
+            UPDATE accounts
+            SET balance_cents = balance_cents + CASE WHEN id = $1 THEN -$3::bigint ELSE $3::bigint END
+            WHERE id IN ($1, $2)`, from, to, cents); err != nil {
+            return fmt.Errorf("update balances: %w", err)
+        }
+
+        // 4. Record the event in the SAME transaction: both happen or neither does.
+        payload, err := json.Marshal(map[string]any{"key": key, "from": from, "to": to, "cents": cents})
+        if err != nil {
+            return err
+        }
+        _, err = tx.Exec(ctx,
+            `INSERT INTO outbox_events (event_type, payload) VALUES ('transfer.completed', $1)`, payload)
+        return err
+    })
+}</code></pre>
+
+    <h2>4. When the Database Says "Try Again"</h2>
+
+    <table class="lesson-table">
+      <thead><tr><th>Situation</th><th>What you see</th><th>What to do</th></tr></thead>
+      <tbody>
+        <tr><td>Two transactions wait for each other</td><td>SQLSTATE <code>40P01</code> (deadlock)</td><td>Lock in one fixed order; retry the whole transaction</td></tr>
+        <tr><td><code>SERIALIZABLE</code> or <code>REPEATABLE READ</code> conflict</td><td>SQLSTATE <code>40001</code></td><td>Retry the whole transaction, it is expected</td></tr>
+        <tr><td>Unique value already exists</td><td>SQLSTATE <code>23505</code></td><td>Do not retry; report a conflict</td></tr>
+        <tr><td>The default level, <code>READ COMMITTED</code></td><td>Another commit can appear between two of your statements</td><td>Use <code>FOR UPDATE</code> or one atomic <code>UPDATE</code></td></tr>
+      </tbody>
+    </table>
+    <p>Retry the <strong>whole function</strong>, not the failed statement: after an error, PostgreSQL rejects everything else in that transaction. Also keep slow work, such as HTTP calls, outside. Locks are held until commit.</p>
+
+    <h2>Now Do It for Real</h2>
+    <p>The lab below checks the logic in seconds. This step makes it true in your capstone: <strong>Milestone 1, real PostgreSQL</strong>.</p>
+    <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8;">
+      <li>Start a database. With Docker: <code>docker run -d --name ledger-db -e POSTGRES_PASSWORD=dev -p 5433:5432 postgres:18-alpine</code>. Without Docker, use the PostgreSQL from your Databases course. No Docker yet? See the box below.</li>
+      <li>In <code>capstone/</code>: <code>go get github.com/jackc/pgx/v5</code>, then <code>brew install goose</code>, add the migration above, and run it together with the test accounts as shown below. In the <code>Dockerfile</code>, change <code>COPY go.mod ./</code> to <code>COPY go.mod go.sum ./</code>.</li>
+      <li>Write a <code>store</code> package with <code>Transfer</code>. Type it yourself, then compare with this page.</li>
+      <li>Read <code>DATABASE_URL</code> in <code>main.go</code> and use the store instead of the in-memory engine. Remove <code>processor.Enqueue</code> too: events now wait in <code>outbox_events</code>, and the worker that publishes them comes in Lesson 0023.</li>
+    </ol>
+
+    <div class="code-header"><span>terminal: install Docker without Docker Desktop</span></div>
+    <pre><code class="language-bash">brew install colima docker docker-compose docker-buildx
+mkdir -p ~/.docker/cli-plugins   # docker finds its plugins here
+ln -sfn "$(brew --prefix)/opt/docker-compose/bin/docker-compose" ~/.docker/cli-plugins/docker-compose
+ln -sfn "$(brew --prefix)/opt/docker-buildx/bin/docker-buildx" ~/.docker/cli-plugins/docker-buildx
+colima start
+docker compose version &amp;&amp; docker buildx version   # both must answer</code></pre>
+
+    <div class="code-header"><span>terminal: create the tables and two accounts</span></div>
+    <pre><code class="language-bash">export DATABASE_URL='postgres://postgres:dev@localhost:5433/postgres?sslmode=disable'
+goose -dir migrations postgres "$DATABASE_URL" up
+docker exec -i ledger-db psql -U postgres &lt;&lt;'SQL'
+INSERT INTO accounts (id, owner_id, balance_cents) VALUES (1001, 'ann', 1000000), (1002, 'bob', 500000);
+SQL</code></pre>
+    <p><strong>Proof:</strong> restart the server and the balances are still there. Then run 50 transfers A&rarr;B and 50 B&rarr;A at the same time: no deadlock, and the total is unchanged.</p>
+
+    <div class="callout callout-info">
+      <div class="callout-title"><span>📚</span><span>Primary Sources</span></div>
+      <ul style="margin: 0.25rem 0 0 1.25rem;">
+        <li><a href="https://www.postgresql.org/docs/current/transaction-iso.html" target="_blank" rel="noopener">PostgreSQL: Transaction Isolation (main reading)</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-DEADLOCKS" target="_blank" rel="noopener">PostgreSQL: Row Locks and Deadlocks</a></li>
+        <li><a href="https://pkg.go.dev/github.com/jackc/pgx/v5" target="_blank" rel="noopener">pgx v5 documentation</a></li>
+      </ul>
+    </div>
+
+    <h2>Hands-On Practice &amp; Real Go Lab</h2>
+    <div class="practice-container">
+      <div class="practice-header">
+        <div class="practice-title"><span>🛠️</span><span>Exercise: Transaction Helper With Safe Retries</span></div>
+        <button class="btn btn-secondary" onclick="window.copyToClipboard('codeEditor', this)">Copy Code</button>
+      </div>
+      <div class="practice-desc">Write <code>LockOrder</code> (sorted, no duplicates) and <code>InTx</code>: begin, run <code>fn</code>, commit on success, roll back on error, and retry the whole thing only for SQLSTATE 40001 and 40P01.</div>
+      <div class="lab-cli-box">
+        <span><strong>Workspace Lab:</strong> Edit <code>labs/m02_01_pgx_transactions/lab.go</code>, then run the real tests.</span>
+        <code>cd labs &amp;&amp; go test -v -race ./m02_01_pgx_transactions</code>
+      </div>
+      <div class="editor-wrapper">
+        <textarea id="codeEditor" class="code-editor" spellcheck="false"></textarea>
+      </div>
+      <div class="practice-actions">
+        <div class="action-group-left">
+          <button id="runCodeBtn" class="btn btn-primary">▶ Run Static Pre-Check</button>
+          <button id="resetCodeBtn" class="btn btn-secondary">↻ Reset</button>
+        </div>
+        <div class="action-group-right">
+          <button id="getHintBtn" class="btn btn-hint">💡 Hint</button>
+          <button id="showSolutionBtn" class="btn btn-solution">👁️ Show Reference Solution</button>
+        </div>
+      </div>
+      <p id="importNote" style="padding: 0 1.25rem; margin: 0.75rem 0; font-size: 0.85rem; color: var(--text-secondary);">Your solution may need imports that the starter does not have. The reference solution uses: <code>errors</code>, <code>fmt</code>, <code>slices</code>. Your editor adds them when you save.</p>
+      <div id="hintPanel" class="hint-panel"></div>
+      <div id="outputTerminal" class="output-terminal"></div>
+      <div id="solutionPanel" class="solution-panel">
+        <div class="callout-title" style="color: var(--accent-purple); margin-bottom: 0.75rem;">
+          ✅ Reference Solution (matches <code>labs/m02_01_pgx_transactions</code>)
+        </div>
+        <pre><code class="language-go">func LockOrder(ids ...int64) []int64 {
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	return slices.Compact(sorted)
+}
+
+func retryable(err error) bool {
+	var pg interface{ SQLState() string }
+	if !errors.As(err, &amp;pg) {
+		return false
+	}
+	return pg.SQLState() == "40001" || pg.SQLState() == "40P01"
+}
+
+func InTx(ctx context.Context, db DB, fn func(Tx) error) error {
+	attempt := func() error {
+		tx, err := db.Begin(ctx)
+		if err != nil {
+			return fmt.Errorf("begin: %w", err)
+		}
+		// Harmless after a successful Commit. WithoutCancel: roll back even if ctx is done.
+		defer tx.Rollback(context.WithoutCancel(ctx))
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+
+	var err error
+	for range maxAttempts {
+		if err = attempt(); !retryable(err) {
+			return err
+		}
+	}
+	return fmt.Errorf("gave up after %d attempts: %w", maxAttempts, err)
+}</code></pre>
+      </div>
+    </div>
+
+    <h2>Knowledge Verification Quizzes</h2>
+    <div class="quiz-section">
+      <div id="quiz1" class="quiz-card">
+        <div class="quiz-question-number">Quiz 1 of 2 &bull; Deadlocks</div>
+        <div class="quiz-question-title">Request 1 moves money A&rarr;B while request 2 moves B&rarr;A. Each locks its source row first. What prevents the deadlock?</div>
+        <div class="quiz-options">
+          <div class="quiz-option" data-key="A" data-correct="false">
+            <span class="quiz-option-key">A</span>
+            <span>Raising the connection pool size so both can finish</span>
+          </div>
+          <div class="quiz-option" data-key="B" data-correct="true">
+            <span class="quiz-option-key">B</span>
+            <span>Locking both rows in the same order in every request</span>
+          </div>
+          <div class="quiz-option" data-key="C" data-correct="false">
+            <span class="quiz-option-key">C</span>
+            <span>Running each of the two updates in its own statement</span>
+          </div>
+          <div class="quiz-option" data-key="D" data-correct="false">
+            <span class="quiz-option-key">D</span>
+            <span>Using READ COMMITTED, which never takes any row locks</span>
+          </div>
+        </div>
+        <button class="btn btn-primary quiz-submit-btn" disabled>Check Answer</button>
+        <div class="quiz-feedback"></div>
+        <div class="quiz-rationales-data" style="display:none;">
+          <div class="rationale-item"><strong>Option A (Incorrect):</strong> More connections only allow more transactions to block each other.</div>
+          <div class="rationale-item"><strong>Option B (Correct):</strong> With one global order, the second request waits for the first lock instead of holding what the first one needs.</div>
+          <div class="rationale-item"><strong>Option C (Incorrect):</strong> They already are separate statements. The problem is the order in which locks are taken.</div>
+          <div class="rationale-item"><strong>Option D (Incorrect):</strong> Every isolation level takes row locks for <code>UPDATE</code> and <code>FOR UPDATE</code>.</div>
+        </div>
+      </div>
+
+      <div id="quiz2" class="quiz-card">
+        <div class="quiz-question-number">Quiz 2 of 2 &bull; Retries</div>
+        <div class="quiz-question-title">Inside a transaction, an <code>UPDATE</code> fails with SQLSTATE 40001. What is the correct reaction?</div>
+        <div class="quiz-options">
+          <div class="quiz-option" data-key="A" data-correct="false">
+            <span class="quiz-option-key">A</span>
+            <span>Run the same UPDATE again inside the open transaction</span>
+          </div>
+          <div class="quiz-option" data-key="B" data-correct="false">
+            <span class="quiz-option-key">B</span>
+            <span>Commit what has succeeded so far and log the failure</span>
+          </div>
+          <div class="quiz-option" data-key="C" data-correct="false">
+            <span class="quiz-option-key">C</span>
+            <span>Return a 409 to the client because the data conflicts</span>
+          </div>
+          <div class="quiz-option" data-key="D" data-correct="true">
+            <span class="quiz-option-key">D</span>
+            <span>Roll back, then run the whole transaction from the top</span>
+          </div>
+        </div>
+        <button class="btn btn-primary quiz-submit-btn" disabled>Check Answer</button>
+        <div class="quiz-feedback"></div>
+        <div class="quiz-rationales-data" style="display:none;">
+          <div class="rationale-item"><strong>Option A (Incorrect):</strong> The transaction is already aborted. PostgreSQL rejects every further statement except rollback.</div>
+          <div class="rationale-item"><strong>Option B (Incorrect):</strong> Committing an aborted transaction rolls it back. Nothing before the error is saved.</div>
+          <div class="rationale-item"><strong>Option C (Incorrect):</strong> This is a temporary scheduling conflict, not a business conflict. The client did nothing wrong.</div>
+          <div class="rationale-item"><strong>Option D (Correct):</strong> The data you read may have changed, so every read and decision has to be repeated.</div>
+        </div>
+      </div>
+
+    </div>
+
+    <div style="display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--border-color); padding-top: 1.5rem; margin-top: 3rem; flex-wrap: wrap; gap: 1rem;">
+      <a href="0005-structured-logging-slog-and-redaction.html" class="btn btn-secondary">← Previous: 0005</a>
+      <a href="../index.html" class="btn btn-secondary">Master Plan</a>
+      <a href="0007-integration-tests-with-testcontainers.html" class="btn btn-primary">Next: 0007 Integration Tests Against Real PostgreSQL →</a>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-container">
+      <div class="footer-agent-reminder">
+        <span>💬</span>
+        <span><strong>AI Tutor:</strong> Paste your <code>Transfer</code> function here and I will review it as I would a colleague's pull request.</span>
+      </div>
+      <div><span>Module 02: Data &amp; APIs &bull; Lesson 0006</span></div>
+    </div>
+  </footer>
+
+  <script src="../assets/lesson-engine.js"></script>
+  <script>
+    const starterCode = `package txn
+
+import "context"
+
+const maxAttempts = 3
+
+// Tx and DB have the shape of pgx.Tx and pgxpool.Pool, reduced to what this lab needs.
+type Tx interface {
+	Commit(ctx context.Context) error
+	Rollback(ctx context.Context) error
+}
+
+type DB interface {
+	Begin(ctx context.Context) (Tx, error)
+}
+
+// LockOrder returns the ids sorted ascending without duplicates. It must not change ids.
+func LockOrder(ids ...int64) []int64 {
+	// TODO: copy, sort, remove duplicates (package slices does all three).
+	return ids
+}
+
+// retryable reports whether err, or an error it wraps, has SQLSTATE 40001 or 40P01.
+// *pgconn.PgError has the method SQLState() string.
+func retryable(err error) bool {
+	// TODO: look through wrapped errors for one with SQLState().
+	return false
+}
+
+// InTx runs fn in a transaction and commits, or rolls back if fn fails.
+// Serialization failures and deadlocks restart the whole transaction, maxAttempts in total.
+// Note that Commit itself can return a serialization failure.
+// Call Rollback after every attempt that did not commit: also after a failed Commit,
+// and also when ctx is already cancelled.
+func InTx(ctx context.Context, db DB, fn func(Tx) error) error {
+	// TODO
+	return nil
+}
+`;
+
+    const hints = [
+      "slices.Clone, slices.Sort, then slices.Compact. Compact only removes neighbours, so sort first.",
+      "errors.As also accepts a pointer to an interface: var pg interface{ SQLState() string }; errors.As(err, &pg).",
+      "Put one attempt in its own function, so that defer tx.Rollback(...) runs at the end of each attempt and not at the end of the loop.",
+      "If ctx is cancelled, Rollback(ctx) cannot reach the database. Use context.WithoutCancel(ctx)."
+];
+
+    async function runTests(code, stripped) {
+      const checks = [
+        ["LockOrder sorts a copy", /(?=[\s\S]*slices\.(Clone|Sorted)|[\s\S]*(append|copy)\s*\()(?=[\s\S]*Sort)/],
+        ["Looks for SQLState through wrapped errors", /errors\.As(Type)?\b[\s\S]*SQLState\s*\(\)/],
+        ["Both retryable codes", /(?=[\s\S]*"40001")(?=[\s\S]*"40P01")/],
+        ["Rollback and Commit are called", /(?=[\s\S]*\w\.Rollback\s*\()(?=[\s\S]*\w\.Commit\s*\()/]
+      ];
+      const results = checks.map(([name, re]) => [name, re.test(stripped)]);
+      const passed = results.every(([, ok]) => ok);
+      return {
+        passed,
+        output: "Static Pre-Check Findings:\n" + results.map(([name, ok]) => `- ${name}: ${ok ? "OK" : "MISSING"}`).join("\n"),
+        message: passed ? "Static pre-check passed. Now run the real tests in labs/." : "Finish the items marked MISSING, then check again."
+      };
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+      new LessonEngine({
+        lessonId: "0006",
+        defaultCode: starterCode,
+        hints: hints,
+        labCommand: "cd labs && go test -v -race ./m02_01_pgx_transactions",
+        testSuite: runTests
+      });
+    });
+  </script>
+</body>
+</html>

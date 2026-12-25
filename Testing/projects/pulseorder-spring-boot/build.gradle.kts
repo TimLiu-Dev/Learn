@@ -54,6 +54,7 @@ dependencies {
     testImplementation("org.springframework.boot:spring-boot-starter-flyway-test")
     testImplementation("com.ninja-squad:springmockk:5.0.1") // MockK for Kotlin tests: @MockkBean
     testImplementation("com.tngtech.archunit:archunit:1.5.1")
+    testImplementation("au.com.dius.pact.provider:spring7:4.7.7") // contract test, see PulseOrderPactTest
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 
     // Testcontainers: what most teams use. Needs Docker, see PostgresContainerTest.
@@ -83,10 +84,34 @@ tasks.withType<Test>().configureEach {
     }
 }
 
-tasks.test { useJUnitPlatform { excludeTags("docker") } }
+tasks.test { useJUnitPlatform { excludeTags("docker", "pact") } }
+
+// The contract with the Android app (lesson 0014). The file is written by a test in the neighbour project PulseCart.
+val pactFile = file("../pulsecart-android/app/build/pacts/PulseCartAndroid-PulseOrder.json")
+tasks.register<Test>("pactTest") {
+    description = "Checks this API against the contract written by the Android app. Skipped when there is no contract file."
+    group = "verification"
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    useJUnitPlatform { includeTags("pact") }
+    if (providers.gradleProperty("solution").isPresent) filter { includeTestsMatching("com.pulseorder.solution.*") }
+    testLogging { // show the whole message: it names the field that does not fit
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        showStackTraces = false
+    }
+    systemProperty("pact_do_not_track", "true") // Pact counts its users by default: switch that off
+    inputs.files(pactFile) // a new contract means: run again
+    onlyIf("the contract file exists") {
+        if (!pactFile.exists()) logger.warn(
+            "SKIPPED: there is no contract file yet. Write it first:\n" +
+                "  cd ../pulsecart-android && ./gradlew :app:testDebugUnitTest --tests '*PactTest*'",
+        )
+        pactFile.exists()
+    }
+}
 
 tasks.register<Test>("dockerTest") {
-    description = "Runs the tests tagged \"docker\". They are skipped when Docker is not running."
+    description = "Runs the tests tagged \"docker\". They fail when Docker is not running."
     group = "verification"
     testClassesDirs = sourceSets.test.get().output.classesDirs
     classpath = sourceSets.test.get().runtimeClasspath

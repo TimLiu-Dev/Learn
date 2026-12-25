@@ -25,13 +25,14 @@ typedef _Bool              bool;
 #endif
 
 #define AEGIS_PAGE_SIZE    4096ULL
-#define AEGIS_USER_LIMIT   0x0000800000000000ULL
+#define AEGIS_USER_LIMIT   0x0001000000000000ULL /* 48-bit user addresses */
 
 /* POSIX-compatible negative errno values */
 #define EPERM   1
 #define ENOENT  2
 #define E2BIG   7
 #define EBADF   9
+#define EAGAIN  11
 #define ENOMEM  12
 #define EACCES  13
 #define EFAULT  14

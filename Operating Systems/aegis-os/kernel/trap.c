@@ -92,10 +92,26 @@ void el0_sync_handler(struct pt_regs *regs) {
     regs->regs[0] = (uint64_t)dispatch_syscall(NULL, regs->regs[8],
                                                regs->regs[0], regs->regs[1], regs->regs[2]);
   } else {
-    uart_puts("[TRAP] Unhandled sync exception ec=");
-    uart_put_hex(ec);
-    uart_puts("\n");
-    regs->regs[0] = (uint64_t)(-EFAULT);
+    /* Returning would run the faulting instruction again, forever.
+     * Milestone 3 handles data aborts (ec 0x24) here. */
+    trap_panic(regs);
   }
 #endif
 }
+
+#ifndef AEGIS_HOST_TEST
+void trap_panic(struct pt_regs *regs) {
+  uint64_t esr = 0, far = 0;
+  __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
+  __asm__ volatile("mrs %0, far_el1" : "=r"(far));
+  uart_puts("\n[PANIC] unhandled exception");
+  uart_puts("\n  ESR_EL1=");
+  uart_put_hex(esr);
+  uart_puts("\n  ELR_EL1=");
+  uart_put_hex(regs->elr);
+  uart_puts("\n  FAR_EL1=");
+  uart_put_hex(far);
+  uart_puts("\n");
+  for (;;) __asm__ volatile("wfe");
+}
+#endif

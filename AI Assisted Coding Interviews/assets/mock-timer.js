@@ -1,9 +1,20 @@
 /* ==========================================================================
-   Reusable 60-Min Mock AI Interview Timer & Rubric Scorecard
+   Reusable Timed Mock Interview Clock (Wall-Clock Accurate) & Rubric Scorecard
    (./assets/mock-timer.js)
+   - Uses Date.now() delta so background tab throttling never drifts while
+     you switch to Android Studio / IntelliJ / Terminal!
+   - Supports custom durations (45m / 60m) and custom phase milestones
    ========================================================================== */
 (function () {
   const STORAGE_PREFIX = "ai_interview_course_mock_";
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
 
   function fmt(sec) {
     const s = Math.max(0, sec);
@@ -12,30 +23,53 @@
     return String(m).padStart(2, "0") + ":" + String(r).padStart(2, "0");
   }
 
+  function notifyProgress() {
+    document.dispatchEvent(new CustomEvent("teach:progress"));
+  }
+
   window.initMockInterview = function initMockInterview(config) {
     const id = config.id;
-    const totalSec = (config.minutes || 60) * 60;
+    const totalMinutes = config.minutes || 60;
+    const totalSec = totalMinutes * 60;
     let remaining = totalSec;
+    let targetEndMs = null;
     let interval = null;
+
+    const phases =
+      config.phases && config.phases.length
+        ? config.phases
+        : [
+            { startMin: 0, endMin: 18, label: "Phase 1 · Read & Fix Bug (Target: Min 0–18)" },
+            { startMin: 18, endMin: 42, label: "Phase 2 · Feature Extension (Target: Min 18–42)" },
+            { startMin: 42, endMin: 60, label: "Phase 3 · Scale, Tests & Defense (Target: Min 42–60)" },
+          ];
+
+    const ticksHtml = phases
+      .slice(1)
+      .map((p) => {
+        const leftPct = Math.min(98, Math.max(2, (p.startMin / totalMinutes) * 100)).toFixed(1);
+        return `<span class="mock-tick" style="left:${leftPct}%" title="${escapeHtml(p.label)}">${p.startMin}m</span>`;
+      })
+      .join("");
 
     const hud = document.getElementById("mock-hud");
     if (hud) {
+      hud.className = "mock-hud";
       hud.innerHTML = `
         <div class="mock-hud-top">
           <div>
-            <div class="mock-hud-label">Mock AI Interview Clock</div>
+            <div class="mock-hud-label">Wall-Clock Mock Timer (${totalMinutes} Min · Drift-Proof)</div>
             <div class="mock-hud-time" data-role="clock">${fmt(remaining)}</div>
           </div>
-          <div class="mock-hud-phase" data-role="phase-label">Phase 1 · Read &amp; Fix Bug (Min 0–18)</div>
+          <div class="mock-hud-phase" data-role="phase-label">${escapeHtml(phases[0].label)}</div>
           <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
-            <button type="button" class="btn btn-primary btn-sm" data-role="toggle">Start 60-Min Timer</button>
+            <button type="button" class="btn btn-primary btn-sm" data-role="toggle">Start ${totalMinutes}-Min Timer</button>
             <button type="button" class="btn btn-sm" data-role="reset">Reset</button>
           </div>
         </div>
         <div class="mock-bar-wrap">
           <div class="mock-bar-fill" data-role="bar" style="width:0%"></div>
-          <span class="mock-tick" style="left:30%" title="Phase 2 target: 18 min">18m</span>
-          <span class="mock-tick" style="left:70%" title="Phase 3 target: 42 min">42m</span>
+          ${ticksHtml}
         </div>
       `;
 
@@ -45,38 +79,54 @@
       const toggleBtn = hud.querySelector('[data-role="toggle"]');
       const resetBtn = hud.querySelector('[data-role="reset"]');
 
+      function syncRemainingFromWallClock() {
+        if (targetEndMs !== null) {
+          remaining = Math.max(0, Math.round((targetEndMs - Date.now()) / 1000));
+        }
+      }
+
       function renderClock() {
-        const elapsed = totalSec - remaining;
-        const pct = Math.min(100, (elapsed / totalSec) * 100);
+        syncRemainingFromWallClock();
+        const elapsedSec = totalSec - remaining;
+        const elapsedMin = elapsedSec / 60;
+        const pct = Math.min(100, (elapsedSec / totalSec) * 100);
         clockEl.textContent = fmt(remaining);
         barEl.style.width = pct.toFixed(1) + "%";
-        if (elapsed < 18 * 60) {
-          phaseEl.textContent = "Phase 1 · Read & Fix Bug (Target: Min 0–18)";
-        } else if (elapsed < 42 * 60) {
-          phaseEl.textContent = "Phase 2 · Feature Extension (Target: Min 18–42)";
-        } else if (remaining > 0) {
-          phaseEl.textContent = "Phase 3 · Scale, Tests & Defense (Target: Min 42–60)";
+
+        if (remaining <= 0) {
+          phaseEl.textContent = "Time's up! Deliver your 60-second invariants, Big-O & rollout recap.";
         } else {
-          phaseEl.textContent = "Time's up! Wrap up with trade-offs & test summary.";
+          const active =
+            phases.find((p) => elapsedMin >= p.startMin && elapsedMin < p.endMin) ||
+            phases[phases.length - 1];
+          phaseEl.textContent = active.label;
+        }
+      }
+
+      function tick() {
+        renderClock();
+        if (remaining <= 0 && interval) {
+          clearInterval(interval);
+          interval = null;
+          targetEndMs = null;
+          toggleBtn.textContent = "Finished";
         }
       }
 
       toggleBtn.addEventListener("click", () => {
         if (interval) {
+          syncRemainingFromWallClock();
           clearInterval(interval);
           interval = null;
+          targetEndMs = null;
           toggleBtn.textContent = "Resume Timer";
+          renderClock();
         } else {
-          interval = setInterval(() => {
-            if (remaining > 0) remaining--;
-            renderClock();
-            if (remaining === 0) {
-              clearInterval(interval);
-              interval = null;
-              toggleBtn.textContent = "Finished";
-            }
-          }, 1000);
+          if (remaining <= 0) remaining = totalSec;
+          targetEndMs = Date.now() + remaining * 1000;
+          interval = setInterval(tick, 500);
           toggleBtn.textContent = "Pause Timer";
+          renderClock();
         }
       });
 
@@ -85,9 +135,14 @@
           clearInterval(interval);
           interval = null;
         }
+        targetEndMs = null;
         remaining = totalSec;
-        toggleBtn.textContent = "Start 60-Min Timer";
+        toggleBtn.textContent = `Start ${totalMinutes}-Min Timer`;
         renderClock();
+      });
+
+      document.addEventListener("visibilitychange", () => {
+        if (interval) tick();
       });
     }
 
@@ -122,8 +177,8 @@
             return `
               <div class="rubric-row">
                 <div>
-                  <strong>${item.title}</strong>
-                  <div class="lesson-sub">${item.criteria}</div>
+                  <strong>${escapeHtml(item.title)}</strong>
+                  <div class="lesson-sub">${escapeHtml(item.criteria)}</div>
                 </div>
                 <div class="rubric-btns">
                   ${[1, 2, 3, 4]
@@ -138,16 +193,16 @@
           })
           .join("");
 
-        let verdict = "Score each pillar (1=No-Hire, 2=Lean No, 3=Mid Hire, 4=Senior Strong Hire)";
+        let verdict = "Score each pillar (1=No-Hire, 2=Lean No, 3=Mid L4 Hire, 4=Senior L5 Strong Hire)";
         let vClass = "idle";
-        const filled = Object.keys(saved).filter((k) => saved[k] > 0).length;
+        const filled = Object.keys(saved).filter((k) => k.startsWith("r") && Number(saved[k]) > 0).length;
         if (filled === config.rubric.length) {
           const avg = total / config.rubric.length;
           if (avg >= 3.5) {
-            verdict = `Strong Senior Signal (${total}/${max} · avg ${avg.toFixed(1)})`;
+            verdict = `Strong Senior L5 Signal (${total}/${max} · avg ${avg.toFixed(1)})`;
             vClass = "pass";
           } else if (avg >= 2.8) {
-            verdict = `Solid Mid Hire / Borderline Senior (${total}/${max} · avg ${avg.toFixed(1)})`;
+            verdict = `Solid Mid L4 Hire / Borderline Senior (${total}/${max} · avg ${avg.toFixed(1)})`;
             vClass = "pass";
           } else {
             verdict = `Needs Another Cold Retry (${total}/${max} · avg ${avg.toFixed(1)})`;
@@ -163,10 +218,12 @@
         scorer.querySelectorAll("[data-ridx]").forEach((btn) => {
           btn.addEventListener("click", () => {
             saved["r" + btn.getAttribute("data-ridx")] = Number(btn.getAttribute("data-score"));
+            saved.updatedAt = new Date().toISOString();
             try {
               localStorage.setItem(STORAGE_PREFIX + id, JSON.stringify(saved));
             } catch (_) {}
             renderScorer();
+            notifyProgress();
           });
         });
       }

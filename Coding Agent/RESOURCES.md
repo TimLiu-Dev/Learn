@@ -1,72 +1,57 @@
-# AI Coding Agents Resources
+# Resources: AI Engineer and Coding Agents
+
+Checked on 2026-12-24. Each lesson names the one source to read next.
 
 ## Knowledge
 
-- [Paper: _ReAct: Synergizing Reasoning and Acting in Language Models_ — Yao et al. (Princeton / Google Brain, 2022)](https://arxiv.org/abs/2210.03629)
-  Foundational text establishing the interleaved Thought -> Action -> Observation loop. Use for: core agent execution state machines and stop sequence handling.
-- [Paper: _Reflexion: Language Agents with Verbal Reinforcement Learning_ — Shinn et al. (Northeastern / MIT, 2023)](https://arxiv.org/abs/2303.11366)
-  Defines episodic memory, self-reflection on failed test cases, and heuristic self-healing. Use for: automated code repair loops and test traceback digestion.
-- [Paper: _SWE-bench: Can Language Models Resolve Real-World GitHub Issues?_ — Jimenez et al. (Princeton / Chicago, ICLR 2024)](https://www.swebench.com/)
-  The industry-standard benchmark for AI software engineers. Use for: agent evaluation harnesses, pass@k metrics, and environment reproducibility.
-- [Specification: _Model Context Protocol (MCP)_ — Anthropic (2024)](https://modelcontextprotocol.io/)
-  Open standard for connecting AI models to external tools, data sources, and dev environments. Use for: building interoperable agent tool architectures.
-- [Architecture & Benchmarks: _Aider: AI Pair Programming in Your Terminal_ — Paul Gauthier (2023–2025)](https://aider.chat/docs/repomap.html)
-  Pioneered repository maps via Tree-sitter AST symbol tags and PageRank relevance scoring. Use for: token-efficient codebase representation.
-- [Documentation: _Tree-sitter: An Incremental Parsing System for Programming Tools_ — Max Brunsfeld et al.](https://tree-sitter.github.io/tree-sitter/)
-  Fast, incremental AST generator for multi-language symbol extraction. Use for: code chunking, symbol graph generation, and syntax-aware diffs.
-- [Guide: _Prompt Caching & KV Cache Prefix Reuse in Multi-Turn Agents_ — Anthropic & vLLM](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching)
-  Defines how static prompt prefixes (system instructions, repo maps, tool schemas) are retained in GPU KV memory, cutting latency by 80% and token costs by 90%. Use for: cost-efficient agent scaling.
-- [Specification: _Agent Skills Open Standard_ — Anthropic / Agentic AI Foundation](https://agentskills.io/)
-  Defines progressive-disclosure `SKILL.md` bundles with lightweight YAML metadata indexes and on-demand instruction/script loading. Use for: context-efficient agent capabilities.
-- [Paper: _From Local to Global: A Graph RAG Approach to Query-Focused Summarization_ — Edge et al. (Microsoft Research, 2024)](https://arxiv.org/abs/2404.16130)
-  Extracts hierarchical knowledge and relationship graphs. Use for: GraphRAG concepts across multi-package call and import graphs.
-- [Paper: _GraphCoder: Enhancing Repository-Level Code Completion via Code Context Graph-based Retrieval and Language Model_ — Liu et al. (2024)](https://arxiv.org/abs/2406.07003)
-  Combines Control/Data Dependence Code Context Graphs with coarse-to-fine retrieval for repository-level code context, paired with Cormack et al. (SIGIR 2009) Reciprocal Rank Fusion. Use for: hybrid code retrieval.
-- [Guide: _Claude Platform Tool Use & Structured Function Calling Reference_ — Anthropic](https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview)
-  Official protocol mechanics for JSON schema tool calling and streaming execution. Use for: client-side tool dispatch engines.
-- [Paper: _Automated Program Repair in the Era of Large Pre-trained Language Models_ — Xia, Wei, Zhang (ICSE 2023)](https://arxiv.org/abs/2210.14179)
-  Establishes LLM-driven test-failure-guided program repair loops across real codebases (`DOI: 10.1109/ICSE48619.2023.00129`). Use for: Gradle/Maven JVM self-healing compiler-test feedback loops.
-- [Specification: _OpenTelemetry Semantic Conventions for Generative AI Systems_ — CNCF OpenTelemetry](https://github.com/open-telemetry/semantic-conventions-genai)
-  Standardized `gen_ai.*` span attributes, token usage telemetry, and MCP/agent trace hierarchies. Use for: agent observability and runaway loop detection.
-- [Paper: _Scaling LLM Test-Time Compute Optimally can be More Effective than Scaling Parameters_ — Snell et al. (UC Berkeley / Google DeepMind, 2024)](https://arxiv.org/abs/2408.03314)
-  Establishes how trajectory space search (MCTS, rollouts, PRMs) outperforms 14x larger models using greedy decoding on coding benchmarks. Use for: reasoning agents and trajectory search.
-- [Architecture & Standards: _Temporal Durable Execution Systems & Martin Kleppmann Event Sourcing Patterns_](https://docs.temporal.io/encyclopedia/temporal-system-architecture)
-  Defines immutable event-sourced replay architecture for long-running workflows and non-deterministic tool caching. Use for: zero-loss crash resilience.
-- [Curriculum Roadmap: _AI Engineer Roadmap (`roadmap.sh/ai-engineer`)_ — Kamran Ahmed et al.](https://roadmap.sh/ai-engineer)
-  Industry baseline skill map covering LLM APIs, embeddings, vector databases, RAG, AI safety/ethics, Evals, and Dockerized FastAPI deployment. Use for: cross-checking generalist Senior AI Engineer breadth.
-- [Paper: _Neural Machine Translation of Rare Words with Subword Units_ — Sennrich, Haddow, Birch (ACL 2016)](https://arxiv.org/abs/1508.07909)
-  Introduces Byte-Pair Encoding (BPE) subword tokenization solving open-vocabulary representation. Use for: tokenizer mechanics, token counting, and code-token inflation analysis.
-- [Paper: _The Curious Case of Neural Text Degeneration_ — Holtzman et al. (ICLR 2020)](https://arxiv.org/abs/1904.09751)
-  Diagnoses greedy/beam text degeneration and introduces Nucleus (`top_p`) sampling. Use for: sampling hyperparameter tuning (`temperature`, `top_p`) across deterministic coding vs. exploratory tasks.
-- [Documentation: _FastAPI StreamingResponse & Async SSE APIs_ — Sebastián Ramírez](https://fastapi.tiangolo.com/advanced/custom-response/)
-  Official pattern for wrapping async Python generators in Server-Sent Events (`text/event-stream`). Use for: low-latency token-streaming LLM backend gateways.
-- [Documentation: _Qdrant HNSW Indexing & Vector Search Fundamentals_ — Qdrant](https://qdrant.tech/courses/day2/hnsw-layers/)
-  Explains Hierarchical Navigable Small World (HNSW) graph construction, `m`, `ef_construct`, and recall/latency tuning. Use for: production vector indexing beyond brute-force scan.
-- [Documentation: _Sentence-Transformers Cross-Encoders & Ragas Evaluation Framework_ — SBERT / Ragas](https://www.sbert.net/docs/pretrained_models/cross-encoders.html)
-  Two-stage retrieval combining fast bi-encoder vector lookup with full cross-attention reranking, plus [Ragas](https://docs.ragas.io/) faithfulness/context-recall RAG metrics. Use for: high-precision RAG pipelines.
-- [Security Standard: _OWASP Top 10 for LLM Applications: LLM01 Prompt Injection_ — OWASP GenAI Security Project](https://genai.owasp.org/llmrisk/llm01-prompt-injection/)
-  Taxonomy and defense-in-depth mitigations for direct jailbreaks and indirect prompt injection inside untrusted data/MCP responses. Use for: agent trust boundaries, sanitization, and PII/secret redaction.
-- [Paper: _Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena_ — Zheng et al. (2023)](https://arxiv.org/abs/2306.05685)
-  Establishes pairwise grading, position/verbosity bias controls, and calibration against human preferences. Use for: non-deterministic agent quality evaluation harnesses.
-- [Paper: _Efficient Memory Management for Large Language Model Serving with PagedAttention (vLLM)_ — Kwon et al. (SOSP 2023)](https://arxiv.org/abs/2309.06180)
-  Virtual-memory KV-cache paging enabling continuous batching and high-throughput open-weights inference. Use for: GPU VRAM sizing, quantization (`FP16`/`Q8`/`Q4`), and self-hosting economics.
-- [Papers: _LoRA: Low-Rank Adaptation_ (Hu et al., 2021) & _Direct Preference Optimization (DPO)_ (Rafailov et al., 2023)](https://arxiv.org/abs/2106.09685)
-  Parameter-efficient adapter fine-tuning ([arXiv:2106.09685](https://arxiv.org/abs/2106.09685)) and reward-model-free alignment ([arXiv:2305.18290](https://arxiv.org/abs/2305.18290)). Use for: Prompting vs. RAG vs. Fine-Tuning architecture decisions.
-- [Documentation: _Anthropic Claude Vision & Visual Tokenization Guide_ — Anthropic](https://platform.claude.com/)
-  Covers multimodal image block formatting, tile-based visual token budgets, and UI inspection workflows. Use for: Jetpack Compose / Android emulator visual debugging agents.
-- [Documentation: _Android AI, Gemini Nano (AICore) & Google AI Edge LiteRT_ — Google Android Developers](https://developer.android.com/ai/agents)
-  Official Android guides for on-device `Gemini Nano` via system `AICore` ([developer.android.com/ai](https://developer.android.com/ai)) and custom model deployment via [LiteRT](https://ai.google.dev/edge/litert). Use for: offline-first, privacy-preserving hybrid mobile AI routing.
+### Building with models
+- [Building effective agents](https://www.anthropic.com/research/building-effective-agents), Anthropic. Workflow or agent, and why simple is better. Use for: 0008, 0025, 0046.
+- [Claude API: Messages](https://platform.claude.com/docs/en/api/messages), [tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview), [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs), [prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), [vision](https://platform.claude.com/docs/en/build-with-claude/vision). Use for: exact fields and limits.
+- [Python tutorial](https://docs.python.org/3/tutorial/) and [asyncio](https://docs.python.org/3/library/asyncio-task.html). Use for: 0002, 0005.
+- [Lost in the Middle](https://arxiv.org/abs/2307.03172), Liu et al. Why a long context is not automatically a good one. Use for: 0003.
+
+### Documents and search
+- [pgvector](https://github.com/pgvector/pgvector). Vector search in PostgreSQL. Use for: 0010.
+- [HNSW](https://arxiv.org/abs/1603.09320), Malkov and Yashunin. Use for: 0010.
+- [Reciprocal Rank Fusion](https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf), Cormack et al. Two pages. Use for: 0011.
+- [Cross-encoders](https://sbert.net/docs/cross_encoder/usage/usage.html), Sentence Transformers. Use for: 0011.
+
+### Evals
+- [Demystifying evals for AI agents](https://www.anthropic.com/research/demystifying-evals-for-ai-agents), Anthropic. Use for: 0013, 0036, 0040.
+- [Evals FAQ](https://hamel.dev/blog/posts/evals-faq/) and [Model judges](https://hamel.dev/blog/posts/llm-judge/), Hamel Husain. Use for: 0013, 0014.
+- [Judging LLM-as-a-Judge](https://arxiv.org/abs/2306.05685), Zheng et al. Use for: 0014.
+- [Why OpenAI stopped using SWE-bench Verified](https://openai.com/index/why-we-no-longer-evaluate-swe-bench-verified/), [SWE-bench Pro](https://arxiv.org/abs/2509.16941), [Terminal-Bench](https://www.tbench.ai/). Use for: 0040.
+
+### Security and operation
+- [The lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/), Simon Willison. Use for: 0016.
+- [OWASP Top 10 for LLM applications](https://genai.owasp.org/llm-top-10/). Use for: 0016.
+- [OpenTelemetry for generative AI](https://github.com/open-telemetry/semantic-conventions-genai). Still changing. Use for: 0017.
+- [vLLM](https://docs.vllm.ai/en/latest/) and [PagedAttention](https://arxiv.org/abs/2309.06180), Kwon et al. Use for: 0023.
+- [Cloud Run](https://docs.cloud.google.com/run/docs/container-contract), Google. What a platform expects from a container. Use for: 0019.
+
+### Training
+- [LoRA](https://arxiv.org/abs/2106.09685), Hu et al. Use for: 0020, 0022.
+- [PyTorch: optimizing model parameters](https://docs.pytorch.org/tutorials/beginner/basics/optimization_tutorial.html). The training loop. Use for: 0021.
+- [MLX LM: LoRA](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/LORA.md). Fine-tuning on a Mac. Use for: 0022.
+- [PEFT](https://huggingface.co/docs/peft/index) and [TRL](https://huggingface.co/docs/trl/index), Hugging Face. The same on NVIDIA cards. Use for: 0022.
+
+### Coding agents
+- [Effective context engineering](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents), [Writing tools for agents](https://www.anthropic.com/research/writing-tools-for-agents), [Sandboxing](https://www.anthropic.com/research/claude-code-sandboxing), [A multi-agent research system](https://www.anthropic.com/research/multi-agent-research-system), Anthropic. Use for: 0028 to 0041.
+- [SWE-agent](https://arxiv.org/abs/2405.15793), Yang et al. How the design of tools changes the result. Use for: 0028.
+- [Repository map](https://aider.chat/docs/repomap.html), Aider. Use for: 0030.
+- [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) and its [Kotlin grammar](https://github.com/fwcd/tree-sitter-kotlin). Use for: 0029.
+- [Agent Skills](https://agentskills.io/) and [Model Context Protocol, 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog). Use for: 0037, 0038.
+- [Large Language Monkeys](https://arxiv.org/abs/2407.21787), Brown et al. Many attempts and a check. Use for: 0043.
+- [Temporal: workflows](https://docs.temporal.io/workflows). Use for: 0044.
+- [UI Automator](https://developer.android.com/training/testing/other-components/ui-automator) and [Compose testing](https://developer.android.com/develop/ui/compose/testing). Use for: 0045.
 
 ## Wisdom (Communities)
-
-- [Latent Space Discord & Podcast](https://www.latent.space/)
-  Premier engineering forum for AI Engineers building autonomous code and agent workflows. Use for: frontier architecture debates, benchmarks, and hiring trends.
-- [AI Engineer World's Fair / Summit Community](https://www.ai.engineer/)
-  High-signal conference community focused on production LLM systems and software engineering agents. Use for: portfolio critique and industry standards.
-- [r/LocalLLaMA](https://reddit.com/r/LocalLLaMA)
-  Active community testing open-weights coding models (Qwen-Coder, DeepSeek-Coder, Llama-Code) and local agent harnesses. Use for: offline model benchmarking and agent runtime tuning.
-- [Aider & OpenDevin / All-Hands GitHub Discussions](https://github.com/All-Hands-AI/OpenHands)
-  Open-source engineering hub actively iterating on SWE-bench harnesses, worktree isolation, and coding agent sandboxes. Use for: sandbox safety and diff patching edge cases.
+- [Latent Space](https://www.latent.space/). Podcast and community for AI engineers. Use for: trends, and how teams really work.
+- [AI Engineer](https://www.ai.engineer/). Conferences with free recordings. Use for: talks about real systems.
+- [r/LocalLLaMA](https://www.reddit.com/r/LocalLLaMA/). Use for: local models and hardware. Check claims yourself.
+- [OpenHands](https://github.com/All-Hands-AI/OpenHands). An open coding agent. Use for: reading a large harness and making a first contribution.
+- Local meetups for Android and AI. Use for: practising your demo with people.
 
 ## Gaps
-- Standardized benchmarks for multi-file refactoring beyond single-commit SWE-bench tasks (to be monitored in future sessions).
+- No strong public data about hiring for mid-level AI engineers. The numbers in lesson 0001 come from one author's count.
+- No good public benchmark for Android coding agents was found.

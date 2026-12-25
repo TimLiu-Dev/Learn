@@ -74,6 +74,7 @@
           <h3>Why Multi-Level Page Tables Exist</h3>
           <p>A flat page table for a 48-bit virtual address space with 4KB pages needs <code>2^36</code> entries &times; 8 bytes = <strong>512 GB per process</strong>!</p>
           <p>Instead, ARM64/x86-64 organize translations as a sparse 4-level radix tree: <code>PGD &rarr; PUD &rarr; PMD &rarr; PTE</code>. Unmapped regions allocate zero intermediate tables, so a process using a few MBs needs only a few KBs of page tables.</p>
+          <p><strong>VMA (<code>vm_area_struct</code>):</strong> One continuous address range of a process with the same permissions, for example the heap or one mapped file. On a page fault, the kernel first looks for the VMA of the address. No VMA means <code>SIGSEGV</code>.</p>
           <p><strong>4KB vs 16KB Pages:</strong> With 4KB (12-bit offset), 48-bit VA splits as <code>9+9+9+9+12</code> (512 entries/table). With 16KB (14-bit offset), each page is 4&times; larger and each PTE table holds 2,048 entries (11-bit indices), multiplying TLB reach by <strong>4&times;</strong>.</p>
         </div>
 
@@ -137,7 +138,7 @@
           <button class="btn btn-sm copy-btn" type="button" data-copy="code-l7-1">Copy</button>
         </div>
         <pre class="code" id="code-l7-1">#define PTE_VALID       (1UL &lt;&lt; 0)  /* Entry is valid; 0 triggers Translation Fault */
-#define PTE_TYPE_PAGE   (1UL &lt;&lt; 1)  /* Level-3 page descriptor */
+#define PTE_TYPE_PAGE   (3UL &lt;&lt; 0)  /* Bits 1:0 = 11: valid level-3 page descriptor */
 #define PTE_USER        (1UL &lt;&lt; 6)  /* AP[1]=1: EL0 user space allowed */
 #define PTE_RDONLY      (1UL &lt;&lt; 7)  /* AP[2]=1: Read-only (triggers Permission Fault on write -> CoW) */
 #define PTE_AF          (1UL &lt;&lt; 10) /* Access Flag (hardware/OS page aging) */
@@ -145,10 +146,15 @@
 #define PTE_PXN         (1UL &lt;&lt; 53) /* Privileged Execute-Never (EL1 cannot execute user pages) */
 #define PTE_UXN         (1UL &lt;&lt; 54) /* Unprivileged Execute-Never (W^X / NX heap protection) */
 
-/* Context switch only swaps TTBR0_EL1 (user) with ASID; TTBR1_EL1 (kernel) stays intact */
-static inline void switch_user_mm(uint64_t pgd_phys, uint16_t asid) {
-    uint64_t ttbr0 = ((uint64_t)asid &lt;&lt; 48) | pgd_phys;
-    asm volatile("msr ttbr0_el1, %0\nisb" :: "r"(ttbr0) : "memory");
+/* Context switch: the new user table goes into TTBR0_EL1. Linux keeps the ASID in
+ * the top bits of TTBR1_EL1; the kernel table address in TTBR1_EL1 stays the same. */
+static inline void switch_user_mm(uint64_t pgd_phys, uint64_t empty_pgd_phys, uint16_t asid) {
+    uint64_t ttbr1;
+    asm volatile("mrs %0, ttbr1_el1" : "=r"(ttbr1));
+    ttbr1 = (ttbr1 &amp; ~(0xFFFFUL &lt;&lt; 48)) | ((uint64_t)asid &lt;&lt; 48);
+    /* First an empty table, so that the old table and the new ASID never mix */
+    asm volatile("msr ttbr0_el1, %0\nisb" :: "r"(empty_pgd_phys));
+    asm volatile("msr ttbr1_el1, %0\nmsr ttbr0_el1, %1\nisb" :: "r"(ttbr1), "r"(pgd_phys) : "memory");
 }</pre>
       </div>
 
@@ -167,7 +173,7 @@ static inline void switch_user_mm(uint64_t pgd_phys, uint16_t asid) {
     struct page *old_page = pte_page(*ptep);
     if (page_count(old_page) == 1) {
         /* Sole remaining owner after sibling exited/copied: upgrade PTE to RW in place! */
-        pte_t entry = pte_mkwrite(*ptep);
+        pte_t entry = pte_mkwrite(pte_mkdirty(*ptep), vma);
         set_pte_at(vma-&gt;vm_mm, addr, ptep, entry);
         flush_tlb_page(vma, addr);
         return 0;
@@ -175,7 +181,9 @@ static inline void switch_user_mm(uint64_t pgd_phys, uint16_t asid) {
 
     struct page *new_page = alloc_page(GFP_HIGHUSER_MOVABLE);
     copy_user_highpage(new_page, old_page, addr, vma);
-    set_pte_at(vma-&gt;vm_mm, addr, ptep, mk_pte(new_page, vma-&gt;vm_page_prot));
+    /* vm_page_prot of a private mapping is read-only, so add the write permission */
+    pte_t copy = mk_pte(new_page, vma-&gt;vm_page_prot);
+    set_pte_at(vma-&gt;vm_mm, addr, ptep, maybe_mkwrite(pte_mkdirty(copy), vma));
     put_page(old_page); /* Drop reference to shared CoW frame */
     flush_tlb_page(vma, addr);
     return 0;
@@ -199,6 +207,15 @@ static inline void switch_user_mm(uint64_t pgd_phys, uint16_t asid) {
       <div class="callout amber">
         <strong>Security Trap (Missing TLB Shootdown):</strong> If Core 0 frees a physical frame via <code>munmap()</code> and updates the PTE, but skips the SMP TLB shootdown, Core 1's stale TLB entry still translates that VA to the freed physical frame—allowing a thread on Core 1 to read or corrupt another process's newly allocated memory!
       </div>
+
+      <div class="callout">
+        <strong>How a Kernel Turns the MMU On (you need this for Milestone 3):</strong><br/>
+        1. Build the tables. Each entry needs <code>PTE_AF</code> and, in bits 4:2, the number of its memory type.<br/>
+        2. Put the memory types into <code>MAIR_EL1</code>: Normal for RAM, Device for hardware registers such as the UART.<br/>
+        3. Put the address size and the page size into <code>TCR_EL1</code>, and the table address into <code>TTBR0_EL1</code>.<br/>
+        4. Empty the TLB (<code>tlbi vmalle1</code>, then <code>dsb nsh</code>), run <code>isb</code>, set bit M in <code>SCTLR_EL1</code>, and run <code>isb</code> again.<br/>
+        The code that does this must be mapped at its own physical address (an <em>identity map</em>). Otherwise the CPU cannot find the next instruction. Linux does the same in <a href="https://github.com/torvalds/linux/blob/master/arch/arm64/mm/proc.S" target="_blank" rel="noopener"><code>__cpu_setup</code></a> and <a href="https://github.com/torvalds/linux/blob/master/arch/arm64/kernel/head.S" target="_blank" rel="noopener"><code>__enable_mmu</code></a>.
+      </div>
     </section>
 
     <!-- MODULE 3: ANDROID BRIDGE -->
@@ -213,8 +230,8 @@ static inline void switch_user_mm(uint64_t pgd_phys, uint16_t asid) {
       <div class="grid-2">
         <div class="card">
           <h3>Android 15/16: 4KB &rarr; 16KB Page Size Migration</h3>
-          <p>Modern ARM64 SoCs support both 4KB and 16KB OS pages. Moving Android to <strong>16KB pages</strong> gives 4&times; TLB coverage, ~5&ndash;10% faster app launches, and faster camera starts (fewer page faults &amp; page-table walks), at the cost of ~9% higher RAM overhead from internal fragmentation.</p>
-          <p><strong>Why Native NDK Apps Broke:</strong> ELF <code>PT_LOAD</code> segments compiled with 4KB alignment (<code>p_align = 0x1000</code>) fail to <code>mmap()</code> cleanly with distinct <code>R</code>/<code>X</code>/<code>RW</code> permissions on a 16KB kernel! Android 15+ requires <code>-Wl,-z,max-page-size=16384</code> in NDK builds and zero hardcoded <code>4096</code> assumptions.</p>
+          <p>Modern ARM64 SoCs support both 4KB and 16KB OS pages. Moving Android to <strong>16KB pages</strong> gives 4&times; TLB coverage and fewer page faults. <a href="https://developer.android.com/guide/practices/page-sizes" target="_blank" rel="noopener">Google measured</a> 3.16% faster app launches on average under memory pressure (up to 30% for some apps), 4.56% less power during launch, and about 8% faster boot. The cost is somewhat more memory, because partly used pages waste more.</p>
+          <p><strong>Why Native NDK Apps Broke:</strong> ELF is the file format of native programs and <code>.so</code> files. A <code>PT_LOAD</code> segment is a part of the file that is mapped into memory, and <code>p_align</code> is its alignment (more in Lesson 18). ELF <code>PT_LOAD</code> segments compiled with 4KB alignment (<code>p_align = 0x1000</code>) fail to <code>mmap()</code> cleanly with distinct <code>R</code>/<code>X</code>/<code>RW</code> permissions on a 16KB kernel! Build with NDK r28 or later (16KB alignment by default) or pass <code>-Wl,-z,max-page-size=16384</code>, and never hard-code <code>4096</code>. Google Play requires 16KB support for apps that target Android 15 or higher. From February 1, 2027 you cannot release updates without it.</p>
         </div>
 
         <div class="card">
@@ -222,7 +239,7 @@ static inline void switch_user_mm(uint64_t pgd_phys, uint16_t asid) {
           <p><strong>Zero-Duplication Code Mapping:</strong> When 20 apps load <code>libc.so</code> or <code>framework.jar</code> via <code>mmap(MAP_PRIVATE)</code>, they map the <em>exact same physical Page Cache frames</em> read-only. Copy-on-Write only duplicates dirty <code>.data</code>/<code>.bss</code> pages.</p>
           <p><strong>VSS (Virtual Set Size):</strong> Total virtual address reservations (inflated by ART heap reservations &amp; <code>mmap</code>).</p>
           <p><strong>RSS (Resident Set Size):</strong> Physical RAM mapped into the process (over-counts shared <code>.so</code> pages across apps).</p>
-          <p><strong>PSS (Proportional Set Size):</strong> Private pages + (Shared pages / # of sharing processes). This is what <code>dumpsys meminfo</code> and <code>lmkd</code> track!</p>
+          <p><strong>PSS (Proportional Set Size):</strong> Private pages + (Shared pages / # of sharing processes). This is what <code>dumpsys meminfo</code> reports. <code>lmkd</code> does not use it: it compares <code>oom_score_adj</code> first and then RSS (Lesson 09).</p>
         </div>
       </div>
     </section>
@@ -387,19 +404,29 @@ adb shell dumpsys meminfo com.example.app</pre>
             <li><input type="checkbox" /> <span>I can slice a 48-bit virtual address into PGD, PUD, PMD, PTE, and offset for both 4KB and 16KB pages.</span></li>
             <li><input type="checkbox" /> <span>I can explain why ARM64 splits <code>TTBR0_EL1</code> and <code>TTBR1_EL1</code> and how ASIDs preserve TLB entries across context switches.</span></li>
             <li><input type="checkbox" /> <span>I understand why CoW skips copying when <code>refcount === 1</code> and why missing an SMP TLB shootdown causes cross-process corruption.</span></li>
-            <li><input type="checkbox" /> <span>I know why Android 15/16 requires 16KB ELF alignment and why PSS (not VSS/RSS) governs memory budgeting.</span></li>
+            <li><input type="checkbox" /> <span>I know why Android 15/16 requires 16KB ELF alignment and why you can add up PSS, but not VSS or RSS, over many apps.</span></li>
           </ul>
-          <div class="callout green" style="margin-top:0.85rem; margin-bottom:0; font-size:0.84rem;">
-            <strong>Next Step:</strong> Proceed to <a href="lesson-08.html">Lesson 08: Physical Allocators, SLUB, Scudo &amp; Memory Tagging</a> or return to <a href="master-plan.html">Master Plan</a>.
-          </div>
         </div>
       </div>
     </section>
 
+    <!-- WRAP-UP -->
+    <section class="module" id="wrap-up">
+      <div class="card">
+        <h3>Before You Go On</h3>
+        <p><strong>On a real system:</strong> <a href="practice/index.html#lesson-07">Practice 07</a>. Guess the result before you run it.</p>
+        <p><strong>Primary Sources:</strong> <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/vm-paging.pdf" target="_blank" rel="noopener">OSTEP: Paging</a> &middot;
+          <a href="https://docs.kernel.org/arch/arm64/memory.html" target="_blank" rel="noopener">Linux: Memory Layout on ARM64</a> &middot;
+          <a href="https://developer.android.com/guide/practices/page-sizes" target="_blank" rel="noopener">Android: Support 16 KB Page Sizes</a>. Read at least the first one.</p>
+        <p style="margin-bottom:0;"><strong>Not clear?</strong> Ask your AI teacher now, with the exact sentence or line that stopped you. Tomorrow, start with the <a href="reference/review.html">daily review</a>.</p>
+      </div>
+    </section>
+    <!-- /WRAP-UP -->
+
     <div class="lesson-nav-bottom">
-      <a class="btn" href="lesson-06.html">&larr; Lesson 06: IPC &amp; Android Binder</a>
+      <a class="btn" href="lesson-06.html">&larr; Lesson 06: IPC &amp; Binder</a>
       <a class="btn" href="master-plan.html">Master Plan</a>
-      <a class="btn btn-primary" href="lesson-08.html">Lesson 08: Buddy, SLUB, Scudo &amp; MTE &rarr;</a>
+      <a class="btn btn-primary" href="lesson-08.html">Lesson 08: Allocators &amp; MTE &rarr;</a>
     </div>
   </main>
 
@@ -526,7 +553,7 @@ adb shell dumpsys meminfo com.example.app</pre>
   pte.writable = true;
   return { ok: true, action: "cow_reuse", pfn: oldPfn };
 }`,
-          solutionExplain: "Linux `do_wp_page` avoids unnecessary physical copies by checking `page_count(page)`: if `refcount > 1`, it allocates and copies to a private frame; if `refcount === 1`, it safely upgrades the PTE to writable in place.",
+          solutionExplain: "Linux `do_wp_page` avoids unnecessary physical copies by checking `page_count(page)`: if `refcount > 1`, it allocates and copies to a private frame; if `refcount === 1`, it safely upgrades the PTE to writable in place. The real check is stricter: Linux marks anonymous pages that belong to one process only (`PageAnonExclusive`), because a page count alone can be misleading.",
           tests: function (fn) {
             let nextPfn = 100;
             const vm = {
@@ -647,99 +674,99 @@ adb shell dumpsys meminfo com.example.app</pre>
       },
       quizzes: [
         {
-          q: "Q1. Why don't 64-bit operating systems use a single flat array for a process's page table?",
+          q: "Why don't 64-bit operating systems use a single flat array for a process's page table?",
           options: [
-            "A. Hardware MMUs can only index 512 bytes at a time.",
-            "B. A flat table covering a 48-bit VA space with 4KB pages would require 2^36 entries (~512 GB) per process, whereas a 4-level radix tree allocates intermediate tables lazily only for mapped regions.",
-            "C. Flat page tables cannot store Read/Write permission bits.",
-            "D. Flat page tables forbid ASIDs."
+            "A flat table has no room for read and write permissions",
+            "The MMU can read only 512 bytes of a table at one time",
+            "It would need about 512 GB of entries for each process",
+            "A flat table does not work together with ASIDs in the TLB"
           ],
-          correct: 1,
+          correct: 2,
           why: [
-            "A is wrong: Hardware MMUs walk 4KB/16KB tables with 512 or 2048 8-byte entries per level, not 512-byte arrays.",
-            "B is correct: 2^48 / 2^12 = 2^36 pages * 8 bytes/PTE = 512 GB per process—completely infeasible. A sparse radix tree needs only a few KBs for typical apps.",
-            "C is wrong: Permission bits live inside every leaf PTE regardless of whether the structure is flat or hierarchical.",
-            "D is wrong: ASIDs tag TLB entries in hardware, independent of page-table depth."
+            "Permission bits live inside every leaf PTE regardless of whether the structure is flat or hierarchical.",
+            "Hardware MMUs walk 4KB/16KB tables with 512 or 2048 8-byte entries per level, not 512-byte arrays.",
+            "2^48 / 2^12 = 2^36 pages * 8 bytes/PTE = 512 GB per process—completely infeasible. A sparse radix tree needs only a few KBs for typical apps.",
+            "ASIDs tag TLB entries in hardware, independent of page-table depth."
           ]
         },
         {
-          q: "Q2. On ARM64 Linux/Android, what happens to `TTBR0_EL1` and `TTBR1_EL1` during an `SVC #0` syscall trap vs a context switch to a different app?",
+          q: "On ARM64 Linux/Android, what happens to `TTBR0_EL1` and `TTBR1_EL1` during an `SVC #0` syscall trap vs a context switch to a different app?",
           options: [
-            "A. Both registers are swapped on every `SVC #0` syscall.",
-            "B. `TTBR1_EL1` (kernel upper half) never changes; on `SVC #0` neither changes (zero TLB flush), and on switching to a different app only `TTBR0_EL1` (user lower half + ASID) is switched.",
-            "C. `TTBR0_EL1` holds the kernel and `TTBR1_EL1` holds user space.",
-            "D. Switching `TTBR0_EL1` automatically flushes the entire CPU L1/L2 data cache."
+            "The CPU swaps both registers at every SVC #0 instruction",
+            "A new TTBR0 value empties the L1 and L2 data caches",
+            "TTBR0 holds the kernel tables and TTBR1 the user tables",
+            "A syscall keeps both; an app switch loads a new TTBR0"
           ],
-          correct: 1,
+          correct: 3,
           why: [
-            "A is wrong: Swapping page tables on every syscall would destroy performance; that's the whole reason ARM64 splits TTBR0 and TTBR1.",
-            "B is correct: Kernel mappings live in `TTBR1_EL1` (0xFFFF...) across all processes, so syscalls never touch TTBR registers; process switches only update `TTBR0_EL1` with the new process's PGD and ASID.",
-            "C is wrong: `TTBR0_EL1` is the lower user range (`0x0000...`) and `TTBR1_EL1` is the upper kernel range (`0xFFFF...`).",
-            "D is wrong: Modern ARM64 caches are PIPT (Physically Indexed, Physically Tagged), so changing `TTBR0_EL1` never requires flushing L1/L2 data caches."
+            "Swapping page tables on every syscall would destroy performance; that's the whole reason ARM64 splits TTBR0 and TTBR1.",
+            "Modern ARM64 caches are PIPT (Physically Indexed, Physically Tagged), so changing `TTBR0_EL1` never requires flushing L1/L2 data caches.",
+            "`TTBR0_EL1` is the lower user range (`0x0000...`) and `TTBR1_EL1` is the upper kernel range (`0xFFFF...`).",
+            "The kernel half lives behind `TTBR1_EL1` for every process, so a syscall does not need new tables. A process switch writes the new table into `TTBR0_EL1` and the new ASID into the top bits of `TTBR1_EL1`; the kernel table address there stays the same. On CPUs that need KPTI (the Meltdown fix), the kernel entry code also switches a small `TTBR1` table; most newer cores do not need it."
           ]
         },
         {
-          q: "Q3. What is the primary engineering tradeoff behind Android 15/16 transitioning ARM64 devices from 4KB to 16KB page sizes?",
+          q: "What is the primary engineering tradeoff behind Android 15/16 transitioning ARM64 devices from 4KB to 16KB page sizes?",
           options: [
-            "A. 16KB pages eliminate the need for virtual memory and MMUs.",
-            "B. 16KB pages increase TLB reach by 4x and cut page-fault frequency (5-10% faster launches), at the cost of ~9% extra RAM from internal page fragmentation and requiring 16KB ELF segment alignment.",
-            "C. 16KB pages cut memory fragmentation to zero.",
-            "D. 16KB pages halve the bit-width of ARM64 physical addresses."
+            "They remove the need for page tables, and so also for an MMU",
+            "Fewer TLB misses and faults, but more memory use per page",
+            "They bring the memory fragmentation down to zero",
+            "They cut the width of physical addresses in half"
           ],
           correct: 1,
           why: [
-            "A is wrong: Virtual memory and multi-level MMU page walks are still used; only the page granule (`2^14` vs `2^12`) changes.",
-            "B is correct: Each TLB entry covers 16KB instead of 4KB (4x reach), improving app startup and camera latency, while partial pages waste slightly more RAM and old 4KB-aligned `.so` binaries fail `mmap` segment protection.",
-            "C is wrong: Larger pages *increase* internal fragmentation because a 1-byte allocation or small `.data` section consumes a full 16KB page instead of 4KB.",
-            "D is wrong: Physical address width (e.g., 40/48 bits) is a CPU hardware property unrelated to OS page size."
+            "Virtual memory and multi-level MMU page walks are still used; only the page granule (`2^14` vs `2^12`) changes.",
+            "One TLB entry covers 16 KB instead of 4 KB. Google measured 3.16% faster app launches on average under memory pressure (up to 30% for some apps) and 4.56% less power during launch. The price is more memory, because partly used pages waste more, and native libraries need 16 KB alignment.",
+            "Larger pages *increase* internal fragmentation because a 1-byte allocation or small `.data` section consumes a full 16KB page instead of 4KB.",
+            "Physical address width (e.g., 40/48 bits) is a CPU hardware property unrelated to OS page size."
           ]
         },
         {
-          q: "Q4. After `fork()`, parent and child share a writable CoW page (`refcount = 2`, PTE `RDONLY`). The child immediately calls `execve()` (dropping its reference so `refcount = 1`). Now the parent writes to that page. What should `do_wp_page()` do?",
+          q: "After `fork()`, parent and child share a writable CoW page (`refcount = 2`, PTE `RDONLY`). The child immediately calls `execve()` (dropping its reference so `refcount = 1`). Now the parent writes to that page. What should `do_wp_page()` do?",
           options: [
-            "A. Allocate a new physical frame and copy all 4096 bytes anyway.",
-            "B. Upgrade the parent's PTE to writable in place (`refcount === 1`) with zero memory allocation or copy.",
-            "C. Deliver `SIGSEGV` because the PTE was marked `RDONLY`.",
-            "D. Trigger an OOM kill."
+            "Make the page writable again, because it is the only owner",
+            "Send SIGSEGV, because the page is marked as read-only",
+            "Take a new frame and copy all 4096 bytes into it anyway",
+            "Start the OOM killer, because the number of pages has changed"
           ],
-          correct: 1,
+          correct: 0,
           why: [
-            "A is wrong: Copying 4KB when `refcount === 1` wastes a frame allocation, 4KB memcpy, and cache pollution when nobody else shares the frame.",
-            "B is correct: Because `page_count(page) == 1`, the parent is the sole owner; `do_wp_page` simply marks the PTE writable and flushes the stale RO TLB entry.",
-            "C is wrong: The VMA still has `VM_WRITE` set—the PTE is only `RDONLY` temporarily for Copy-on-Write tracking.",
-            "D is wrong: No memory is even allocated in the `refcount === 1` fast path."
+            "The parent is the only owner, so the kernel marks the entry writable and flushes the old read-only TLB entry. The lesson uses \"count = 1\" for this. The real kernel is stricter: it tracks whether an anonymous page is exclusive to one process.",
+            "The VMA still has `VM_WRITE` set—the PTE is only `RDONLY` temporarily for Copy-on-Write tracking.",
+            "Copying 4KB when `refcount === 1` wastes a frame allocation, 4KB memcpy, and cache pollution when nobody else shares the frame.",
+            "No memory is even allocated in the `refcount === 1` fast path."
           ]
         },
         {
-          q: "Q5. Core 0 runs `munmap()` on a user page and frees the physical frame back to the kernel buddy allocator, but forgets to issue an SMP TLB shootdown (`TLBI VAE1IS`). Meanwhile Core 1 runs another thread of the same process. What can happen?",
+          q: "Core 0 runs `munmap()` on a user page and frees the physical frame back to the kernel buddy allocator, but forgets to issue an SMP TLB shootdown (`TLBI VAE1IS`). Meanwhile Core 1 runs another thread of the same process. What can happen?",
           options: [
-            "A. Nothing bad; Core 1's TLB detects physical frame deallocation automatically.",
-            "B. Core 1 continues translating the unmapped VA via its stale TLB entry to the freed physical frame—causing silent Use-After-Free corruption if another process reuses that frame.",
-            "C. Core 1 automatically switches to 16KB pages.",
-            "D. The hardware triggers a double fault on Core 0."
+            "Core 1 switches to 16 KB pages until the next reboot",
+            "Core 1 still reaches the freed page through its old TLB entry",
+            "Core 0 gets a double fault when it frees the page again",
+            "Nothing, because the TLB notices by itself that the page was freed"
           ],
           correct: 1,
           why: [
-            "A is wrong: Hardware TLBs do NOT snoop kernel buddy allocator metadata; they cache PTEs until explicitly invalidated or evicted.",
-            "B is correct: This is a classic OS security vulnerability: Core 1 bypasses the updated PTE entirely via its stale TLB entry and reads/writes whatever new data the kernel placed into that physical frame.",
-            "C is wrong: Page granule size is controlled globally via `TCR_EL1`, never switched dynamically on missing shootdowns.",
-            "D is wrong: Core 0 sees no fault because its own page table update succeeded; the corruption silently occurs on Core 1."
+            "Page granule size is controlled globally via `TCR_EL1`, never switched dynamically on missing shootdowns.",
+            "This is a classic OS security vulnerability: Core 1 bypasses the updated PTE entirely via its stale TLB entry and reads/writes whatever new data the kernel placed into that physical frame.",
+            "Core 0 sees no fault because its own page table update succeeded; the corruption silently occurs on Core 1.",
+            "Hardware TLBs do NOT snoop kernel buddy allocator metadata; they cache PTEs until explicitly invalidated or evicted."
           ]
         },
         {
-          q: "Q6. When debugging Android app memory in `dumpsys meminfo`, why does `lmkd` focus on PSS (and private dirty) rather than summing every process's VSS or RSS?",
+          q: "You want to add up the memory of all apps with `dumpsys meminfo`. Why do you use PSS and not VSS or RSS?",
           options: [
-            "A. VSS ignores native C++ allocations.",
-            "B. VSS counts unbacked virtual reservations, and RSS double-counts shared `.so`/`.apk` pages mapped by 20+ processes—whereas PSS divides shared pages by the number of sharing processes so system-wide PSS sums to actual RAM used.",
-            "C. RSS only measures GPU VRAM.",
-            "D. PSS is always larger than VSS."
+            "VSS leaves out all of the memory that native C++ code has allocated",
+            "PSS is always larger than VSS, so it is the safer number",
+            "RSS counts only the memory that is used by the GPU driver",
+            "PSS splits shared pages between their users, so the sum is right"
           ],
-          correct: 1,
+          correct: 3,
           why: [
-            "A is wrong: VSS includes all virtual mappings, including native heap/mmap arenas.",
-            "B is correct: If 30 apps map a 10MB shared library, RSS counts 300MB total even though only 10MB of physical RAM is used; PSS attributes 10MB/30 = 333KB to each process.",
-            "C is wrong: RSS measures physical RAM pages resident in the process's page tables (though Graphics/DMA-BUF accounting has nuances).",
-            "D is wrong: `USS <= PSS <= RSS <= VSS` (except special device mappings); PSS can never exceed VSS."
+            "VSS includes all virtual mappings, including native heap/mmap arenas.",
+            "`USS <= PSS <= RSS <= VSS` (except special device mappings); PSS can never exceed VSS.",
+            "RSS measures physical RAM pages resident in the process's page tables (though Graphics/DMA-BUF accounting has nuances).",
+            "If 30 apps map a 10MB shared library, RSS counts 300MB total even though only 10MB of physical RAM is used; PSS attributes 10MB/30 = 333KB to each process. (`lmkd` only compares single processes, and it uses RSS for that.)"
           ]
         }
       ]

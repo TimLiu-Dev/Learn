@@ -1,0 +1,410 @@
+diff --git a/arch/arm64/switch.S b/arch/arm64/switch.S
+index b398046..c0d8628 100644
+--- a/arch/arm64/switch.S
++++ b/arch/arm64/switch.S
+@@ -31,9 +31,8 @@ cpu_switch_to:
+ /* First code of a new task. IRQs are still masked here, because the switch
+  * happened inside the interrupt handler. */
+ .global task_entry
++.extern task_exit
+ task_entry:
+   msr daifclr, #2
+   blr x19
+-1:
+-  wfe
+-  b 1b
++  bl task_exit
+diff --git a/include/aegis/kernel.h b/include/aegis/kernel.h
+index e343053..14443a6 100644
+--- a/include/aegis/kernel.h
++++ b/include/aegis/kernel.h
+@@ -86,6 +86,25 @@ void task_tick(uint64_t delta_ns);
+ void task_start(void);
+ void timer_init(void);
+ 
++/* ---------------- Blocking (Milestone 2) ----------------
++ * There is one core, so nothing else can run while interrupts are off.
++ * That makes "check the condition, then go to sleep" one atomic step.
++ * On two cores this would not be enough: you would also need a spinlock. */
++#ifndef AEGIS_HOST_TEST
++static inline uint64_t irq_save(void) {
++  uint64_t flags = 0;
++  __asm__ volatile("mrs %0, daif\n msr daifset, #2" : "=r"(flags) : : "memory");
++  return flags;
++}
++static inline void irq_restore(uint64_t flags) {
++  __asm__ volatile("msr daif, %0" : : "r"(flags) : "memory");
++}
++#endif
++
++int  task_futex_wait(volatile uint32_t *word, uint32_t expected);
++int  task_futex_wake(volatile uint32_t *word, int max_wake);
++void task_exit(void);
++
+ /* ---------------- Futex ---------------- */
+ #define FUTEX_WAIT 0
+ #define FUTEX_WAKE 1
+@@ -177,13 +196,27 @@ struct binder_proc {
+   uint32_t q_count;
+   struct binder_tx queue[BINDER_MAX_TX_QUEUE];
+   int      fd_table[BINDER_MAX_FDS]; /* global object ID or -1 */
++  uint32_t pool_head;                /* next byte to write */
++  uint32_t pool_tail;                /* oldest byte still in use */
++  uint8_t  pool[BINDER_POOL_BYTES];  /* the receiver's buffer */
+ };
+ 
+ void binder_proc_init(struct binder_proc *p, uint32_t pid);
+ int  binder_send(struct binder_proc *src, struct binder_proc *dst, uint32_t code,
+                  const void *data, uint32_t len, bool oneway, const int *src_fds, int n_fds);
+ int  binder_recv(struct binder_proc *dst, struct binder_tx *out_tx);
+-void binder_free_buf(struct binder_proc *dst, const struct binder_tx *tx);
++void binder_free_buf(struct binder_proc *dst, const struct binder_tx *tx); /* in the order of binder_recv */
++
++/* A receiver that tasks can wait on. Every change adds 1 to events. */
++struct ipc_port {
++  struct binder_proc proc;
++  volatile uint32_t  events;
++};
++
++void ipc_port_init(struct ipc_port *port, uint32_t pid);
++int  ipc_send(struct ipc_port *src, struct ipc_port *dst, uint32_t code, const void *data, uint32_t len);
++const uint8_t *ipc_recv(struct ipc_port *port, struct binder_tx *out_tx); /* read it in place */
++void ipc_free(struct ipc_port *port, const struct binder_tx *tx);
+ 
+ /* ---------------- VFS & RamFS ---------------- */
+ #define VFS_MAX_INODES 32
+diff --git a/kernel/ipc_binder.c b/kernel/ipc_binder.c
+index bc53e5f..2e0c3f5 100644
+--- a/kernel/ipc_binder.c
++++ b/kernel/ipc_binder.c
+@@ -1,5 +1,11 @@
+ #include "aegis/kernel.h"
+ 
++#ifdef AEGIS_HOST_TEST
++#include <string.h>
++#else
++void *memcpy(void *dst, const void *src, size_t n);
++#endif
++
+ void binder_proc_init(struct binder_proc *p, uint32_t pid) {
+   p->pid = pid;
+   p->used_bytes = 0;
+@@ -7,11 +13,24 @@ void binder_proc_init(struct binder_proc *p, uint32_t pid) {
+   p->q_head = 0;
+   p->q_tail = 0;
+   p->q_count = 0;
++  p->pool_head = 0;
++  p->pool_tail = 0;
+   for (int i = 0; i < BINDER_MAX_FDS; i++) {
+     p->fd_table[i] = -1;
+   }
+ }
+ 
++/* The pool is a ring. A message never wraps around the end: if the rest is too
++ * small, the message starts at 0 again. Linux keeps a tree of free buffers. */
++static int pool_place(struct binder_proc *p, uint32_t len) {
++  if (p->used_bytes == 0) p->pool_head = p->pool_tail = 0;
++  bool wrapped = p->used_bytes > 0 && p->pool_head <= p->pool_tail;
++  uint32_t end = wrapped ? p->pool_tail : BINDER_POOL_BYTES;
++  if (len <= end - p->pool_head) return (int)p->pool_head;
++  if (!wrapped && len <= p->pool_tail) return 0;
++  return -ENOSPC;
++}
++
+ static int alloc_dst_fd(struct binder_proc *dst, int global_obj) {
+   for (int i = 0; i < BINDER_MAX_FDS; i++) {
+     if (dst->fd_table[i] == -1) {
+@@ -31,12 +50,15 @@ int binder_send(struct binder_proc *src, struct binder_proc *dst, uint32_t code,
+   if (dst->used_bytes + len > BINDER_POOL_BYTES) return -ENOSPC;
+   if (oneway && (dst->async_used_bytes + len > BINDER_ASYNC_CAP)) return -ENOSPC;
+ 
++  int offset = pool_place(dst, len);
++  if (offset < 0) return offset;
++
+   struct binder_tx *slot = &dst->queue[dst->q_tail];
+   slot->from_pid = src->pid;
+   slot->to_pid = dst->pid;
+   slot->code = code;
+   slot->data_len = len;
+-  slot->offset = dst->used_bytes;
++  slot->offset = (uint32_t)offset;
+   slot->oneway = oneway;
+   slot->fd_count = 0;
+ 
+@@ -60,7 +82,9 @@ int binder_send(struct binder_proc *src, struct binder_proc *dst, uint32_t code,
+     slot->fds[slot->fd_count++] = dfd;
+   }
+ 
+-  /* Single copy: user payload -> target kernel mmap region */
++  /* Single copy: sender -> pool of the receiver, who reads it there */
++  if (data) memcpy(dst->pool + offset, data, len);
++  dst->pool_head = (uint32_t)offset + len;
+   uint32_t copy_n = len < sizeof(slot->preview) ? len : (uint32_t)sizeof(slot->preview);
+   const uint8_t *bytes = (const uint8_t *)data;
+   for (uint32_t i = 0; i < copy_n; i++) {
+@@ -85,6 +109,7 @@ int binder_recv(struct binder_proc *dst, struct binder_tx *out_tx) {
+ 
+ void binder_free_buf(struct binder_proc *dst, const struct binder_tx *tx) {
+   if (!dst || !tx) return;
++  dst->pool_tail = tx->offset + tx->data_len;
+   if (dst->used_bytes >= tx->data_len) dst->used_bytes -= tx->data_len;
+   else dst->used_bytes = 0;
+   if (tx->oneway) {
+@@ -92,3 +117,44 @@ void binder_free_buf(struct binder_proc *dst, const struct binder_tx *tx) {
+     else dst->async_used_bytes = 0;
+   }
+ }
++
++#ifndef AEGIS_HOST_TEST
++/* ---------------- Blocking send and receive ---------------- */
++void ipc_port_init(struct ipc_port *port, uint32_t pid) {
++  binder_proc_init(&port->proc, pid);
++  port->events = 0;
++}
++
++static void ipc_changed(struct ipc_port *port) {
++  port->events++;
++  task_futex_wake(&port->events, AEGIS_MAX_WAITERS);
++}
++
++int ipc_send(struct ipc_port *src, struct ipc_port *dst, uint32_t code, const void *data, uint32_t len) {
++  uint64_t flags = irq_save();
++  int r;
++  while ((r = binder_send(&src->proc, &dst->proc, code, data, len, false, NULL, 0)) == -ENOSPC) {
++    task_futex_wait(&dst->events, dst->events); /* full: wait until something is freed */
++  }
++  if (r == 0) ipc_changed(dst);
++  irq_restore(flags);
++  return r;
++}
++
++const uint8_t *ipc_recv(struct ipc_port *port, struct binder_tx *out_tx) {
++  uint64_t flags = irq_save();
++  while (binder_recv(&port->proc, out_tx) == -ENOENT) {
++    task_futex_wait(&port->events, port->events);
++  }
++  ipc_changed(port); /* a queue slot is free again */
++  irq_restore(flags);
++  return port->proc.pool + out_tx->offset;
++}
++
++void ipc_free(struct ipc_port *port, const struct binder_tx *tx) {
++  uint64_t flags = irq_save();
++  binder_free_buf(&port->proc, tx);
++  ipc_changed(port);
++  irq_restore(flags);
++}
++#endif
+diff --git a/kernel/main.c b/kernel/main.c
+index a08ec75..492a17a 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -17,13 +17,53 @@ static int64_t sys_write_uart_impl(uint64_t fd, uint64_t buf_ptr, uint64_t len)
+   return (int64_t)n;
+ }
+ 
++/* ---------------- Milestone 2: 100,000 messages ---------------- */
++#define M2_MESSAGES 100000U
++
++static struct ipc_port g_producer_port, g_consumer_port;
++
++static void producer(void) {
++  static uint32_t msg[32];
++  for (uint32_t n = 0; n < M2_MESSAGES; n++) {
++    uint32_t words = 1U + n % 32U;
++    for (uint32_t i = 0; i < words; i++) msg[i] = n + i;
++    ipc_send(&g_producer_port, &g_consumer_port, n, msg, words * 4U);
++  }
++}
++
++static void consumer(void) {
++  for (uint32_t n = 0; n < M2_MESSAGES; n++) {
++    struct binder_tx tx;
++    const uint32_t *msg = (const uint32_t *)ipc_recv(&g_consumer_port, &tx);
++    bool ok = tx.code == n && tx.data_len == (1U + n % 32U) * 4U;
++    for (uint32_t i = 0; ok && i < tx.data_len / 4U; i++) ok = msg[i] == n + i;
++    if (!ok) {
++      uart_puts("M2_FAIL at message ");
++      uart_put_hex(n);
++      uart_puts("\n");
++      return;
++    }
++    ipc_free(&g_consumer_port, &tx);
++  }
++  uart_puts("\nM2_PASS\n");
++}
++
++static void m2_start(void) {
++  ipc_port_init(&g_producer_port, 3);
++  ipc_port_init(&g_consumer_port, 4);
++  task_create(3, 1024, producer);
++  task_create(4, 1024, consumer);
++}
++
++/* ---------------- Milestone 1: two tasks that never yield ---------------- */
+ static volatile uint32_t g_rounds[2];
++static volatile bool g_b_done;
+ 
+ /* Neither task ever yields: only the timer can take the CPU away from them.
+  * The sum is held in registers for a long time, so a bad save or restore
+  * in the interrupt path changes it. */
+ static void worker(uint32_t id) {
+-  for (;;) {
++  while (g_rounds[0] < 40 || g_rounds[1] < 40) {
+     uint64_t sum = 0;
+     for (uint64_t i = 1; i <= 1000000ULL; i++) {
+       __asm__ volatile("" : "+r"(sum)); /* keep the loop */
+@@ -35,14 +75,18 @@ static void worker(uint32_t id) {
+     }
+     uart_putc(id == 0 ? 'A' : 'B');
+     g_rounds[id]++;
+-    if (id == 0 && g_rounds[0] >= 40 && g_rounds[1] >= 40) {
+-      uart_puts("\nM1_PASS\n");
+-      for (;;) {}
+-    }
+   }
+ }
+-static void task_a(void) { worker(0); }
+-static void task_b(void) { worker(1); }
++static void task_a(void) {
++  worker(0);
++  while (!g_b_done) {}
++  uart_puts("\nM1_PASS\n");
++  m2_start();
++}
++static void task_b(void) {
++  worker(1);
++  g_b_done = true;
++}
+ 
+ void kmain(void) {
+   uart_init();
+diff --git a/kernel/task.c b/kernel/task.c
+index 52d2cb3..d3a1111 100644
+--- a/kernel/task.c
++++ b/kernel/task.c
+@@ -7,30 +7,87 @@ extern void cpu_switch_to(uint64_t *prev_sp_slot, uint64_t next_sp);
+ extern void task_entry(void);
+ 
+ static struct eevdf_rq g_rq;
++static struct futex_table g_futex;
+ static uint64_t g_sp[AEGIS_MAX_TASKS];
+ static uint8_t g_stack[AEGIS_MAX_TASKS][STACK_BYTES] __attribute__((aligned(16)));
+ 
+-void task_init(void) { sched_init(&g_rq); }
++void task_init(void) {
++  sched_init(&g_rq);
++  futex_init(&g_futex);
++}
+ 
+ int task_create(uint32_t pid, uint32_t weight, void (*fn)(void)) {
++  uint64_t flags = irq_save();
+   int slot = sched_add_task(&g_rq, pid, weight, 4000000ULL);
+-  if (slot < 0) return slot;
++  if (slot < 0) {
++    irq_restore(flags);
++    return slot;
++  }
+   /* Build the frame that cpu_switch_to will pop the first time */
+   uint64_t *frame = (uint64_t *)(uintptr_t)(g_stack[slot] + STACK_BYTES) - SWITCH_FRAME_WORDS;
+   for (uint32_t i = 0; i < SWITCH_FRAME_WORDS; i++) frame[i] = 0;
+   frame[0] = (uint64_t)(uintptr_t)fn;          /* x19: read by task_entry */
+   frame[11] = (uint64_t)(uintptr_t)task_entry; /* x30: where "ret" goes */
+   g_sp[slot] = (uint64_t)(uintptr_t)frame;
++  irq_restore(flags);
+   return slot;
+ }
+ 
+ void task_tick(uint64_t delta_ns) {
+   int prev = g_rq.current_idx;
++  if (g_rq.tasks[prev].state != TASK_RUNNING) return; /* idle loop of schedule() */
+   sched_tick(&g_rq, delta_ns);
+   int next = sched_pick_next(&g_rq);
+   if (next >= 0 && next != prev) cpu_switch_to(&g_sp[prev], g_sp[next]);
+ }
+ 
++/* Give the CPU away. Call it with interrupts off. If no task is ready, the
++ * task that called us waits here for the interrupt that makes one ready. */
++static void schedule(void) {
++  int prev = g_rq.current_idx;
++  int next;
++  while ((next = sched_pick_next(&g_rq)) < 0) {
++    __asm__ volatile("wfi\n msr daifclr, #2\n isb\n msr daifset, #2" : : : "memory");
++  }
++  if (next != prev) cpu_switch_to(&g_sp[prev], g_sp[next]);
++}
++
++static void task_wake(int slot) {
++  struct eevdf_task *t = &g_rq.tasks[slot];
++  /* A task must not save up CPU time while it sleeps */
++  if (t->vruntime < g_rq.min_vruntime) t->vruntime = g_rq.min_vruntime;
++  t->vdeadline = t->vruntime + (t->slice_ns * 1024ULL) / t->weight;
++  t->state = TASK_READY;
++}
++
++int task_futex_wait(volatile uint32_t *word, uint32_t expected) {
++  uint64_t flags = irq_save();
++  int self = g_rq.current_idx;
++  int r = futex_wait(&g_futex, word, expected, (uint32_t)self);
++  if (r == 0) {
++    g_rq.tasks[self].state = TASK_BLOCKED;
++    schedule();
++  }
++  irq_restore(flags);
++  return r;
++}
++
++int task_futex_wake(volatile uint32_t *word, int max_wake) {
++  uint32_t slots[AEGIS_MAX_WAITERS];
++  uint64_t flags = irq_save();
++  int n = futex_wake(&g_futex, (uintptr_t)word, max_wake, slots);
++  for (int i = 0; i < n; i++) task_wake((int)slots[i]);
++  irq_restore(flags);
++  return n;
++}
++
++void task_exit(void) {
++  irq_save();
++  g_rq.tasks[g_rq.current_idx].state = TASK_ZOMBIE;
++  g_rq.tasks[g_rq.current_idx].used = false; /* we leave this stack before anybody can reuse it */
++  schedule();
++}
++
+ void task_start(void) {
+   uint64_t boot_sp = 0; /* the boot stack is never used again */
+   int first = sched_pick_next(&g_rq);
+diff --git a/tests/test_kernel_subsystems.c b/tests/test_kernel_subsystems.c
+index 20c658a..dd9c296 100644
+--- a/tests/test_kernel_subsystems.c
++++ b/tests/test_kernel_subsystems.c
+@@ -124,7 +124,7 @@ static void test_mm_buddy_slab_cow(void) {
+ }
+ 
+ static void test_binder_ipc(void) {
+-  struct binder_proc client, server;
++  static struct binder_proc client, server; /* 1 MB each: too big for a stack */
+   binder_proc_init(&client, 100);
+   binder_proc_init(&server, 200);
+ 
+@@ -145,6 +145,21 @@ static void test_binder_ipc(void) {
+   binder_free_buf(&server, &rx);
+   assert(server.used_bytes == 0);
+ 
++  /* The pool is a ring: the third message does not fit at the end or at the start yet */
++  static uint8_t big[600U * 1024U];
++  big[0] = 7;
++  assert(binder_send(&client, &server, 4, big, sizeof(big), false, NULL, 0) == 0);
++  assert(binder_send(&client, &server, 5, big, 300U * 1024U, false, NULL, 0) == 0);
++  assert(binder_send(&client, &server, 6, big, 200U * 1024U, false, NULL, 0) == -ENOSPC);
++  assert(binder_recv(&server, &rx) == 0 && rx.offset == 0 && server.pool[rx.offset] == 7);
++  binder_free_buf(&server, &rx);
++  assert(binder_send(&client, &server, 6, big, 200U * 1024U, false, NULL, 0) == 0);
++  assert(binder_recv(&server, &rx) == 0 && rx.offset == sizeof(big));
++  binder_free_buf(&server, &rx);
++  assert(binder_recv(&server, &rx) == 0 && rx.code == 6 && rx.offset == 0);
++  binder_free_buf(&server, &rx);
++  assert(server.used_bytes == 0);
++
+   printf("[PASS] Binder 1-copy IPC + 50%% async cap + FD translation\n");
+ }
+ 

@@ -1,0 +1,1 @@
+The settings of one customer appear at another customer. load(customer) must combine the defaults with the settings of the customer. Nested settings are combined on every level. A list replaces the default list. None as a value of the customer removes the setting. The defaults must never change, and changing a result must not change the next one.

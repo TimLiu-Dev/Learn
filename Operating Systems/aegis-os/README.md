@@ -1,25 +1,43 @@
-# AegisOS-64 — Bare-Metal ARM64 Kernel & Zero-Copy IPC Capstone
+# AegisOS-64: a small ARM64 kernel to build yourself
 
-A portfolio-grade 64-bit OS kernel written in freestanding **C11 + AArch64 Assembly**, implementing the full stack from **Operating Systems Mastery (2027)**.
+Starter code for the capstone of the course **Operating Systems Mastery (2027)**.
+It boots in QEMU, runs a self-check and stops. The five milestones in
+[`capstone.html`](../capstone.html) turn it into a real operating system.
 
-## Subsystems Implemented
-- **ARM64 Boot & Trap Gate** (`arch/arm64/boot.S`, `vectors.S`, `switch.S`, `kernel/trap.c`): EL2 $\rightarrow$ EL1 drop, 2KB-aligned `VBAR_EL1` exception vectors, `pt_regs` trap frame, per-process 256-bit `seccomp` syscall allowlist, and integer-overflow-safe `copy_from_user_checked()`.
-- **EEVDF-lite Scheduler** (`kernel/sched.c`): Weighted virtual runtime (`vruntime`), lag eligibility, and earliest virtual deadline selection.
-- **Futex Synchronization** (`kernel/futex.c`): Atomic sequence-checked `futex_wait()` (lost-wakeup protection) and `futex_wake()`.
-- **Memory Management** (`kernel/mm.c`): Binary Buddy page-frame allocator (split + XOR coalescing), SLUB-style fixed object cache, and Copy-on-Write (`PTE_COW`) `fork()` + write-fault handler.
-- **Binder-Inspired Single-Copy IPC** (`kernel/ipc_binder.c`): 1MB mmap transaction ring, 50% async (`oneway`) quota cap, and cross-process FD (`memfd`/`DMA-BUF`) translation.
-- **VFS & Async `io_uring` Ring** (`kernel/vfs.c`, `kernel/io_ring.c`): Inode/dentry RamFS + lock-free acquire/release SQ/CQ I/O rings.
+## What is here
 
-## Quick Verification (Works Immediately on macOS / Linux with `clang`)
+| Part | Files | State |
+| --- | --- | --- |
+| Boot, exception vectors, UART | `arch/arm64/`, `kernel/uart.c`, `kernel/trap.c` | Runs on the (virtual) hardware. Unhandled exceptions print ESR, ELR and FAR |
+| Scheduler, futex | `kernel/sched.c`, `kernel/futex.c` | Algorithms with tests. No timer and no real tasks yet (Milestones 1 and 2) |
+| Buddy and slab allocator, copy-on-write | `kernel/mm.c` | Works on a model of page tables. The MMU is off (Milestone 3) |
+| Binder-style queue | `kernel/ipc_binder.c` | Checks limits and translates file descriptors, and copies only a 64-byte preview (Milestone 2) |
+| File system in memory, I/O rings | `kernel/vfs.c`, `kernel/io_ring.c` | Work in memory. No disk yet (Milestone 4) |
+| Syscall allowlist | `kernel/trap.c` | Tested, but not connected to a process (Milestone 5) |
+| User program | `user/` | Compiled, never started (Milestone 3) |
+
+## Run it
+
 ```bash
-cd aegis-os
-make test-host    # Compiles & runs all C subsystem & security tests natively
-make check-arm64  # Cross-compiles all AArch64 .S and freestanding .c files
+make test-host     # unit tests, needs only clang
+make check-arm64   # compile everything for ARM64
+
+brew install lld qemu             # macOS
+sudo apt install lld clang make qemu-system-arm   # Debian or Ubuntu
+make run           # boot, quit with Ctrl-A, then X
+make test-qemu     # boot and wait for AEGIS_BOOT_SELF_CHECK_PASS
+make debug         # then: lldb build/aegis.elf -o "gdb-remote 1234"
 ```
 
-## Boot in QEMU (Optional Toolchain)
-Install `lld` and `qemu`:
+Your milestones print their own marker: `make test-qemu MARKER=M1_PASS`.
+
+## Reference solutions
+
+`solutions/milestone-1.patch` to `milestone-5.patch` are tested solutions, one for
+each milestone. Try it yourself first. They build on each other. To run the first
+three in a copy:
+
 ```bash
-brew install lld qemu          # macOS
-make test-qemu                 # Links build/aegis.elf and boots headless QEMU virt
+for n in 1 2 3; do patch -p1 < solutions/milestone-$n.patch; done
+make test-qemu MARKER=M3_PASS
 ```

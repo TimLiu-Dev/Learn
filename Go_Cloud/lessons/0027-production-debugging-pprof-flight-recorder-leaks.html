@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 0027: Production Debugging: pprof, Flight Recorder &amp; Leak Profiles | Go Cloud Engineering</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🧩</text></svg>">
+</head>
+<body>
+
+  <header class="site-header">
+    <div class="header-container">
+      <a href="../index.html" class="brand">
+        <span class="brand-badge">GO-CLOUD-2027</span>
+        <span>Go Cloud Engineering</span>
+      </a>
+      <nav class="nav-links">
+        <a href="../index.html">Master Plan</a>
+        <a href="../reference/01-go-cloud-architecture-cheat-sheet.html">Cheat Sheet</a>
+        <a href="../capstone/index.html">Capstone</a>
+        <button id="themeToggleBtn" class="theme-toggle-btn">☀️ Light Mode</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="main-wrapper">
+    <div class="lesson-meta-bar">
+      <div class="breadcrumbs">
+        <a href="../index.html">Master Plan</a> &gt; <span>Module 06: Platform &amp; Leadership</span> &gt; <span>Lesson 0027</span>
+      </div>
+      <div style="display: flex; gap: 0.5rem; align-items: center;">
+        <span class="badge-pill badge-senior">Stage 2 &bull; Senior</span>
+        <span class="badge-pill badge-cloud">Debugging</span>
+        <span id="lessonStatusIndicator" class="badge-pill">⏳ Not Completed</span>
+      </div>
+    </div>
+
+    <h1>0027. Production Debugging: <code>pprof</code>, Flight Recorder &amp; Leak Profiles</h1>
+    <p class="lead-paragraph">By the end you can go from "the service is slow" to a line of code with evidence instead of guesses. Few skills make a stronger impression in a team.</p>
+
+    <div class="callout callout-android">
+      <div class="callout-title"><span>📱</span><span>Android / Kotlin Bridge: the Android Studio profiler, on a live server</span></div>
+      <p style="margin-bottom: 0;">CPU profile, heap dump, thread view: the tools have the same purpose. The difference is that you can use them on a running production process, over HTTP, at a cost low enough for real traffic.</p>
+    </div>
+
+    <h2>1. Open the Door, on the Inside Only</h2>
+
+    <div class="code-header"><span>debug.go</span></div>
+    <pre><code class="language-go">// Serve this on the internal port only. Profiles reveal code and data, and they cost CPU.
+func DebugMux() *http.ServeMux {
+    runtime.SetMutexProfileFraction(100)    // without these two lines, the mutex and
+    runtime.SetBlockProfileRate(1_000_000) // block profiles stay empty (1 sample per ms blocked)
+    mux := http.NewServeMux()
+    mux.HandleFunc("/debug/pprof/", pprof.Index) // heap, goroutine, goroutineleak, mutex, block...
+    mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+    mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+    return mux
+}</code></pre>
+
+    <h2>2. Which Profile for Which Symptom</h2>
+
+    <table class="lesson-table">
+      <thead><tr><th>Symptom</th><th>Look at</th><th>Typical cause</th></tr></thead>
+      <tbody>
+        <tr><td>CPU is high</td><td><code>profile?seconds=30</code></td><td>JSON, regular expressions compiled in a loop, garbage collection</td></tr>
+        <tr><td>Memory grows and never falls</td><td><code>heap</code>, twice, then compare</td><td>A map without a limit, a small slice that keeps a huge array alive</td></tr>
+        <tr><td>The number of goroutines grows</td><td><code>goroutineleak</code> (Go 1.27)</td><td>A send without a receiver, a missing <code>ctx.Done()</code></td></tr>
+        <tr><td>Slow, but the CPU is idle</td><td><code>goroutine</code>, <code>mutex</code>, <code>block</code></td><td>Waiting for a pool, a lock or a network call</td></tr>
+        <tr><td>One request in a thousand is slow</td><td>Flight recorder</td><td>Something else that ran at the same moment</td></tr>
+      </tbody>
+    </table>
+
+    <div class="code-header"><span>terminal</span></div>
+    <pre><code class="language-bash">kubectl port-forward pod/ledger-abc 9090                       # reach the internal port
+go tool pprof -http=: http://localhost:9090/debug/pprof/heap   # flame graph in the browser
+
+curl -o a.pb.gz localhost:9090/debug/pprof/heap                # now
+curl -o b.pb.gz localhost:9090/debug/pprof/heap                # ten minutes later
+go tool pprof -http=: -diff_base=a.pb.gz b.pb.gz               # only what GREW</code></pre>
+    <p>In a flame graph, <strong>width is the cost</strong> and height is only the call depth. Look for wide bars that surprise you.</p>
+
+    <h2>3. The Flight Recorder: Rewind the Tape</h2>
+    <p>A trace shows every scheduling decision, but you never know in advance when to record. Since Go 1.25 the runtime can keep the last seconds in memory, and you save them when something goes wrong.</p>
+
+    <div class="code-header"><span>slow.go</span></div>
+    <pre><code class="language-go">// The flight recorder keeps the last seconds of execution in memory.
+// When a request is slow, save what happened BEFORE you knew that it would be slow.
+func RecordSlow(limit time.Duration, next http.Handler) http.Handler {
+    fr := trace.NewFlightRecorder(trace.FlightRecorderConfig{MinAge: 5 * time.Second})
+    if err := fr.Start(); err != nil {
+        slog.Error("flight recorder", slog.Any("error", err))
+        return next
+    }
+    var once sync.Once // one snapshot per process is enough to start with
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        start := time.Now()
+        next.ServeHTTP(w, r)
+        if time.Since(start) &lt; limit {
+            return
+        }
+        once.Do(func() {
+            // Needs a writable /tmp: with readOnlyRootFilesystem, mount an emptyDir there.
+            f, err := os.CreateTemp("", "slow-*.trace") // open it with: go tool trace &lt;file&gt;
+            if err != nil {
+                slog.Error("flight recorder", slog.Any("error", err))
+                return
+            }
+            defer f.Close()
+            _, err = fr.WriteTo(f)
+            slog.Warn("slow request, trace saved", slog.String("file", f.Name()), slog.Any("error", err))
+        })
+    })
+}</code></pre>
+
+    <h2>4. A Method, So You Do Not Guess</h2>
+    <ol style="margin: 0 0 1.25rem 1.5rem; line-height: 1.8;">
+      <li><strong>Stop the damage first.</strong> Roll back or scale up. The investigation can wait, users cannot.</li>
+      <li><strong>Save evidence before you restart anything:</strong> a heap profile, the goroutine dump, the logs.</li>
+      <li><strong>What changed?</strong> A deploy, a flag, traffic, a dependency. This finds most causes.</li>
+      <li><strong>One hypothesis, one test.</strong> Write down both, with the time.</li>
+      <li><strong>Fix, then prove it</strong> with the same measurement that showed the problem.</li>
+    </ol>
+    <p>And use <strong>PGO</strong> (Lesson 0020) with the CPU profile that you now know how to collect.</p>
+
+    <h2>Now Do It for Real</h2>
+    <p>The lab below checks the logic in seconds. This step makes it true in your capstone: <strong>Milestone 7: load and profile</strong>.</p>
+    <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8;">
+      <li>Put <code>DebugMux</code> on port 9090. Run a load test until latency rises.</li>
+      <li>Name the bottleneck <strong>before</strong> you look, then collect a profile and compare.</li>
+      <li>Fix the largest item, measure again, and write a small before-and-after table with the machine and the command that you used.</li>
+      <li>Save a 30-second CPU profile as <code>cmd/server/default.pgo</code> and measure what PGO brings. <code>go build ./cmd/server</code> uses the file by itself, but benchmarks need the flag. <a href="https://pkg.go.dev/golang.org/x/perf/cmd/benchstat">benchstat</a> compares the two runs and shows <code>~</code> when the difference is only noise:</li>
+    </ol>
+
+    <div class="code-header"><span>terminal</span></div>
+    <pre><code class="language-bash">go test -bench=. -count=10 -pgo=off ./benchmark &gt; off.txt
+go test -bench=. -count=10 -pgo=$PWD/cmd/server/default.pgo ./benchmark &gt; on.txt
+go run golang.org/x/perf/cmd/benchstat@latest off.txt on.txt</code></pre>
+    <p><strong>Proof:</strong> a flame graph before, a flame graph after, and two numbers that you can explain.</p>
+
+    <div class="callout callout-info">
+      <div class="callout-title"><span>📚</span><span>Primary Sources</span></div>
+      <ul style="margin: 0.25rem 0 0 1.25rem;">
+        <li><a href="https://go.dev/doc/diagnostics" target="_blank" rel="noopener">Go: Diagnostics (main reading)</a></li>
+        <li><a href="https://go.dev/blog/flight-recorder" target="_blank" rel="noopener">Go Blog: Flight Recorder in Go 1.25</a></li>
+        <li><a href="https://pkg.go.dev/runtime/pprof" target="_blank" rel="noopener">Package pprof, with the list of profiles</a></li>
+      </ul>
+    </div>
+
+    <h2>Hands-On Practice &amp; Real Go Lab</h2>
+    <div class="practice-container">
+      <div class="practice-header">
+        <div class="practice-title"><span>🛠️</span><span>Exercise: Three Incidents, Three Fixes</span></div>
+        <button class="btn btn-secondary" onclick="window.copyToClipboard('codeEditor', this)">Copy Code</button>
+      </div>
+      <div class="practice-desc">This file caused three incidents: the goroutine count grew, memory grew, and all requests froze when a metrics reader was slow. Find and fix each defect without changing any signature.</div>
+      <div class="lab-cli-box">
+        <span><strong>Workspace Lab:</strong> Edit <code>labs/m06_02_incident/lab.go</code>, then run the real tests.</span>
+        <code>cd labs &amp;&amp; go test -v -race ./m06_02_incident</code>
+      </div>
+      <div class="editor-wrapper">
+        <textarea id="codeEditor" class="code-editor" spellcheck="false"></textarea>
+      </div>
+      <div class="practice-actions">
+        <div class="action-group-left">
+          <button id="runCodeBtn" class="btn btn-primary">▶ Run Static Pre-Check</button>
+          <button id="resetCodeBtn" class="btn btn-secondary">↻ Reset</button>
+        </div>
+        <div class="action-group-right">
+          <button id="getHintBtn" class="btn btn-hint">💡 Hint</button>
+          <button id="showSolutionBtn" class="btn btn-solution">👁️ Show Reference Solution</button>
+        </div>
+      </div>
+      <p id="importNote" style="padding: 0 1.25rem; margin: 0.75rem 0; font-size: 0.85rem; color: var(--text-secondary);">Your solution may need imports that the starter does not have. The reference solution uses: <code>errors</code>, <code>maps</code>, <code>slices</code>. Your editor adds them when you save.</p>
+      <div id="hintPanel" class="hint-panel"></div>
+      <div id="outputTerminal" class="output-terminal"></div>
+      <div id="solutionPanel" class="solution-panel">
+        <div class="callout-title" style="color: var(--accent-purple); margin-bottom: 0.75rem;">
+          ✅ Reference Solution (matches <code>labs/m06_02_incident</code>)
+        </div>
+        <pre><code class="language-go">func First(ctx context.Context, backends ...Backend) (string, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel() // stops the slower backends when we return
+
+	type result struct {
+		val string
+		err error
+	}
+	results := make(chan result, len(backends)) // room for all: nobody blocks on the send
+	for _, b := range backends {
+		go func() {
+			v, err := b(ctx)
+			results &lt;- result{v, err}
+		}()
+	}
+
+	err := errors.New("no backends")
+	for range backends {
+		select {
+		case r := &lt;-results:
+			if r.err == nil {
+				return r.val, nil
+			}
+			err = r.err
+		case &lt;-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	return "", fmt.Errorf("all backends failed: %w", err)
+}
+
+type Recent struct {
+	max   int
+	mu    sync.Mutex
+	seen  map[string]bool
+	order []string // a ring: next is the oldest entry once it is full
+	next  int
+}
+
+func NewRecent(max int) *Recent {
+	return &amp;Recent{max: max, seen: make(map[string]bool, max), order: make([]string, 0, max)}
+}
+
+func (r *Recent) Add(id string) (known bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.seen[id] {
+		return true
+	}
+	r.seen[id] = true
+	if len(r.order) &lt; r.max {
+		r.order = append(r.order, id)
+		return false
+	}
+	delete(r.seen, r.order[r.next])
+	r.order[r.next] = id
+	r.next = (r.next + 1) % r.max
+	return false
+}
+
+func (c *Counters) Write(w io.Writer) error {
+	c.mu.Lock()
+	snapshot := maps.Clone(c.m)
+	c.mu.Unlock() // never hold a lock during I/O
+
+	for _, route := range slices.Sorted(maps.Keys(snapshot)) {
+		if _, err := fmt.Fprintf(w, "%s %d\n", route, snapshot[route]); err != nil {
+			return err
+		}
+	}
+	return nil
+}</code></pre>
+      </div>
+    </div>
+
+    <h2>Knowledge Verification Quizzes</h2>
+    <div class="quiz-section">
+      <div id="quiz1" class="quiz-card">
+        <div class="quiz-question-number">Quiz 1 of 2 &bull; Profiles</div>
+        <div class="quiz-question-title">Latency has tripled, but the CPU is almost idle. Which profile do you open first?</div>
+        <div class="quiz-options">
+          <div class="quiz-option" data-key="A" data-correct="true">
+            <span class="quiz-option-key">A</span>
+            <span>The goroutine profile, to see what they are waiting for</span>
+          </div>
+          <div class="quiz-option" data-key="B" data-correct="false">
+            <span class="quiz-option-key">B</span>
+            <span>The CPU profile, because it always shows the slow code</span>
+          </div>
+          <div class="quiz-option" data-key="C" data-correct="false">
+            <span class="quiz-option-key">C</span>
+            <span>The heap profile, because memory is the usual bottleneck</span>
+          </div>
+          <div class="quiz-option" data-key="D" data-correct="false">
+            <span class="quiz-option-key">D</span>
+            <span>A new build with PGO, because it makes everything faster</span>
+          </div>
+        </div>
+        <button class="btn btn-primary quiz-submit-btn" disabled>Check Answer</button>
+        <div class="quiz-feedback"></div>
+        <div class="quiz-rationales-data" style="display:none;">
+          <div class="rationale-item"><strong>Option A (Correct):</strong> Idle CPU and slow answers mean waiting: for a pool, a lock or the network.</div>
+          <div class="rationale-item"><strong>Option B (Incorrect):</strong> It shows only code that is running. Waiting code does not appear there.</div>
+          <div class="rationale-item"><strong>Option C (Incorrect):</strong> Memory pressure would show up as CPU time spent on garbage collection.</div>
+          <div class="rationale-item"><strong>Option D (Incorrect):</strong> It improves code that uses the CPU, and yours is waiting.</div>
+        </div>
+      </div>
+
+      <div id="quiz2" class="quiz-card">
+        <div class="quiz-question-number">Quiz 2 of 2 &bull; Incidents</div>
+        <div class="quiz-question-title">The service is failing five minutes after a deploy. What should happen first?</div>
+        <div class="quiz-options">
+          <div class="quiz-option" data-key="A" data-correct="false">
+            <span class="quiz-option-key">A</span>
+            <span>Collect a CPU profile in order to find the slow function</span>
+          </div>
+          <div class="quiz-option" data-key="B" data-correct="false">
+            <span class="quiz-option-key">B</span>
+            <span>Read the diff of the release until the bug is understood</span>
+          </div>
+          <div class="quiz-option" data-key="C" data-correct="true">
+            <span class="quiz-option-key">C</span>
+            <span>Roll back to the last good version, then look for causes</span>
+          </div>
+          <div class="quiz-option" data-key="D" data-correct="false">
+            <span class="quiz-option-key">D</span>
+            <span>Restart all the pods to see if the problem will go away</span>
+          </div>
+        </div>
+        <button class="btn btn-primary quiz-submit-btn" disabled>Check Answer</button>
+        <div class="quiz-feedback"></div>
+        <div class="quiz-rationales-data" style="display:none;">
+          <div class="rationale-item"><strong>Option A (Incorrect):</strong> Useful, but users are suffering meanwhile. If it takes seconds, save one while you roll back.</div>
+          <div class="rationale-item"><strong>Option B (Incorrect):</strong> This can take hours. The timing already points to the release.</div>
+          <div class="rationale-item"><strong>Option C (Correct):</strong> Stop the damage first. The evidence and the diff will still be there.</div>
+          <div class="rationale-item"><strong>Option D (Incorrect):</strong> The same code starts again, and the restart destroys the evidence.</div>
+        </div>
+      </div>
+
+    </div>
+
+    <div style="display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--border-color); padding-top: 1.5rem; margin-top: 3rem; flex-wrap: wrap; gap: 1rem;">
+      <a href="0026-kubernetes-controllers-with-controller-runtime.html" class="btn btn-secondary">← Previous: 0026</a>
+      <a href="../index.html" class="btn btn-secondary">Master Plan</a>
+      <a href="0028-supply-chain-security-and-workload-identity.html" class="btn btn-primary">Next: 0028 Supply Chain &amp; Workload Identity →</a>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-container">
+      <div class="footer-agent-reminder">
+        <span>💬</span>
+        <span><strong>AI Tutor:</strong> Send me a flame graph or a goroutine dump, real or from a lab. Reading them aloud is the fastest way to learn it.</span>
+      </div>
+      <div><span>Module 06: Platform &amp; Leadership &bull; Lesson 0027</span></div>
+    </div>
+  </footer>
+
+  <script src="../assets/lesson-engine.js"></script>
+  <script>
+    const starterCode = `package incident
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"sync"
+)
+
+type Backend func(ctx context.Context) (string, error)
+
+// First asks all backends at the same time and returns the first success. The others are
+// cancelled. If all fail, it returns an error that wraps
+// one of theirs. If ctx ends first, it returns ctx.Err().
+//
+// INCIDENT 1: the goroutine count grows with every request.
+func First(ctx context.Context, backends ...Backend) (string, error) {
+	results := make(chan string)
+	for _, b := range backends {
+		go func() {
+			if v, err := b(ctx); err == nil {
+				results <- v
+			}
+		}()
+	}
+	return <-results, nil
+}
+
+// Recent remembers the last max IDs, to recognise repeated requests.
+//
+// INCIDENT 2: OOMKilled after three days.
+type Recent struct {
+	max  int
+	mu   sync.Mutex
+	seen map[string]bool
+}
+
+func NewRecent(max int) *Recent { return &Recent{max: max, seen: map[string]bool{}} }
+
+// Add stores id and reports whether it was already known. When more than max IDs are
+// stored, the oldest one is forgotten. A repeated ID does not become newer.
+func (r *Recent) Add(id string) (known bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	known = r.seen[id]
+	r.seen[id] = true
+	return known
+}
+
+func (r *Recent) Len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.seen)
+}
+
+// Counters counts requests for each route.
+//
+// INCIDENT 3: every request froze while a slow client was reading /metrics.
+type Counters struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func (c *Counters) Inc(route string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m == nil {
+		c.m = map[string]int{}
+	}
+	c.m[route]++
+}
+
+// Write writes one line for each route, in alphabetical order: "route 3\\n".
+func (c *Counters) Write(w io.Writer) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for route, n := range c.m {
+		if _, err := fmt.Fprintf(w, "%s %d\\n", route, n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+`;
+
+    const hints = [
+      "Incident 1: the losers block forever on results <- v. Give the channel room for everybody, and cancel ctx when First returns.",
+      "Count the answers: after len(backends) failures there is nothing left to wait for.",
+      "Incident 2: a map does not know what is oldest. Keep a slice as a ring next to it.",
+      "Incident 3: copy the data under the lock (maps.Clone), unlock, then write."
+];
+
+    async function runTests(code, stripped) {
+      const checks = [
+        ["Losers are cancelled", /WithCancel\s*\([\s\S]*defer\s+cancel\s*\(\)/],
+        ["Nobody blocks on the send", /make\s*\(\s*chan\s+[\w*{}\s]+,\s*len\s*\(\s*backends\s*\)\s*\)|case\s+\w+\s*<-[^:]*:/],
+        ["Old ids are deleted", /delete\s*\(\s*r\.seen/],
+        ["Copy under the lock, then write", /(maps\.Clone|range\s+c\.m|c\.m\s*\))[\s\S]*(?<!defer\s+\w+\.)mu\.Unlock\s*\(\)[\s\S]*(Fprint|w\.Write|WriteTo|WriteString)/]
+      ];
+      const results = checks.map(([name, re]) => [name, re.test(stripped)]);
+      const passed = results.every(([, ok]) => ok);
+      return {
+        passed,
+        output: "Static Pre-Check Findings:\n" + results.map(([name, ok]) => `- ${name}: ${ok ? "OK" : "MISSING"}`).join("\n"),
+        message: passed ? "Static pre-check passed. Now run the real tests in labs/." : "Finish the items marked MISSING, then check again."
+      };
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+      new LessonEngine({
+        lessonId: "0027",
+        defaultCode: starterCode,
+        hints: hints,
+        labCommand: "cd labs && go test -v -race ./m06_02_incident",
+        testSuite: runTests
+      });
+    });
+  </script>
+</body>
+</html>

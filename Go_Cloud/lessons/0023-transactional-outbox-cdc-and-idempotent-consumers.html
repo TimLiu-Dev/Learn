@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 0023: Transactional Outbox, CDC &amp; Idempotent Consumers | Go Cloud Engineering</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🧩</text></svg>">
+</head>
+<body>
+
+  <header class="site-header">
+    <div class="header-container">
+      <a href="../index.html" class="brand">
+        <span class="brand-badge">GO-CLOUD-2027</span>
+        <span>Go Cloud Engineering</span>
+      </a>
+      <nav class="nav-links">
+        <a href="../index.html">Master Plan</a>
+        <a href="../reference/01-go-cloud-architecture-cheat-sheet.html">Cheat Sheet</a>
+        <a href="../capstone/index.html">Capstone</a>
+        <button id="themeToggleBtn" class="theme-toggle-btn">☀️ Light Mode</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="main-wrapper">
+    <div class="lesson-meta-bar">
+      <div class="breadcrumbs">
+        <a href="../index.html">Master Plan</a> &gt; <span>Module 05: Distributed Systems</span> &gt; <span>Lesson 0023</span>
+      </div>
+      <div style="display: flex; gap: 0.5rem; align-items: center;">
+        <span class="badge-pill badge-senior">Stage 2 &bull; Senior</span>
+        <span class="badge-pill badge-cloud">Event-Driven</span>
+        <span id="lessonStatusIndicator" class="badge-pill">⏳ Not Completed</span>
+      </div>
+    </div>
+
+    <h1>0023. Transactional Outbox, CDC &amp; Idempotent Consumers</h1>
+    <p class="lead-paragraph">By the end you can send an event for every committed change and apply it exactly once on the other side, although the network and every process can fail at any line. This is Milestone 2 with a deeper look.</p>
+
+    <div class="callout callout-android">
+      <div class="callout-title"><span>📱</span><span>Android / Kotlin Bridge: WorkManager for servers</span></div>
+      <p style="margin-bottom: 0;">You store the work in Room, and WorkManager runs it later, even after a restart, and sometimes twice. The outbox is the same idea: save the intention in the database first, do it afterwards, and make doing it twice harmless.</p>
+    </div>
+
+    <h2>1. The Dual-Write Problem</h2>
+
+    <table class="lesson-table">
+      <thead><tr><th>Order</th><th>A crash in between means</th></tr></thead>
+      <tbody>
+        <tr><td>Commit, then publish</td><td>The change exists, but nobody hears about it</td></tr>
+        <tr><td>Publish, then commit</td><td>Everybody hears about a change that never happened</td></tr>
+      </tbody>
+    </table>
+    <p>No order is safe, because two systems cannot commit together. The way out is to write to <strong>one</strong> system: the event becomes a row in the same transaction (step 4 in Lesson 0006).</p>
+
+    <h2>2. The Relay</h2>
+    <p>A background worker copies rows from the table to the broker. <code>FOR UPDATE SKIP LOCKED</code> lets several workers share the table without waiting for each other.</p>
+
+    <div class="code-header"><span>relay.go</span></div>
+    <pre><code class="language-go">// RelayOnce publishes up to limit events and returns how many it handled.
+func (s *Store) RelayOnce(ctx context.Context, limit int, publish func(context.Context, int64, []byte) error) (int, error) {
+    n := 0
+    var pubErr error
+    err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+        // SKIP LOCKED lets several workers run at once: each one takes different rows.
+        rows, err := tx.Query(ctx, `
+            SELECT id, payload FROM outbox_events
+            WHERE published_at IS NULL
+            ORDER BY id LIMIT $1
+            FOR UPDATE SKIP LOCKED`, limit)
+        if err != nil {
+            return err
+        }
+        type event struct {
+            ID      int64
+            Payload []byte
+        }
+        events, err := pgx.CollectRows(rows, pgx.RowToStructByPos[event])
+        if err != nil {
+            return err
+        }
+        ids := make([]int64, 0, len(events))
+        for _, ev := range events {
+            if pubErr = publish(ctx, ev.ID, ev.Payload); pubErr != nil {
+                break // keep what already worked; the rest is retried on the next poll
+            }
+            ids = append(ids, ev.ID)
+        }
+        n = len(ids)
+        // Crash before this commits, and the events are published again: at-least-once.
+        _, err = tx.Exec(ctx, `UPDATE outbox_events SET published_at = now() WHERE id = ANY($1)`, ids)
+        return err
+    })
+    return n, errors.Join(err, pubErr) // a broker outage must be visible in the logs
+}</code></pre>
+
+    <div class="callout callout-warning">
+      <div class="callout-title">⚠️ More workers, less order</div>
+      <p style="margin-bottom: 0;">Two relays can publish event 7 before event 6. If order matters for each account, run one active relay, or give each worker a fixed part of the accounts. Also delete or archive published rows, or the table grows forever.</p>
+    </div>
+
+    <h2>3. The Receiving Side</h2>
+    <p>The relay can crash after publishing and before its commit, and then it publishes again. So delivery is <strong>at least once</strong>, and the consumer has to recognise repeats. It stores the event ID in the <strong>same transaction</strong> as its own change:</p>
+
+    <div class="code-header"><span>inbox.go</span></div>
+    <pre><code class="language-go">// HandleOnce applies an event exactly once, however often it is delivered.
+func (s *Store) HandleOnce(ctx context.Context, eventID int64, apply func(pgx.Tx) error) error {
+    return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+        tag, err := tx.Exec(ctx,
+            `INSERT INTO processed_events (event_id) VALUES ($1) ON CONFLICT DO NOTHING`, eventID)
+        if err != nil {
+            return err
+        }
+        if tag.RowsAffected() == 0 {
+            return nil // seen before: acknowledge and do nothing
+        }
+        return apply(tx) // an error rolls back the marker too, so a retry can succeed
+    })
+}</code></pre>
+    <p>At-least-once delivery plus an idempotent consumer has the <em>effect</em> of exactly once. Be careful with that phrase in interviews: name both halves.</p>
+
+    <h2>4. Alternative: Change Data Capture</h2>
+    <p><strong>CDC</strong> tools such as Debezium read PostgreSQL's write-ahead log and publish each new outbox row. That gives low latency, commit order and no polling, but it is another system to run. Watch out for one danger: if the reader stops, its replication slot keeps the log files until the disk is full. Start with polling. Move to CDC when you have measured a reason.</p>
+
+    <h2>Now Do It for Real</h2>
+    <p>The lab below checks the logic in seconds. This step makes it true in your capstone: <strong>Milestones 2 and 6</strong>.</p>
+    <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8;">
+      <li>If you have not done it in Lesson 0006, replace the in-memory outbox with the table, the relay and <code>SKIP LOCKED</code>.</li>
+      <li>Write a second small service, <code>statements</code>, with a <code>processed_events</code> table and one balance per account that it builds from events only. Give both services the same opening balances, because those never produced an event. Until the broker arrives in Lesson 0024, let the relay send each event with an HTTP <code>POST</code>, and the event ID in a header.</li>
+      <li>Add a metric for the age of the oldest unpublished event. It is the best alarm for this whole design.</li>
+    </ol>
+    <p><strong>Proof:</strong> a script that kills the relay and the consumer at random with <code>kill -9</code> for five minutes during transfers. Afterwards both services show identical balances.</p>
+
+    <div class="callout callout-info">
+      <div class="callout-title"><span>📚</span><span>Primary Sources</span></div>
+      <ul style="margin: 0.25rem 0 0 1.25rem;">
+        <li><a href="https://microservices.io/patterns/data/transactional-outbox.html" target="_blank" rel="noopener">Transactional outbox pattern (main reading)</a></li>
+        <li><a href="https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html" target="_blank" rel="noopener">Debezium: Outbox Event Router</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE" target="_blank" rel="noopener">PostgreSQL: SKIP LOCKED</a></li>
+      </ul>
+    </div>
+
+    <h2>Hands-On Practice &amp; Real Go Lab</h2>
+    <div class="practice-container">
+      <div class="practice-header">
+        <div class="practice-title"><span>🛠️</span><span>Exercise: Survive a Crash at Every Line</span></div>
+        <button class="btn btn-secondary" onclick="window.copyToClipboard('codeEditor', this)">Copy Code</button>
+      </div>
+      <div class="practice-desc">Write <code>RelayOnce</code> and <code>Handle</code>. The tests crash the relay between publishing and marking, deliver events twice, and fail in the middle of a consumer transaction. The final balance must always be right.</div>
+      <div class="lab-cli-box">
+        <span><strong>Workspace Lab:</strong> Edit <code>labs/m05_03_outbox_inbox/lab.go</code>, then run the real tests.</span>
+        <code>cd labs &amp;&amp; go test -v ./m05_03_outbox_inbox</code>
+      </div>
+      <div class="editor-wrapper">
+        <textarea id="codeEditor" class="code-editor" spellcheck="false"></textarea>
+      </div>
+      <div class="practice-actions">
+        <div class="action-group-left">
+          <button id="runCodeBtn" class="btn btn-primary">▶ Run Static Pre-Check</button>
+          <button id="resetCodeBtn" class="btn btn-secondary">↻ Reset</button>
+        </div>
+        <div class="action-group-right">
+          <button id="getHintBtn" class="btn btn-hint">💡 Hint</button>
+          <button id="showSolutionBtn" class="btn btn-solution">👁️ Show Reference Solution</button>
+        </div>
+      </div>
+      <p id="importNote" style="padding: 0 1.25rem; margin: 0.75rem 0; font-size: 0.85rem; color: var(--text-secondary);">Your solution may need imports that the starter does not have. The reference solution uses: <code>fmt</code>. Your editor adds them when you save.</p>
+      <div id="hintPanel" class="hint-panel"></div>
+      <div id="outputTerminal" class="output-terminal"></div>
+      <div id="solutionPanel" class="solution-panel">
+        <div class="callout-title" style="color: var(--accent-purple); margin-bottom: 0.75rem;">
+          ✅ Reference Solution (matches <code>labs/m05_03_outbox_inbox</code>)
+        </div>
+        <pre><code class="language-go">func RelayOnce(ctx context.Context, box Outbox, publish Publisher, limit int) (int, error) {
+	events, err := box.Pending(ctx, limit)
+	if err != nil {
+		return 0, fmt.Errorf("read outbox: %w", err)
+	}
+	for n, ev := range events {
+		if err := publish(ctx, ev); err != nil {
+			return n, fmt.Errorf("publish event %d: %w", ev.ID, err)
+		}
+		if err := box.MarkPublished(ctx, ev.ID); err != nil {
+			return n, fmt.Errorf("mark event %d: %w", ev.ID, err)
+		}
+	}
+	return len(events), nil
+}
+
+func Handle(ctx context.Context, s Store, ev Event) error {
+	return s.InTx(ctx, func(tx Tx) error {
+		first, err := tx.MarkSeen(ctx, ev.ID)
+		if err != nil {
+			return fmt.Errorf("mark event %d: %w", ev.ID, err)
+		}
+		if !first {
+			return nil // a repeat: success, so that the broker stops sending it
+		}
+		return tx.AddBalance(ctx, ev.Account, ev.Cents)
+	})
+}</code></pre>
+      </div>
+    </div>
+
+    <h2>Knowledge Verification Quizzes</h2>
+    <div class="quiz-section">
+      <div id="quiz1" class="quiz-card">
+        <div class="quiz-question-number">Quiz 1 of 2 &bull; Crash</div>
+        <div class="quiz-question-title">The relay publishes an event and crashes before it marks the row as published. What happens next?</div>
+        <div class="quiz-options">
+          <div class="quiz-option" data-key="A" data-correct="true">
+            <span class="quiz-option-key">A</span>
+            <span>The event is published again, so the consumer sees it twice</span>
+          </div>
+          <div class="quiz-option" data-key="B" data-correct="false">
+            <span class="quiz-option-key">B</span>
+            <span>The event is lost, so the consumer will never see it at all</span>
+          </div>
+          <div class="quiz-option" data-key="C" data-correct="false">
+            <span class="quiz-option-key">C</span>
+            <span>PostgreSQL takes the message back from the broker by itself</span>
+          </div>
+          <div class="quiz-option" data-key="D" data-correct="false">
+            <span class="quiz-option-key">D</span>
+            <span>The broker finds the duplicate and removes it before sending</span>
+          </div>
+        </div>
+        <button class="btn btn-primary quiz-submit-btn" disabled>Check Answer</button>
+        <div class="quiz-feedback"></div>
+        <div class="quiz-rationales-data" style="display:none;">
+          <div class="rationale-item"><strong>Option A (Correct):</strong> The row still looks unpublished. This is why consumers must be idempotent.</div>
+          <div class="rationale-item"><strong>Option B (Incorrect):</strong> It has already been published, and the row is still there as well.</div>
+          <div class="rationale-item"><strong>Option C (Incorrect):</strong> A database cannot undo something in another system. That is the whole problem.</div>
+          <div class="rationale-item"><strong>Option D (Incorrect):</strong> A broker can remove duplicates of one producer session, but not of a restarted relay that sends a new message.</div>
+        </div>
+      </div>
+
+      <div id="quiz2" class="quiz-card">
+        <div class="quiz-question-number">Quiz 2 of 2 &bull; Idempotent consumer</div>
+        <div class="quiz-question-title">A consumer saves "event 9 seen" in one transaction and changes the balance in a second one. It crashes in between. What is the result?</div>
+        <div class="quiz-options">
+          <div class="quiz-option" data-key="A" data-correct="false">
+            <span class="quiz-option-key">A</span>
+            <span>The balance is changed twice after the consumer restarts</span>
+          </div>
+          <div class="quiz-option" data-key="B" data-correct="false">
+            <span class="quiz-option-key">B</span>
+            <span>Nothing is wrong, since both transactions will be retried</span>
+          </div>
+          <div class="quiz-option" data-key="C" data-correct="true">
+            <span class="quiz-option-key">C</span>
+            <span>The change is lost, since a repeat looks already finished</span>
+          </div>
+          <div class="quiz-option" data-key="D" data-correct="false">
+            <span class="quiz-option-key">D</span>
+            <span>The consumer deadlocks with itself on the same event row</span>
+          </div>
+        </div>
+        <button class="btn btn-primary quiz-submit-btn" disabled>Check Answer</button>
+        <div class="quiz-feedback"></div>
+        <div class="quiz-rationales-data" style="display:none;">
+          <div class="rationale-item"><strong>Option A (Incorrect):</strong> The repeat is skipped, because the event is already marked as seen.</div>
+          <div class="rationale-item"><strong>Option B (Incorrect):</strong> The first one is committed. The repeat therefore looks finished, and the second one never runs.</div>
+          <div class="rationale-item"><strong>Option C (Correct):</strong> Marker and change belong in one transaction, so both exist or neither does.</div>
+          <div class="rationale-item"><strong>Option D (Incorrect):</strong> The first transaction has already ended, so it holds no locks.</div>
+        </div>
+      </div>
+
+    </div>
+
+    <div style="display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--border-color); padding-top: 1.5rem; margin-top: 3rem; flex-wrap: wrap; gap: 1rem;">
+      <a href="0022-distributed-rate-limiting-and-load-shedding.html" class="btn btn-secondary">← Previous: 0022</a>
+      <a href="../index.html" class="btn btn-secondary">Master Plan</a>
+      <a href="0024-kafka-partitions-consumer-groups-and-offsets.html" class="btn btn-primary">Next: 0024 Kafka: Partitions, Consumer Groups &amp; Offsets →</a>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-container">
+      <div class="footer-agent-reminder">
+        <span>💬</span>
+        <span><strong>AI Tutor:</strong> Pick any line of your relay and ask me "what if it crashes here?" We will do that for each line. Interviewers do exactly the same.</span>
+      </div>
+      <div><span>Module 05: Distributed Systems &bull; Lesson 0023</span></div>
+    </div>
+  </footer>
+
+  <script src="../assets/lesson-engine.js"></script>
+  <script>
+    const starterCode = `package outbox
+
+import "context"
+
+type Event struct {
+	ID      int64
+	Account string
+	Cents   int64
+}
+
+type Outbox interface {
+	Pending(ctx context.Context, limit int) ([]Event, error) // the oldest first
+	MarkPublished(ctx context.Context, id int64) error
+}
+
+type Publisher func(ctx context.Context, ev Event) error
+
+// RelayOnce publishes up to limit pending events in order, marks each one after it was
+// published, and returns how many it finished. It stops at the first error, because later
+// events must not overtake the failed one.
+func RelayOnce(ctx context.Context, box Outbox, publish Publisher, limit int) (int, error) {
+	// TODO: what happens if you mark first and the publish then fails?
+	return 0, nil
+}
+
+// Tx is the consumer's database transaction.
+type Tx interface {
+	// MarkSeen records the event id. first is false if it was recorded before.
+	MarkSeen(ctx context.Context, id int64) (first bool, err error)
+	AddBalance(ctx context.Context, account string, cents int64) error
+}
+
+type Store interface {
+	// InTx commits if fn returns nil. Otherwise nothing that fn did is kept.
+	InTx(ctx context.Context, fn func(Tx) error) error
+}
+
+// Handle applies ev to the balance exactly once, however often it is delivered.
+func Handle(ctx context.Context, s Store, ev Event) error {
+	// TODO: both writes belong in one transaction.
+	return nil
+}
+`;
+
+    const hints = [
+      "Publish first and mark second. A repeat is fixable, and a lost event is not.",
+      "Return n, the number of finished events, together with the error.",
+      "A repeat is a success: return nil, or the broker will send it forever.",
+      "MarkSeen and AddBalance must use the same tx."
+];
+
+    async function runTests(code, stripped) {
+      const checks = [
+        ["Publishes before marking", /publish\s*\([\s\S]*MarkPublished\s*\(/],
+        ["Errors are wrapped or returned", /return\s+\w+\s*,\s*(fmt\.Errorf|err)/],
+        ["One transaction in Handle", /InTx\s*\([\s\S]*MarkSeen[\s\S]*AddBalance/],
+        ["Repeats are skipped", /!\s*first|first\s*==\s*false|if\s+first/]
+      ];
+      const results = checks.map(([name, re]) => [name, re.test(stripped)]);
+      const passed = results.every(([, ok]) => ok);
+      return {
+        passed,
+        output: "Static Pre-Check Findings:\n" + results.map(([name, ok]) => `- ${name}: ${ok ? "OK" : "MISSING"}`).join("\n"),
+        message: passed ? "Static pre-check passed. Now run the real tests in labs/." : "Finish the items marked MISSING, then check again."
+      };
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+      new LessonEngine({
+        lessonId: "0023",
+        defaultCode: starterCode,
+        hints: hints,
+        labCommand: "cd labs && go test -v ./m05_03_outbox_inbox",
+        testSuite: runTests
+      });
+    });
+  </script>
+</body>
+</html>

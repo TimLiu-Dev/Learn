@@ -1,24 +1,21 @@
-# Mission: Pass AI-Assisted Coding Interviews (Mid & Senior, 2027)
+# Mission: Junior Android Dev → Pass Mid (L4) & Senior (L5) Tech Interviews (2027)
 
 ## Why
-Pass AI-assisted technical coding rounds at mid-size tech and Big Tech (FAANG-tier) companies in 2027 at the mid-level (L4/E4) or senior-level (L5/E5), and finish with one end-to-end, resume-worthy engineering project demonstrating modern AI-assisted engineering judgment, verification, and production craft.
+Bridge from a **Junior Android Developer** to passing **Mid-Level (L4/E4)** and **Senior-Level (L5/E5)** full technical interview loops at mid-size tech and Big Tech (FAANG-tier) companies in 2027—qualifying for **Android / Mobile SWE** roles as the primary focus while staying ready for **Generalist / Full-Stack / Backend SWE** loops—and ship one end-to-end resume project (`LedgerFlow`) proving senior engineering judgment, offline-first mobile craft, backend reliability, and AI verification rigor.
 
 ## Success looks like
-- Navigate an unfamiliar multi-file codebase (Android/Kotlin, Spring Boot Java/Kotlin, or Python service) in the first 3–5 minutes, articulate a clear architecture plan before prompting AI, and state explicit edge-case invariants out loud.
-- Direct built-in AI assistants (CoderPad AI Assist, HackerRank IDE, Gemini/Claude/GPT chat panels) or BYOE setups (Cursor/Copilot) via incremental, high-signal prompts rather than one-shot dumping.
-- Systematically audit AI-generated code and catch subtle bugs (off-by-one, mutation, coroutine/thread/concurrency races, Spring transaction pitfalls, Android lifecycle leaks, timezone/DST bugs, N+1 JPA queries, `$O(n^2)$` regressions) before running tests.
-- Write targeted verification tests and verbally defend every line, trade-off, and Big-O decision under live interviewer follow-up questions (both Mid and Senior probing).
-- Complete realistic **Mock AI Interviews** (60-minute timed 3-phase arcs across Android, Spring Boot, and Python tracks for both Mid L4/E4 and Senior L5/E5).
-- Ship an end-to-end capstone project (`LedgerFlow`: **Spring Boot [Kotlin/Java]** idempotent payment ledger & webhook relay + **Android [Kotlin/Compose]** live audit & retry client + **Python** AI-audit eval harness) ready to link on a 2027 resume.
+- **AI-Assisted Multi-File Rounds:** Navigate an unfamiliar 8–20 file codebase (Kotlin/Android, Java/Spring Boot, or Python) in 3–4 minutes, state invariants and non-goals out loud, steer chat or 2027 agentic IDE diffs in small verifiable slices, and catch semantic/concurrency/lifecycle/security bugs before tests run.
+- **Deep Android Runtime Mastery:** Defend Jetpack Compose 3-phase rendering, Strong Skipping vs. `@Stable`/`@Immutable`, `derivedStateOf`, `SavedStateHandle` process-death recovery, structured concurrency (`SupervisorJob`, `StateFlow` vs. `SharedFlow`, `Mutex` single-flight), Binder IPC limits, ANR/OOM prevention, `DataStore` + Tink AEAD security, and 2027 KMP / On-Device AI fallback architecture.
+- **AI-Free Hybrid Loop Fluency:** Write clean, bug-free Kotlin/Java/Python solutions cold (without AI) across core algorithmic patterns (Sliding Window, Two Pointers, Monotonic Stack, Binary Search on Answer, Trees/Graphs/Topo Sort, Tries, Heaps/Intervals) within 20 minutes per problem.
+- **Mobile & API System Design (L4/L5 Differentiator):** Drive a 45-minute RADIO system design round treating the Android client as a stateful offline-first compute node (Room SSOT, Outbox + `RemoteMediator`, conflict resolution, battery/network budgets, SDK batching, and backend idempotent scale).
+- **Senior Leveling & Live Defense:** Complete all **8 Timed Mock Interviews (`M01–M08`)** and verbally defend every line, trade-off, rollout strategy, and failure mode without broadcasting Junior (L3) down-level signals.
 
 ## Constraints
-- Primary languages: **Java (Spring Boot) + Kotlin snippets**, **Kotlin (Android Mobile)**, and **Python**.
-- Self-paced, normalized curriculum (no fixed deadline or calendar weeks).
-- **Dual practice mode:** Zero-setup runnable JS labs inside every HTML lesson (paired with Java/Kotlin/Python code tabs & quizzes), **plus** a local companion practice repo (`./practice-repo/`) for Java/Kotlin/Python mocks and the `LedgerFlow` capstone.
-- Solo practice with the agent as interviewer/reviewer first; transition to live human mock interviews later.
-- Every lesson stays tight (20–35 min), with runnable checked code practice (progressive hints + final answer) and equal-length multiple-choice code quizzes explaining why every option is right or wrong.
+- **Stack Priority (Option A):** **Kotlin (Android / JVM)** primary default lens, paired side-by-side with **Java (Spring Boot)** and **Python** for generalist/backend breadth.
+- **Normalized Self-Paced Stages:** Interleaved stage-gate mocks and spaced-retrieval cold retries (+3d/+7d)—no arbitrary calendar pressure.
+- **Dual Practice Mode:** Zero-setup runnable browser labs + equal-length code MCQs (3–4 per lesson, zero formatting clues) inside every lesson, paired with `./practice-repo/` for local Kotlin/Java/Python work.
 
 ## Out of scope
-- Cheating overlays, unauthorized external AI during restricted rounds, or bypassing interview proctoring.
-- Deep competitive-programming trick memorization (covered only where AI-free hybrid rounds still apply, kept clearly separated from AI-assisted strategy).
-- Pure ML research/model training math (unless specifically requested later).
+- Cheating overlays, unauthorized external AI during restricted/AI-free rounds, or bypassing proctoring.
+- Competitive-programming trivia (segment trees, Dinic max-flow) irrelevant to 2027 FAANG/mid-tech product & mobile loops.
+- Pure ML model pre-training math (focus stays on practical 2027 on-device AI integration, latency, and cloud fallbacks).

@@ -61,6 +61,15 @@ if (providers.gradleProperty("solution").isPresent) {
     android.sourceSets["androidTest"].kotlin.directories.add("$rootDir/solution/app-device")
 }
 
+// The contract test (lesson 0014) writes the pact file. PulseOrder reads it from app/build/pacts.
+tasks.withType<Test>().matching { it.name == "testDebugUnitTest" }.configureEach {
+    val pacts = layout.buildDirectory.dir("pacts").get().asFile
+    outputs.dir(pacts) // Gradle runs the tests again when the file is gone
+    doFirst { pacts.deleteRecursively() } // no leftovers from a test you renamed
+    systemProperty("pact.rootDir", pacts.path)
+    systemProperty("pact_do_not_track", "true") // Pact counts its users by default: switch that off
+}
+
 dependencies {
     implementation(project(":domain"))
     implementation(platform(libs.compose.bom))
@@ -76,6 +85,7 @@ dependencies {
     implementation(libs.retrofit)
     implementation(libs.retrofit.serialization)
     implementation(libs.okhttp)
+    implementation(libs.recyclerview) // only for the old XML screen in support/
 
     debugImplementation(libs.compose.ui.test.manifest)
     testImplementation(platform(libs.compose.bom))
@@ -91,6 +101,9 @@ dependencies {
     testImplementation(libs.compose.ui.test.junit4)
     testImplementation(libs.roborazzi)
     testImplementation(libs.roborazzi.compose)
+    testImplementation(libs.espresso.core)
+    testImplementation(libs.espresso.contrib) // RecyclerViewActions
+    testImplementation(libs.pact.consumer.junit4)
 
     // Ready for the optional device tests in src/androidTest.
     androidTestImplementation(platform(libs.compose.bom))
@@ -98,5 +111,7 @@ dependencies {
     androidTestImplementation(libs.androidx.test.junit)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.uiautomator)
+    androidTestImplementation(libs.espresso.core)
+    androidTestImplementation(libs.espresso.contrib)
     androidTestImplementation(libs.compose.ui.test.junit4)
 }

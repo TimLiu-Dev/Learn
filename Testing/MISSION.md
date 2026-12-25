@@ -7,8 +7,8 @@ Get a mid-level test engineer (SDET) job in 2027, starting from junior Android d
 - **2027:** a mid-level test engineer job. Start applying after Part 2 (Lesson 0034), with Projects 1 and 1A on GitHub and their tests running in CI.
 - **Part 1, Android:** write tests for the real app PulseCart that catch the bugs hidden in it (Project 1, Lesson 0013).
 - **Part 1A, backend:** do the same for the Spring Boot service PulseOrder (Project 1A, Lesson 0031).
-- **Part 2, test engineer core:** plan tests, explore, report bugs, automate APIs, mobile and web, fix flaky tests, run it all in CI.
-- **Part 3, toward senior:** accessibility, performance, security, AI, and a written strategy, joined in the ShopPulse capstone (Lesson 0026).
+- **Part 2, test engineer core:** plan tests, explore, report bugs, automate APIs, mobile and web, fix flaky tests, run it all in CI, review AI-written tests.
+- **Part 3, toward senior:** accessibility, performance, security, and a written strategy, joined in the ShopPulse capstone (Lesson 0026).
 - **Senior:** follows from owning quality in production, usually over years. Finishing the course is not that.
 
 ## Constraints

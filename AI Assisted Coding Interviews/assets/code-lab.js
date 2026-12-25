@@ -6,7 +6,8 @@
    - Automated test suite assertions (expected vs actual diff)
    - Progressive hints (reveal one at a time)
    - Final answer reveal + "Load into Editor"
-   - localStorage draft & completion persistence
+   - Cold Retry reset (clears completion state for honest spaced retrieval)
+   - localStorage draft & completion persistence (including syntax-error clears)
    ========================================================================== */
 (function () {
   const STORAGE_PREFIX = "ai_interview_course_lab_";
@@ -110,24 +111,6 @@
     document.dispatchEvent(new CustomEvent("teach:progress"));
   }
 
-  /**
-   * createCodeLab(container, config)
-   * config = {
-   *   id: string,
-   *   lessonId: string,
-   *   title: string,
-   *   badge: string,
-   *   badgeClass: string,
-   *   filename: string,
-   *   promptHtml: string,
-   *   starterCode: string,
-   *   exportNames: string[],   // identifiers exposed to tests
-   *   tests: Array<{ name: string, run: (exports, helpers) => void }>,
-   *   hints: string[],         // progressive hints (HTML allowed)
-   *   solutionCode: string,
-   *   solutionNote: string     // optional explanation HTML
-   * }
-   */
   window.createCodeLab = function createCodeLab(container, config) {
     const saved = getSavedState(config.id);
     let revealedHints = 0;
@@ -160,7 +143,8 @@
       <div class="lab-toolbar">
         <div class="lab-toolbar-group">
           <button type="button" class="btn btn-primary" data-role="run">▶ Run &amp; Check Tests</button>
-          <button type="button" class="btn" data-role="reset">Reset</button>
+          <button type="button" class="btn" data-role="reset" title="Restore starter code without clearing completion">Reset Code</button>
+          <button type="button" class="btn btn-sm" data-role="cold-retry" title="Restore starter code AND reset Passed status for spaced retrieval">↻ Cold Retry</button>
         </div>
         <div class="lab-toolbar-group">
           <button type="button" class="btn btn-sm" data-role="hint">Hint (0/${(config.hints || []).length})</button>
@@ -168,7 +152,7 @@
         </div>
       </div>
       <div class="lab-results" data-role="results">
-        <div class="lab-summary idle">Click <strong>Run &amp; Check Tests</strong> to execute your code against ${config.tests.length} automated checks.</div>
+        <div class="lab-summary idle">Click <strong>Run &amp; Check Tests</strong> to execute your code against ${config.tests.length} automated checks. After passing, translate the core logic cold into <strong>Kotlin</strong>!</div>
       </div>
       <div class="lab-drawer" data-role="hints-drawer" hidden></div>
       <div class="lab-drawer solution" data-role="solution-drawer" hidden></div>
@@ -177,6 +161,7 @@
     const textarea = container.querySelector(".lab-textarea");
     const runBtn = container.querySelector('[data-role="run"]');
     const resetBtn = container.querySelector('[data-role="reset"]');
+    const coldRetryBtn = container.querySelector('[data-role="cold-retry"]');
     const hintBtn = container.querySelector('[data-role="hint"]');
     const solBtn = container.querySelector('[data-role="solution"]');
     const resultsEl = container.querySelector('[data-role="results"]');
@@ -193,7 +178,6 @@
     }
     updateLineMeta();
 
-    // Auto-save edits & handle Tab key cleanly
     textarea.addEventListener("input", () => {
       updateLineMeta();
       saveState(config.id, { code: textarea.value });
@@ -240,6 +224,11 @@
         compiled = factory(mockConsole);
       } catch (syntaxOrRuntimeErr) {
         const dt = (performance.now() - t0).toFixed(2);
+        saveState(config.id, {
+          passed: false,
+          lessonId: config.lessonId || "",
+          lastRunAt: new Date().toISOString(),
+        });
         resultsEl.innerHTML = `
           <div class="lab-summary fail">
             <span>✕ Code failed to compile/run</span>
@@ -256,6 +245,7 @@
         `;
         statusBadge.className = "badge badge-rust";
         statusBadge.textContent = "✕ Error";
+        notifyProgress();
         return;
       }
 
@@ -303,7 +293,7 @@
 
       resultsEl.innerHTML = `
         <div class="lab-summary ${allPassed ? "pass" : "fail"}">
-          <span>${allPassed ? "✓ All checks passed! Great audit." : `${passCount} of ${config.tests.length} checks passed — inspect the failures below.`}</span>
+          <span>${allPassed ? "✓ All checks passed! Next: rewrite this invariant cold in Kotlin or Java." : `${passCount} of ${config.tests.length} checks passed — inspect the failures below.`}</span>
           <span>${dt} ms</span>
         </div>
         <ul class="test-list">${listHtml}</ul>
@@ -323,6 +313,30 @@
     });
 
     const totalHints = (config.hints || []).length;
+
+    coldRetryBtn.addEventListener("click", () => {
+      textarea.value = config.starterCode;
+      updateLineMeta();
+      revealedHints = 0;
+      solutionOpen = false;
+      hintsDrawer.hidden = true;
+      hintsDrawer.innerHTML = "";
+      solDrawer.hidden = true;
+      solDrawer.innerHTML = "";
+      if (totalHints > 0) hintBtn.textContent = `Hint (0/${totalHints})`;
+      solBtn.textContent = "Show Final Answer";
+      saveState(config.id, {
+        code: config.starterCode,
+        passed: false,
+        lessonId: config.lessonId || "",
+        lastRunAt: new Date().toISOString(),
+      });
+      statusBadge.className = "badge badge-neutral";
+      statusBadge.textContent = "Cold Retry";
+      resultsEl.innerHTML = `<div class="lab-summary idle">Cold Retry active: hints hidden &amp; status reset. Narrate your invariants out loud and solve without peeking!</div>`;
+      notifyProgress();
+    });
+
     if (totalHints === 0) {
       hintBtn.style.display = "none";
     } else {

@@ -70,6 +70,8 @@ The given tests usually pass in the normal order. Now and then they fail, so do 
 
 Open `kotlin-starter/build/reports/pitest/ex02/index.html` (with your exercise number) in a browser and click through to the class. The threshold message in the terminal looks like a crash, with an exception and "exit value 1". It only means that the score is too low.
 
+The report also shows **line coverage**, the number most teams track. Compare the two numbers in ex03.
+
 - A **mutant** is a copy of the code with one small change, for example `>=` became `>`.
 - **KILLED**: at least one test failed. Good, your tests notice this bug.
 - **SURVIVED**: all tests still passed. Read the line and ask: which input would give another result now? That input is your missing test.
