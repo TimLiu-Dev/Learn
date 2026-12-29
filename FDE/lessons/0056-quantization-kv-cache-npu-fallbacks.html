@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Quantization, KV-Cache Math &amp; NPU Fallback Debugging</title>
+  <link rel="stylesheet" href="../assets/fde-course.css" />
+</head>
+<body>
+  <nav class="course-topbar" aria-label="Course navigation">
+    <div class="topbar-inner">
+      <a class="topbar-brand" href="../master-plan.html">
+        <span class="topbar-badge">Stage 4 · Lesson 3 of 5</span>
+        <span>Forward Deployed Engineer</span>
+      </a>
+      <div class="topbar-links">
+        <a href="../master-plan.html">Master Plan</a>
+        <a href="../reference/glossary.html">Glossary</a>
+        <a href="../reference/android-to-fde-bridge.html">Android Bridge</a>
+        <a href="../reference/fde-cli-and-debugging.html">CLI Cheat Sheet</a>
+      </div>
+      <div class="topbar-progress" data-lesson-progress="0056" title="Completed labs and quizzes in lesson 0056">
+        <span class="progress-dot"></span>
+        <span class="progress-label">Labs 0/2 · Quiz 0/4</span>
+      </div>
+    </div>
+  </nav>
+
+  <main class="page-shell">
+    <header class="doc-header">
+      <p class="doc-eyebrow">Stage 4 · On-Device Android AI (Path C-over-A) · Lesson 0056</p>
+      <h1>Quantization, KV-Cache Math &amp; NPU Fallback Debugging</h1>
+      <p class="doc-subtitle">
+        Why a 3B model fits on one phone and crashes another: weight quantization, KV-cache growth,
+        prefill vs. decode bottlenecks, and the silent NPU-to-CPU fallbacks that destroy speed.
+      </p>
+      <div class="meta-strip">
+        <span class="meta-item"><strong>Estimated Time:</strong> 45 min, plus the exercises</span>
+        <span class="meta-item"><strong>Prerequisites:</strong> <a href="./0055-litert-lm-executorch-ort-llamacpp.html">0055</a></span>
+        <span class="meta-item"><strong>Tangible Win:</strong> Build a Model + KV-Cache RAM Estimator &amp; NPU Fallback Auditor</span>
+      </div>
+    </header>
+
+    <section class="wide-block">
+      <div class="tufte-grid">
+        <div>
+          <h2 class="no-rule">1. Quantization and Weight Size Math</h2>
+          <p>
+            Before loading a single file onto a test phone, do the arithmetic. A 3-billion-parameter model in
+            <code>FP16</code> (2 bytes per parameter) needs roughly <code>3e9 &times; 2 / 1024^2 &approx; 5,722 MiB</code>
+            for weights alone—already more than an Android app can safely allocate on an 8 GB phone.
+            <a class="glossary-ref" href="../reference/glossary.html#kv-cache-npu">Quantization</a> compresses weights
+            so they fit in RAM and move across memory bandwidth faster:
+          </p>
+          <ul>
+            <li><strong>Precision &amp; size:</strong> <code>FP16 = 2 bytes/param</code>, <code>INT8 = 1 byte/param</code>,
+              and <code>INT4 / Q4_K_M &approx; 4.5 bits/param</code> (0.5 bytes for weights plus ~0.5 bits for block scale
+              factors). The same 3B model drops from ~5.7 GB (FP16) to ~1.6–1.8 GB (INT4).</li>
+            <li><strong>PTQ vs. QAT:</strong> <em>Post-Training Quantization (PTQ)</em> calibrates scales on a small
+              representative dataset after training—fast and the standard starting point. <em>Quantization-Aware
+              Training (QAT)</em> inserts fake-rounding nodes during training so weights adapt to low precision. Use QAT
+              or mixed precision when INT4 PTQ degrades structured outputs.</li>
+            <li><strong>Per-channel vs. per-tensor:</strong> per-tensor quantization shares one scale factor across an
+              entire matrix, so a single large outlier crushes precision for every other weight. Per-channel (or
+              group-wise) scaling assigns separate scales per output channel or block of 32–128 weights. Asymmetric
+              scales handle skewed activations (such as ReLU/GELU) better than symmetric ranges.</li>
+            <li><strong>Always run task evals after shrinking:</strong> perplexity alone hides breakage. Run your
+              <a class="glossary-ref" href="../reference/glossary.html#evals">golden eval set</a> for JSON formatting,
+              tool calling, and refusal behavior before shipping a smaller quant.</li>
+          </ul>
+        </div>
+        <aside class="margin-note">
+          <strong>KV-cache formula:</strong><br />
+          <code>bytes = 2 &times; layers &times; kv_heads &times; head_dim &times; ctx_tokens &times; kv_bytes</code>.<br />
+          The factor of <code>2</code> stores both Keys and Values. Cutting context from 8,192 to 2,048 tokens cuts
+          KV-cache RAM by <strong>4&times;</strong> immediately.
+        </aside>
+      </div>
+    </section>
+
+    <section class="prose-col">
+      <h2>2. Prefill vs. Decode, KV-Cache Growth, and NPU Fallbacks</h2>
+      <p>
+        LLM generation runs in two very different regimes:
+      </p>
+      <ul>
+        <li><strong>Prefill (reading the prompt):</strong> processes all prompt tokens in parallel through large matrix
+          multiplies. Prefill is usually <em>compute-bound</em> and governs
+          <a class="glossary-ref" href="../reference/glossary.html#ttft-thermal">TTFT</a>.</li>
+        <li><strong>Decode (generating one token at a time):</strong> each new token performs a tiny vector-matrix
+          product, yet it must stream the entire weight file and active KV cache from DRAM. Decode is
+          <em>memory-bandwidth-bound</em>. On a phone with ~50 GB/s of real usable memory bandwidth, reading 1.7 GB of
+          INT4 weights caps raw theoretical decode near ~29 tokens/sec before KV cache and overhead; reading 5.7 GB of
+          FP16 weights drops that ceiling below 9 tokens/sec. <strong>Speculative decoding</strong> helps by letting a
+          tiny drafter propose multiple tokens that the main model verifies in one parallel pass.</li>
+      </ul>
+      <p>
+        <strong>Worked KV-cache trap:</strong> take a 3B model with 28 layers, 8 KV heads (grouped-query attention),
+        <code>head_dim = 128</code>, and <code>FP16</code> KV cache (2 bytes). Each token consumes
+        <code>2 &times; 28 &times; 8 &times; 128 &times; 2 = 114,688 bytes</code> (~112 KiB). At 1,024 tokens that is
+        only 112 MiB. At 8,192 tokens it swells to <strong>896 MiB</strong>—enough to push a 2.5 GB app over Android's
+        LMK edge only on long conversations. Capping context or quantizing the KV cache to INT8 cuts that spike in half
+        immediately.
+      </p>
+      <p>
+        <strong>The silent NPU fallback trap:</strong> on Qualcomm Hexagon QNN or
+        <a class="glossary-ref" href="../reference/glossary.html#aicore-litert">LiteRT</a> NPU delegates, high NPU
+        operator coverage can still produce terrible speed. Suppose 92% of ops run on the NPU, but one unsupported
+        normalization op inside every transformer layer falls back to the CPU. Across 28 layers, the runtime copies
+        activation tensors from NPU memory to CPU RAM and back <strong>56 times per token</strong>. That partition
+        ping-pong often runs slower than executing the entire graph on CPU XNNPACK. Always audit both NPU percentage
+        <em>and</em> partition transition count.
+      </p>
+    </section>
+
+    <section class="prose-col">
+      <h2>3. Annotated Code: Estimating Whether a Phone Can Hold the Model</h2>
+      <p>
+        Run a quick working-set check before converting or shipping a new model configuration. Include weights,
+        maximum KV cache at your configured context limit, and 250–400 MB of runtime/UI overhead (activations, scratch
+        buffers, and your Android app itself).
+      </p>
+      <div class="code-example">
+        <div class="code-example-header">
+          <div class="code-example-title"><span class="lang-pill">Python</span><span>Weights + KV Cache + Runtime Overhead</span></div>
+          <button type="button" class="copy-btn">Copy</button>
+        </div>
+        <pre><code>def estimate_ram_mb(
+    params_b: float,
+    bits: float,
+    layers: int,
+    kv_heads: int,
+    head_dim: int,
+    ctx_tokens: int,
+    kv_bytes: int = 2,
+    overhead_mb: int = 350,
+) -&gt; float:
+    weights_mb = (params_b * 1e9 * (bits / 8)) / (1024 ** 2)
+    kv_mb = (2 * layers * kv_heads * head_dim * ctx_tokens * kv_bytes) / (1024 ** 2)
+    return round(weights_mb + kv_mb + overhead_mb, 1)
+
+# 3B INT4 (~4.5 bits incl. scales) at 4096 ctx (28 layers, 8 kv heads, 128 dim, FP16 KV)
+print(estimate_ram_mb(3.0, 4.5, 28, 8, 128, 4096))  # 2407.3 MiB peak working set</code></pre>
+      </div>
+    </section>
+
+    <section class="wide-block" id="practice">
+      <h2>4. Code Practice</h2>
+      <div class="code-lab" data-lab-id="lab-56a"></div>
+      <div class="code-lab" data-lab-id="lab-56b"></div>
+    </section>
+
+    <section class="prose-col" id="quizzes">
+      <h2>5. Check Yourself</h2>
+      <div class="quiz-suite" data-quiz-id="quiz-0056"></div>
+    </section>
+
+    <footer class="lesson-footer prose-col">
+      <h2>6. Primary Reading &amp; Next Steps</h2>
+      <div class="callout">
+        <div class="callout-title">Recommended Primary Source</div>
+        <p>
+          Read <a href="https://pytorch.org/executorch/stable/backends-qualcomm.html" target="_blank" rel="noopener"><strong>ExecuTorch: Qualcomm AI Engine Direct (QNN)</strong></a>
+          and <a href="https://github.com/google-ai-edge/LiteRT" target="_blank" rel="noopener"><strong>LiteRT NPU Acceleration Docs</strong></a>.
+        </p>
+      </div>
+      <div class="teacher-prompt-box">
+        <h3>Ask Your AI Teacher</h3>
+        <p>
+          Share your target model's parameter count, layer/head counts, and phone RAM budget, and ask me what context length and quantization fit safely.
+        </p>
+      </div>
+      <div class="nav-footer-links">
+        <a href="./0055-litert-lm-executorch-ort-llamacpp.html">&larr; Edge Runtimes: LiteRT-LM, ExecuTorch, ORT &amp; llama.cpp</a>
+        <a href="../master-plan.html">Master Plan</a>
+        <a href="./0057-device-profiling-thermal-throttling-benchmarks.html">Next: Device Profiling, Thermal Throttling &amp; Benchmarks &rarr;</a>
+      </div>
+    </footer>
+  </main>
+
+  <script src="../assets/practice-map.js"></script>
+  <script src="../assets/course-shell.js"></script>
+  <script src="../assets/code-lab.js"></script>
+  <script src="../assets/quiz-engine.js"></script>
+  <script>
+    (function () {
+      const LESSON_ID = "0056";
+      window.FDECourseProgress?.registerLessonTargets(LESSON_ID, 2, 4);
+
+      window.FDECodeLabs.register("lab-56a", {
+        lessonId: LESSON_ID,
+        title: "Lab 56A: Weights + KV-Cache Memory Gate",
+        language: "JavaScript",
+        filename: "checkModelMemory.js",
+        exportNames: ["checkModelMemory"],
+        briefHtml: `
+          <p>Implement <code>checkModelMemory({ paramsB, bitsPerWeight, layers, kvHeads, headDim, ctxTokens, kvBytes, overheadMb, appBudgetMb })</code>.</p>
+          <ul>
+            <li><code>weightsMb = (paramsB * 1e9 * (bitsPerWeight / 8)) / (1024 * 1024)</code></li>
+            <li><code>kvMb = (2 * layers * kvHeads * headDim * ctxTokens * kvBytes) / (1024 * 1024)</code></li>
+            <li><code>totalMb = Number((weightsMb + kvMb + overheadMb).toFixed(1))</code></li>
+            <li>Return <code>{ totalMb, fits: totalMb &lt;= appBudgetMb, headroomMb: Number((appBudgetMb - totalMb).toFixed(1)) }</code>.</li>
+          </ul>`,
+        starterCode: `function checkModelMemory(cfg) {
+  return { totalMb: 0, fits: false, headroomMb: 0 };
+}`,
+        solutionCode: `function checkModelMemory({ paramsB, bitsPerWeight, layers, kvHeads, headDim, ctxTokens, kvBytes, overheadMb, appBudgetMb }) {
+  const weightsMb = (paramsB * 1e9 * (bitsPerWeight / 8)) / (1024 * 1024);
+  const kvMb = (2 * layers * kvHeads * headDim * ctxTokens * kvBytes) / (1024 * 1024);
+  const totalMb = Number((weightsMb + kvMb + overheadMb).toFixed(1));
+  return { totalMb, fits: totalMb <= appBudgetMb, headroomMb: Number((appBudgetMb - totalMb).toFixed(1)) };
+}`,
+        hints: [
+          "Convert raw bytes to MiB by dividing by 1024 * 1024.",
+          "Remember the factor of 2 in kvMb because attention stores both Key and Value tensors for every layer and token.",
+          "Round totalMb first with Number(...toFixed(1)), then compute fits and headroomMb from that rounded totalMb."
+        ],
+        solutionExplanationHtml: "<strong>Why this works:</strong> Separating weights, KV cache, and fixed runtime overhead makes it obvious whether an OOM comes from model size or context length—and lets you verify headroom before touching a physical device.",
+        tests: [
+          {
+            name: "Accepts INT4 1B model inside 1.5 GB app budget",
+            run(api, assert) {
+              const r = api.checkModelMemory({ paramsB: 1, bitsPerWeight: 4, layers: 16, kvHeads: 4, headDim: 64, ctxTokens: 2048, kvBytes: 2, overheadMb: 250, appBudgetMb: 1500 });
+              assert.equal(r.fits, true);
+              assert.equal(r.totalMb, 758.8);
+              assert.equal(r.headroomMb, 741.2);
+            }
+          },
+          {
+            name: "Rejects FP16 3B model exceeding phone app budget",
+            run(api, assert) {
+              const r = api.checkModelMemory({ paramsB: 3, bitsPerWeight: 16, layers: 28, kvHeads: 8, headDim: 128, ctxTokens: 4096, kvBytes: 2, overheadMb: 350, appBudgetMb: 3000 });
+              assert.equal(r.fits, false);
+              assert.ok(r.headroomMb < 0);
+            }
+          },
+          {
+            name: "Shows context reduction and INT8 KV quantization slash RAM",
+            run(api, assert) {
+              const longFp16 = api.checkModelMemory({ paramsB: 1, bitsPerWeight: 4, layers: 28, kvHeads: 8, headDim: 128, ctxTokens: 8192, kvBytes: 2, overheadMb: 200, appBudgetMb: 4000 });
+              const shortFp16 = api.checkModelMemory({ paramsB: 1, bitsPerWeight: 4, layers: 28, kvHeads: 8, headDim: 128, ctxTokens: 2048, kvBytes: 2, overheadMb: 200, appBudgetMb: 4000 });
+              const longInt8 = api.checkModelMemory({ paramsB: 1, bitsPerWeight: 4, layers: 28, kvHeads: 8, headDim: 128, ctxTokens: 8192, kvBytes: 1, overheadMb: 200, appBudgetMb: 4000 });
+              assert.equal(Number((longFp16.totalMb - shortFp16.totalMb).toFixed(1)), 672);
+              assert.equal(Number((longFp16.totalMb - longInt8.totalMb).toFixed(1)), 448);
+            }
+          },
+          {
+            name: "Accepts exact budget match with zero headroom",
+            run(api, assert) {
+              const probe = api.checkModelMemory({ paramsB: 3, bitsPerWeight: 4.5, layers: 28, kvHeads: 8, headDim: 128, ctxTokens: 4096, kvBytes: 2, overheadMb: 350, appBudgetMb: 2407.3 });
+              assert.equal(probe.totalMb, 2407.3);
+              assert.equal(probe.fits, true);
+              assert.equal(probe.headroomMb, 0);
+            }
+          }
+        ]
+      });
+
+      window.FDECodeLabs.register("lab-56b", {
+        lessonId: LESSON_ID,
+        title: "Lab 56B: NPU Partition & CPU Fallback Auditor",
+        language: "JavaScript",
+        filename: "auditNpuOps.js",
+        exportNames: ["auditNpuOps"],
+        briefHtml: `
+          <p>Implement <code>auditNpuOps(ops, minNpuPercent)</code> where each op is <code>{ name, backend, ms }</code> (<code>backend</code> is <code>"npu"</code> or <code>"cpu"</code>).</p>
+          <ul>
+            <li>Count <code>npuPercent = ops.length === 0 ? 0 : Number(((npuOps / ops.length) * 100).toFixed(1))</code>.</li>
+            <li>Count <code>transitions</code>: how many times adjacent ops switch between <code>"npu"</code> and <code>"cpu"</code>.</li>
+            <li>Collect unique CPU op names into <code>fallbackOps</code>, sorted alphabetically.</li>
+            <li>Return <code>{ npuPercent, transitions, fallbackOps, healthy: npuPercent &gt;= minNpuPercent &amp;&amp; transitions &lt;= 2 }</code> (an empty trace is never healthy).</li>
+          </ul>`,
+        starterCode: `function auditNpuOps(ops, minNpuPercent) {
+  return { npuPercent: 0, transitions: 0, fallbackOps: [], healthy: false };
+}`,
+        solutionCode: `function auditNpuOps(ops, minNpuPercent) {
+  if (ops.length === 0) {
+    return { npuPercent: 0, transitions: 0, fallbackOps: [], healthy: false };
+  }
+  const npuOps = ops.filter((o) => o.backend === "npu").length;
+  const npuPercent = Number(((npuOps / ops.length) * 100).toFixed(1));
+  let transitions = 0;
+  for (let i = 1; i < ops.length; i++) {
+    if (ops[i].backend !== ops[i - 1].backend) transitions++;
+  }
+  const fallbackOps = [...new Set(ops.filter((o) => o.backend === "cpu").map((o) => o.name))].sort();
+  return { npuPercent, transitions, fallbackOps, healthy: npuPercent >= minNpuPercent && transitions <= 2 };
+}`,
+        hints: [
+          "Handle ops.length === 0 early so you never divide by zero or return healthy: true when minNpuPercent is 0.",
+          "Loop from i = 1 to ops.length - 1 and increment transitions whenever ops[i].backend !== ops[i - 1].backend.",
+          "Collect unique CPU op names with [...new Set(...)].sort() so repeated unsupported ops appear once in alphabetical order."
+        ],
+        solutionExplanationHtml: "<strong>Why this works:</strong> Checking both <code>npuPercent</code> and <code>transitions &lt;= 2</code> catches the common QNN/LiteRT bug where a graph hits high NPU share on paper but pays massive tensor-copy overhead from mid-graph CPU bounces.",
+        tests: [
+          {
+            name: "Passes cleanly partitioned graph with 0 transitions",
+            run(api, assert) {
+              assert.deepEqual(
+                api.auditNpuOps([
+                  { name: "matmul", backend: "npu", ms: 2 },
+                  { name: "softmax", backend: "npu", ms: 1 },
+                  { name: "matmul", backend: "npu", ms: 2 }
+                ], 90),
+                { npuPercent: 100, transitions: 0, fallbackOps: [], healthy: true }
+              );
+            }
+          },
+          {
+            name: "Allows edge-only CPU pre/post ops up to 2 transitions when NPU share suffices",
+            run(api, assert) {
+              assert.deepEqual(
+                api.auditNpuOps([
+                  { name: "tokenize_pad", backend: "cpu", ms: 1 },
+                  { name: "block_0", backend: "npu", ms: 2 },
+                  { name: "block_1", backend: "npu", ms: 2 },
+                  { name: "block_2", backend: "npu", ms: 2 },
+                  { name: "argmax", backend: "cpu", ms: 1 }
+                ], 60),
+                { npuPercent: 60, transitions: 2, fallbackOps: ["argmax", "tokenize_pad"], healthy: true }
+              );
+            }
+          },
+          {
+            name: "Flags ping-ponging NPU/CPU fallback despite meeting minNpuPercent",
+            run(api, assert) {
+              assert.deepEqual(
+                api.auditNpuOps([
+                  { name: "a", backend: "npu", ms: 1 },
+                  { name: "custom_norm", backend: "cpu", ms: 4 },
+                  { name: "b", backend: "npu", ms: 1 },
+                  { name: "custom_norm", backend: "cpu", ms: 4 },
+                  { name: "c", backend: "npu", ms: 1 }
+                ], 60),
+                { npuPercent: 60, transitions: 4, fallbackOps: ["custom_norm"], healthy: false }
+              );
+            }
+          },
+          {
+            name: "Marks empty op trace unhealthy even when minNpuPercent is 0",
+            run(api, assert) {
+              assert.deepEqual(api.auditNpuOps([], 80), { npuPercent: 0, transitions: 0, fallbackOps: [], healthy: false });
+              assert.deepEqual(api.auditNpuOps([], 0), { npuPercent: 0, transitions: 0, fallbackOps: [], healthy: false });
+            }
+          }
+        ]
+      });
+
+      window.FDEQuizzes.register("quiz-0056", {
+        lessonId: LESSON_ID,
+        items: [
+          {
+            id: "q1",
+            tag: "Decode Bottleneck",
+            prompt: "Why does moving from FP16 to INT4 weights speed up token-by-token generation (`decode`) dramatically on a smartphone, even when raw compute TOPS stay the same?",
+            options: [
+              "INT4 quantization removes half the transformer layers during token generation",
+              "INT4 weights bypass the KV cache by recomputing attention weights",
+              "INT4 lets mobile CPUs skip memory reads using instruction caching",
+              "Decode is bandwidth-bound, so streaming fewer weight bytes speeds tokens"
+            ],
+            correctIndex: 3,
+            summary: "Decode streams the full weight tensor from DRAM per token, so cutting byte size lifts the bandwidth ceiling directly.",
+            optionFeedback: [
+              "Quantization reduces bits per weight; it keeps all transformer layers intact.",
+              "The KV cache is still used during decode; quantizing weights does not remove it.",
+              "Instruction caches hold code, not gigabytes of model weights.",
+              "Right. Cutting weights from 2 bytes to ~0.55 bytes moves nearly 4x less data from DRAM on every generated token."
+            ]
+          },
+          {
+            id: "q2",
+            tag: "NPU Fallbacks",
+            prompt: "Your Qualcomm Hexagon NPU profiler shows 92% of operators running on NPU, yet end-to-end latency is slower than running the whole model on CPU XNNPACK. What is the most likely cause?",
+            options: [
+              "XNNPACK automatically locks CPU frequencies higher whenever NPU delegation activates",
+              "Mid-graph CPU fallbacks force repeated tensor copies across memory domains",
+              "Quantized INT4 weights always decompress to FP32 inside NPU registers",
+              "Android restricts NPU background workers to a single efficiency core"
+            ],
+            correctIndex: 1,
+            summary: "Graph ping-pong copies between NPU and CPU kill real-world latency even when NPU op percentage looks high.",
+            optionFeedback: [
+              "XNNPACK does not raise CPU clock locks because an NPU delegate is present.",
+              "Right. Replacing or fusing the unsupported middle ops eliminates repeated NPU-to-CPU synchronization and tensor copies.",
+              "Modern mobile NPUs execute quantized integer math natively without expanding every weight to FP32.",
+              "NPU execution runs on the dedicated accelerator DSP/NPU, not on a single CPU efficiency core."
+            ]
+          },
+          {
+            id: "q3",
+            tag: "KV-Cache Sizing",
+            prompt: "Your 3B INT4 model loads fine (~1.8 GB weights) and answers short questions cleanly, but the app crashes with OOM during 8,192-token chats. What fixes the root cause directly?",
+            options: [
+              "Cap the context window or quantize the KV cache precision",
+              "Move the model weights from `mmap` storage into JVM heap",
+              "Switch from per-channel INT4 weights to per-tensor INT4 weight scales",
+              "Increase `limitedParallelism` from one thread to four concurrent inference workers"
+            ],
+            correctIndex: 0,
+            summary: "KV cache grows linearly with context tokens and is what pushes long chats over the RAM cliff.",
+            optionFeedback: [
+              "Right. Shrinking max context from 8,192 to 2,048 cuts KV RAM by 4x, and INT8 KV cache cuts it by another 2x.",
+              "Copying weights into the JVM heap worsens memory usage and violates Android's smaller JVM heap cap.",
+              "Per-tensor scaling barely changes total bytes and hurts model accuracy on outlier channels.",
+              "Adding concurrent workers multiplies active KV caches and makes OOM crashes happen sooner."
+            ]
+          },
+          {
+            id: "q4",
+            tag: "PTQ vs QAT",
+            prompt: "After compressing your model to INT4 with basic per-tensor PTQ, JSON tool-calling accuracy drops from 91% to 68%. What is the right engineering step next?",
+            options: [
+              "Lower sampling temperature to zero so quantization noise disappears completely",
+              "Switch from greedy decoding to speculative decoding for higher accuracy",
+              "Try per-channel calibration, mixed precision sensitive layers, or QAT evals",
+              "Double the KV cache size so rounding errors average out"
+            ],
+            correctIndex: 2,
+            summary: "Treat quantization as an accuracy-vs-footprint trade-off verified on your task eval set.",
+            optionFeedback: [
+              "Temperature zero makes decoding deterministic, but it cannot recover precision lost in quantized weights.",
+              "Speculative decoding speeds up generation while matching the target model's output distribution; it does not fix accuracy loss.",
+              "Right. Per-channel/group scales, keeping sensitive layers at INT8, or QAT typically recovers structured-output accuracy.",
+              "KV cache size stores more context tokens; it does not average out weight rounding errors."
+            ]
+          }
+        ]
+      });
+    })();
+  </script>
+</body>
+</html>

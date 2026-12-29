@@ -45,6 +45,13 @@ int main(void) {
     }
     assert(fabsf(speed - setpoint) < 2.5f);
 
+    /* Stalled shaft for 3 s: the integral must stay clamped (anti-windup) */
+    PidState stalled = { .kp = 2.0f, .ki = 10.0f, .kd = 0.05f, .integral = 0.0f, .prev_err = 0.0f, .out_max = 100.0f };
+    for (int step = 0; step < 300; ++step) {
+        (void)pid_step(&stalled, setpoint, 0.0f, dt, false);
+    }
+    assert(stalled.integral <= stalled.out_max);
+
     /* Simulate INA226 ALERT overcurrent trip -> immediate 0 output & integrator reset */
     float fault_drive = pid_step(&pid, setpoint, speed, dt, true);
     assert(fault_drive == 0.0f && pid.integral == 0.0f);

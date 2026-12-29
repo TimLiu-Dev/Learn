@@ -28,3 +28,16 @@ func TestBatchIngestorDedupAndFlush(t *testing.T) {
 		t.Fatalf("unexpected decoded speeds: %+v", total)
 	}
 }
+
+func TestDedupSurvivesSeqWraparound(t *testing.T) {
+	const frames = 600 // more than two full cycles of the 8-bit sequence number
+	ch := make(chan []byte, frames)
+	for i := 0; i < frames; i++ {
+		ch <- []byte{0xAA, 0x55, byte(i), 1, 0x25, 0x1C, 0x0B, 0xB8, 4, 38, 0, 0, 0, 0, 0, 0}
+	}
+	close(ch)
+
+	if count := RunBatchIngestor(context.Background(), ch, 64, func([]Sample) {}); count != frames {
+		t.Fatalf("expected %d samples across wraparound, got %d", frames, count)
+	}
+}

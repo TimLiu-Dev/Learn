@@ -1,10 +1,11 @@
 import java.util.*;
 
 /**
- * LedgerFlow Capstone Core — Java primary implementation (zero external dependencies).
- * Wrap this domain core inside Spring Boot @RestController + @Transactional Postgres + Outbox.
+ * LedgerFlow Capstone Core — Tenant-isolated Java primary implementation (zero external deps).
+ * Accounts and idempotency keys are strictly scoped by (tenantId, accountId) to prevent IDOR leaks.
  */
 public class LedgerCore {
+    public record AccountKey(String tenantId, String accountId) {}
     public record TransferCommand(String tenantId, String idempotencyKey, String fromAccount, String toAccount, long amountCents) {}
     public record TransferResult(boolean ok, boolean replayed, String reason, long amountCents) {}
     public record LedgerEntry(String entryId, String tenantId, String accountId, long deltaCents, String txKey) {}
@@ -12,18 +13,31 @@ public class LedgerCore {
 
     private record StoredTx(TransferCommand cmd, TransferResult result) {}
 
-    private final Map<String, Long> balances = new HashMap<>();
+    private final Map<AccountKey, Long> balances = new HashMap<>();
     private final Map<String, Map<String, StoredTx>> idempotencyStore = new HashMap<>();
     private final List<LedgerEntry> entries = new ArrayList<>();
     private final List<OutboxEvent> outbox = new ArrayList<>();
 
-    public synchronized void seedAccount(String accountId, long initialCents) {
-        if (initialCents < 0) throw new IllegalArgumentException("Negative seed balance");
-        balances.put(accountId, initialCents);
+    public synchronized void seedAccount(String tenantId, String accountId, long initialCents) {
+        if (isBlank(tenantId) || isBlank(accountId) || initialCents < 0) {
+            throw new IllegalArgumentException("Invalid tenant, account, or negative seed balance");
+        }
+        balances.put(new AccountKey(tenantId, accountId), initialCents);
     }
 
-    public synchronized long balanceOf(String accountId) {
-        return balances.getOrDefault(accountId, 0L);
+    public synchronized long balanceOf(String tenantId, String accountId) {
+        AccountKey key = new AccountKey(tenantId, accountId);
+        if (!balances.containsKey(key)) {
+            throw new NoSuchElementException("Account not found in tenant scope: " + accountId);
+        }
+        return balances.get(key);
+    }
+
+    public synchronized long totalTenantBalance(String tenantId) {
+        return balances.entrySet().stream()
+                .filter(e -> e.getKey().tenantId().equals(tenantId))
+                .mapToLong(Map.Entry::getValue)
+                .sum();
     }
 
     public synchronized long totalBalance() {
@@ -45,6 +59,12 @@ public class LedgerCore {
             throw new IllegalArgumentException("Invalid transfer command");
         }
 
+        AccountKey fromKey = new AccountKey(cmd.tenantId(), cmd.fromAccount());
+        AccountKey toKey = new AccountKey(cmd.tenantId(), cmd.toAccount());
+        if (!balances.containsKey(fromKey) || !balances.containsKey(toKey)) {
+            throw new NoSuchElementException("Cross-tenant or unknown account blocked for tenant " + cmd.tenantId());
+        }
+
         Map<String, StoredTx> tenantMap = idempotencyStore.computeIfAbsent(cmd.tenantId(), k -> new HashMap<>());
         if (tenantMap.containsKey(cmd.idempotencyKey())) {
             StoredTx prev = tenantMap.get(cmd.idempotencyKey());
@@ -54,17 +74,15 @@ public class LedgerCore {
             return new TransferResult(prev.result().ok(), true, prev.result().reason(), prev.result().amountCents());
         }
 
-        long fromBal = balanceOf(cmd.fromAccount());
+        long fromBal = balances.get(fromKey);
         TransferResult res;
         if (fromBal < cmd.amountCents()) {
             res = new TransferResult(false, false, "insufficient", cmd.amountCents());
         } else {
-            balances.put(cmd.fromAccount(), fromBal - cmd.amountCents());
-            balances.put(cmd.toAccount(), balanceOf(cmd.toAccount()) + cmd.amountCents());
-            // Immutable double-entry records: debit (-amount) + credit (+amount) ALWAYS sum to 0!
+            balances.put(fromKey, fromBal - cmd.amountCents());
+            balances.put(toKey, balances.get(toKey) + cmd.amountCents());
             entries.add(new LedgerEntry(UUID.randomUUID().toString(), cmd.tenantId(), cmd.fromAccount(), -cmd.amountCents(), cmd.idempotencyKey()));
             entries.add(new LedgerEntry(UUID.randomUUID().toString(), cmd.tenantId(), cmd.toAccount(), cmd.amountCents(), cmd.idempotencyKey()));
-            // Transactional outbox record written in same atomic boundary!
             outbox.add(new OutboxEvent(UUID.randomUUID().toString(), cmd.tenantId(), "transfer.completed", cmd.idempotencyKey(), cmd.amountCents()));
             res = new TransferResult(true, false, "ok", cmd.amountCents());
         }

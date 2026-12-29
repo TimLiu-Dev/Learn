@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 0008d: I2C IMU, Ring Buffer, MicroSD &amp; Unity Tests | Systems &amp; Embedded</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600;700&family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/quiz.js"></script>
+  <script src="../assets/calc.js"></script>
+</head>
+<body>
+
+  <header class="course-nav">
+    <div class="nav-left">
+      <a href="../index.html" class="nav-btn">&larr; Master Plan</a>
+      <a href="0008c-gpio-uart-spi-dma-oled-from-registers.html" class="nav-btn">&larr; Lesson 0008c</a>
+      <a href="../reference/0008-hardware-bringup-buses-cheat-sheet.html" class="nav-btn">📄 Ref #8</a>
+      <div class="nav-breadcrumb">Phase 1 &bull; <span>Lesson 0008d</span></div>
+    </div><div class="nav-status-pills">
+      <div id="status-read" class="status-pill"><span>📖 Theory Read</span></div>
+      <div id="status-practice" class="status-pill"><span>⚡ Practice Passed</span></div>
+      <div id="status-quiz" class="status-pill"><span>🎯 Quizzes Passed</span></div>
+    </div>
+  </header>
+
+  <main class="container">
+    <header class="lesson-header">
+      <span class="track-badge">Part A &bull; Phase 1: Bare-Metal C (STM32F411) &bull; Lesson 0008d</span>
+      <h1>Finishing the Flight Recorder: I2C Interrupts, Ring Buffer, MicroSD and Unity</h1>
+      <p class="lesson-lead">
+        A flight recorder must never lose data because something else was slow. You will connect a sensor interrupt to a ring buffer, plan the MicroSD logger, and test the logic on your Mac with a real unit-test framework.
+      </p>
+
+      <div class="callout callout-bridge">
+        <div class="callout-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+          Mental Model Shift: Channel(capacity = 64), Built by Hand
+        </div>
+        <p style="margin-bottom:0; font-size:0.95rem;">
+          In Kotlin you would put a buffered <code>Channel</code> between a fast producer and a slow consumer. The ring buffer is that channel: the sensor side writes, the SD side reads, and neither ever waits for the other.
+        </p>
+      </div>
+    </header>
+
+    <section>
+      <h2>1. Keep the interrupt tiny</h2>
+      <p>The IMU raises <code>INT1</code> when a sample is ready. Reading it over I2C takes several hundred microseconds, too long for a normal interrupt. So <code>EXTI1</code> only sets a flag and requests <strong>PendSV</strong>, an interrupt that software can start.</p>
+      <p><strong>Why not read the sensor in the main loop?</strong> The main loop also writes to the SD card. While a slow card blocks it, nobody would read the sensor, and samples would be lost without a trace. PendSV has the lowest priority: it interrupts the main loop, but every other interrupt can still interrupt PendSV.</p>
+      <div class="code-window">
+        <div class="code-header">
+          <span>drivers/imu.c</span>
+          <div class="window-dots"><span class="dot dot-red"></span><span class="dot dot-yellow"></span><span class="dot dot-green"></span></div>
+        </div>
+        <pre><code>void EXTI1_IRQHandler(void) {
+    EXTI-&gt;PR = 1U &lt;&lt; 1;             /* writing 1 clears it. Forget this and it fires forever */
+    data_ready = true;
+    pendsv_request();
+}
+
+void PendSV_Handler(void) { imu_service(&amp;ring, ms); }   /* in main.c, lowest priority */
+
+void imu_service(Ring *r, uint32_t now_ms) {
+    if (!data_ready) return;
+    data_ready = false;             /* clear BEFORE reading, or you may lose an event */
+    uint8_t raw[12];
+    ImuSample s;
+    if (!read_regs(0x22U, raw, sizeof raw)) {
+        data_ready = true;          /* failed: retry, or INT1 stays high and never fires again */
+        return;
+    }
+    imu_decode(raw, &amp;s);
+    s.t_ms = now_ms;
+    (void)ring_push(r, &amp;s);
+}</code></pre>
+      </div>
+      <p>An I2C register read has five parts: START, address + write, register number, <strong>repeated START</strong>, address + read. Then the chip acknowledges every byte except the last. Study <code>read_regs()</code> next to section 18.3.3 of the reference manual, because the order at the end matters. Every wait has a limit, so a loose wire returns an error instead of freezing the board.</p>
+      <h2>2. Why the ring buffer needs no lock</h2>
+      <ul>
+        <li>Only the producer writes <code>head</code>. Only the consumer writes <code>tail</code>.</li>
+        <li>The data goes in <strong>before</strong> <code>head</code> moves. A compiler barrier stops the optimiser from swapping the two.</li>
+        <li>When it is full, drop the new sample and <strong>count the loss</strong>. Hidden data loss is the worst kind.</li>
+      </ul>
+      <h2>3. Your part: MicroSD with FatFs</h2>
+      <p><a href="http://elm-chan.org/fsw/ff/">FatFs</a> handles files and folders. You supply six small functions in <code>diskio.c</code>, and the main ones read and write 512-byte blocks. Start the card like this:</p>
+      <ol>
+        <li>SPI at <strong>100 to 400 kHz</strong>, <code>CS</code> high, and send at least 74 clock pulses.</li>
+        <li><code>CMD0</code> puts the card in SPI mode. Send it with the checksum byte <code>0x95</code>, and expect the reply <code>0x01</code>.</li>
+        <li><code>CMD8</code> with <code>0x1AA</code> and the checksum byte <code>0x87</code> checks for a modern card.</li>
+        <li>Repeat <code>CMD55</code> + <code>ACMD41</code> with the argument <code>0x40000000</code> until the reply is <code>0x00</code>. Without that bit, a modern card never gets ready. It can take a second, so give up after two.</li>
+        <li><code>CMD58</code> tells you if the card addresses <strong>blocks</strong> (SDHC) or <strong>bytes</strong> (older cards). For an older card, also send <code>CMD16</code> with 512.</li>
+        <li>Now raise the SPI speed.</li>
+      </ol>
+      <p>A card may pause for 100 ms or more while it tidies its flash. That is exactly what the ring buffer is for. Call <code>f_sync()</code> about once a second, so that pulling the plug costs you one second of data and not the whole file.</p>
+      <h2>4. Unit tests with Unity</h2>
+      <p>Put logic that touches no registers in its own file, then test it on the Mac. <a href="https://github.com/ThrowTheSwitch/Unity">Unity</a> is two headers and one <code>.c</code> file that you copy into your project.</p>
+      <div class="code-window">
+        <div class="code-header">
+          <span>test_ring.c</span>
+          <div class="window-dots"><span class="dot dot-red"></span><span class="dot dot-yellow"></span><span class="dot dot-green"></span></div>
+        </div>
+        <pre><code>#include "unity.h"
+#include "drivers/ring.h"
+
+static Ring r;
+void setUp(void)    { r = (Ring){0}; }      /* runs before each test, like @Before */
+void tearDown(void) { }
+
+void test_full_buffer_counts_the_loss(void) {
+    ImuSample s = {0};
+    for (uint32_t i = 0; i &lt; RING_SLOTS; ++i) TEST_ASSERT_TRUE(ring_push(&amp;r, &amp;s));
+    TEST_ASSERT_FALSE(ring_push(&amp;r, &amp;s));
+    TEST_ASSERT_EQUAL_UINT32(1, r.dropped);
+}
+
+int main(void) {
+    UNITY_BEGIN();
+    RUN_TEST(test_full_buffer_counts_the_loss);
+    return UNITY_END();
+}</code></pre>
+      </div>
+      <div class="code-window">
+        <div class="code-header"><span>Terminal, with unity.c, unity.h and unity_internals.h copied into the lab folder</span></div>
+        <pre><code>clang -std=c11 -Wall -Wextra unity.c test_ring.c drivers/ring.c -o test_ring &amp;&amp; ./test_ring</code></pre>
+      </div>
+    </section>
+
+    <section class="practice-section" id="practice-lab">
+      <div class="practice-badge">Bench Math</div>
+      <h2 class="practice-title" style="margin:0 0 0.5rem; letter-spacing:0;">Practice: Will the Buffer Survive?</h2>
+      <p style="color:var(--text-muted); font-size:0.95rem; margin-bottom:1.5rem;">
+        The IMU produces 120 samples per second, and the ring has 64 slots. Your numbers are checked against the real answer within a tolerance.
+      </p>
+
+      <div class="workbench-editor-container">
+        <div class="editor-toolbar">
+          <div class="editor-tab">bench numbers</div>
+          <div class="toolbar-actions">
+            <button class="btn btn-hint" onclick="document.getElementById('hints-box').classList.toggle('show')">💡 Need a Hint?</button>
+            <button class="btn btn-primary" id="calc-check">▶ Check Numbers</button>
+          </div>
+        </div>
+        <div class="calc-list">
+          <div class="calc-row">
+            <label for="calc-1"><strong>Q1.</strong> How long can the SD card stall before samples are lost?</label>
+            <input id="calc-1" class="calc-input" inputmode="decimal" autocomplete="off" data-answer="533" data-tol="4" data-why="64 / 120 = 0.533 s."><span class="calc-unit">ms</span>
+          </div>
+          <div class="calc-row">
+            <label for="calc-2"><strong>Q2.</strong> One IMU read moves 15 bytes at 9 bits each. How long is that at 381 kHz?</label>
+            <input id="calc-2" class="calc-input" inputmode="decimal" autocomplete="off" data-answer="354" data-tol="6" data-why="135 bits / 381,000 per second = 354 µs."><span class="calc-unit">µs</span>
+          </div>
+          <div class="calc-row">
+            <label for="calc-3"><strong>Q3.</strong> An older byte-addressed card needs the byte address of block 100. What is it?</label>
+            <input id="calc-3" class="calc-input" inputmode="decimal" autocomplete="off" data-answer="51200" data-tol="1" data-why="100 × 512 bytes. A block-addressed SDHC card would take 100."><span class="calc-unit"></span>
+          </div>
+        </div>
+        <div id="hints-box" class="hints-drawer">
+          <div class="hint-step"><strong>Hint 1:</strong> Slots divided by samples per second.</div>
+          <div class="hint-step"><strong>Hint 2:</strong> Eight data bits plus one acknowledge bit.</div>
+          <div class="hint-step"><strong>Hint 3:</strong> A block is 512 bytes.</div>
+        </div>
+        <div class="console-panel">
+          <div class="console-header">
+            <span>Results</span>
+            <span id="test-summary">Not checked yet</span>
+          </div>
+          <div id="console-logs" class="console-logs" style="white-space:pre-wrap;">Fill in the numbers, then press Check Numbers.</div>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>On the Bench</h2>
+      <ol>
+        <li>Wire the IMU with the table from <a href="0008c-gpio-uart-spi-dma-oled-from-registers.html">Lesson 0008c</a>, including power, ground, <code>CS</code> and <code>SA0</code>. The log should say <code>imu ok</code>, and the trace should move when you tilt the board.</li>
+        <li>Unplug <code>SDA</code> while it runs. The board must keep blinking. If it freezes, find the wait without a limit. Plug it back in: the trace should return. If it does not, switch the power off and on, because the sensor itself can hold the bus.</li>
+        <li>Add the EC11 (<code>TIM2</code>), the BME280 (tested maths in Lab 10) and then the MicroSD.<br>The BME280 shares SPI1 with the OLED: wait until <code>oled_busy()</code> is false, then read <code>SPI1-&gt;DR</code> and <code>SPI1-&gt;SR</code> once to throw away an old byte.<br>Put <code>ff.c</code> and <code>diskio.c</code> into <code>drivers/</code>, because the Makefile only compiles that folder. A MicroSD module with its own voltage regulator needs the board's <code>5V</code> pin, which only works with USB-C power.</li>
+        <li>Simulate a slow card: add a 300 ms delay to the <strong>main loop</strong>, once per second, and confirm <code>dropped</code> stays at 0. Then try 800 ms and watch it count.</li>
+        <li>Convert <code>test_host.c</code> to Unity and run it in GitHub Actions on every push. See <a href="0028d-embedded-devops-docker-ci-toolchains.html">Lesson 0028d</a>.</li>
+      </ol>
+    </section>
+
+    <section>
+      <h2>Knowledge Check</h2>
+
+      <div class="quiz-card" id="quiz-1">
+        <div class="quiz-number">Question 1 &bull; Stuck Interrupt</div>
+        <div class="quiz-question">
+          Your board prints one line, then never runs the main loop again after you enable <code>EXTI1</code>. What is the likely cause?
+        </div>
+        <div class="quiz-options">
+          <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(1, true, this)">
+            <div class="option-radio"></div>
+            <span>The handler never clears its pending bit, so it repeats</span>
+          </div>
+          <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(1, false, this)">
+            <div class="option-radio"></div>
+            <span>The ring buffer has filled up and is blocking everything</span>
+          </div>
+          <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(1, false, this)">
+            <div class="option-radio"></div>
+            <span>The sensor is sending samples more slowly than was expected</span>
+          </div>
+          <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(1, false, this)">
+            <div class="option-radio"></div>
+            <span>The compiler has removed the main loop as unused code</span>
+          </div>
+        </div>
+        <div class="quiz-explanation" id="quiz-1-exp">
+          <div class="why-correct"><strong>Why the right answer is right:</strong><br>
+            If <code>EXTI-&gt;PR</code> is not cleared, the interrupt fires again the moment it returns, and the main loop gets no time.
+          </div>
+          <div class="why-wrong">
+            <strong>Why the others fail:</strong><br>
+            This ring buffer never blocks. A slow sensor causes fewer interrupts, and a loop with side effects is not removed.
+          </div>
+        </div>
+      </div>
+
+      <div class="quiz-card" id="quiz-2">
+        <div class="quiz-number">Question 2 &bull; Buffer Order</div>
+        <div class="quiz-question">
+          Why must <code>ring_push</code> store the sample before it moves <code>head</code>?
+        </div>
+        <div class="quiz-options">
+          <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(2, false, this)">
+            <div class="option-radio"></div>
+            <span>Moving the index first would use up some additional memory</span>
+          </div>
+          <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(2, false, this)">
+            <div class="option-radio"></div>
+            <span>Storing the data first makes the interrupt finish much faster</span>
+          </div>
+          <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(2, true, this)">
+            <div class="option-radio"></div>
+            <span>The consumer could otherwise read a slot not yet written</span>
+          </div>
+          <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(2, false, this)">
+            <div class="option-radio"></div>
+            <span>The compiler refuses to build statements in the opposite order</span>
+          </div>
+        </div>
+        <div class="quiz-explanation" id="quiz-2-exp">
+          <div class="why-correct"><strong>Why the right answer is right:</strong><br>
+            The moment <code>head</code> moves, the slot belongs to the consumer. If the data is not there yet, it reads garbage.
+          </div>
+          <div class="why-wrong">
+            <strong>Why the others fail:</strong><br>
+            Memory use and speed are the same either way, and the compiler would happily accept the wrong order.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="callout callout-primary-source">
+        <div class="callout-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          Recommended Primary Source to Read
+        </div>
+        <p style="font-size:0.95rem; margin-bottom:0;">
+          <strong><a href="http://elm-chan.org/fsw/ff/doc/appnote.html">FatFs module application note</a></strong> and ELM-ChaN's <a href="http://elm-chan.org/docs/mmc/mmc_e.html">How to Use MMC/SDC</a>, the clearest description of SD over SPI.
+        </p>
+      </div>
+
+      <div class="callout callout-ask-agent">
+        <div class="callout-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          Ask Follow-Up Questions Anytime
+        </div>
+        <p style="font-size:0.95rem; margin-bottom:0;">
+          Milestone 1 is yours to finish, and I will review it. Share the repo when <code>dropped</code> stays at zero for ten minutes. The I2C code compiles and its missing-sensor path ran in an emulator, but it has not met a real IMU yet.
+        </p>
+      </div>
+    </section>
+
+    <footer class="lesson-footer-nav">
+      <a href="0008c-gpio-uart-spi-dma-oled-from-registers.html" class="nav-btn">&larr; Lesson 0008c</a>
+      <a href="0028d-embedded-devops-docker-ci-toolchains.html" style="color:var(--accent-cyan); font-weight:700; text-decoration:none;">
+        Lesson 0028d: Embedded DevOps — Docker Cross-Compiles &amp; CI &rarr;
+      </a>
+    </footer>
+  </main>
+
+  <script>
+    document.addEventListener('DOMContentLoaded', () => {
+      SystemsQuiz.init('lesson_0008d', 2);
+      SystemsCalc.init('lesson_0008d');
+    });
+  </script>
+</body>
+</html>

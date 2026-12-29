@@ -6,7 +6,7 @@ RUST_BIN="${DIR}/rust_validator"
 RUST_LIB="${DIR}/librust_gateway.rlib"
 rm -f "${RUST_BIN}" "${RUST_LIB}"
 
-rustc --edition 2021 --crate-type rlib --crate-name rust_gateway -D warnings "${DIR}/../03_rust_gateway/src/lib.rs" -o "${RUST_LIB}"
+rustc --edition 2024 --crate-type rlib --crate-name rust_gateway -D warnings "${DIR}/../03_rust_gateway/src/lib.rs" -o "${RUST_LIB}"
 
 cat > "${DIR}/rust_validator.rs" << 'EOF'
 use std::io::{self, Read};
@@ -26,7 +26,7 @@ fn main() {
 }
 EOF
 
-rustc --edition 2021 -D warnings --extern "rust_gateway=${RUST_LIB}" "${DIR}/rust_validator.rs" -o "${RUST_BIN}"
+rustc --edition 2024 -D warnings --extern "rust_gateway=${RUST_LIB}" "${DIR}/rust_validator.rs" -o "${RUST_BIN}"
 
 "${DIR}/mcu_sim" | "${RUST_BIN}" | (cd "${DIR}/../04_go_cloud_ingestor" && go run ../05_capstone_e2e/cloud_cli.go)
 rm -f "${RUST_BIN}" "${RUST_LIB}" "${DIR}/rust_validator.rs"

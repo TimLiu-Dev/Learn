@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Redis Caching &amp; Queues: SQS, RabbitMQ &amp; Kafka Basics</title>
+  <link rel="stylesheet" href="../assets/fde-course.css" />
+</head>
+<body>
+  <nav class="course-topbar" aria-label="Course navigation">
+    <div class="topbar-inner">
+      <a class="topbar-brand" href="../master-plan.html">
+        <span class="topbar-badge">Stage 1 · Step 17 of 32</span>
+        <span>Forward Deployed Engineer</span>
+      </a>
+      <div class="topbar-links">
+        <a href="../master-plan.html">Master Plan</a>
+        <a href="../reference/glossary.html">Glossary</a>
+        <a href="../reference/android-to-fde-bridge.html">Android Bridge</a>
+        <a href="../reference/fde-cli-and-debugging.html">CLI Cheat Sheet</a>
+      </div>
+      <div class="topbar-progress" data-lesson-progress="0046" title="Completed labs and quizzes in lesson 0046">
+        <span class="progress-dot"></span>
+        <span class="progress-label">Labs 0/2 · Quiz 0/4</span>
+      </div>
+    </div>
+  </nav>
+
+  <main class="page-shell">
+    <header class="doc-header">
+      <p class="doc-eyebrow">Stage 1 · Inside the customer's company · Lesson 0046</p>
+      <h1>Redis Caching &amp; Queues: SQS, RabbitMQ &amp; Kafka Basics</h1>
+      <p class="doc-subtitle">
+        When to put Redis in front of PostgreSQL, when to move slow work off the HTTP request into a queue,
+        and how SQS/RabbitMQ differ from Kafka when consumers crash or fall behind.
+      </p>
+      <div class="meta-strip">
+        <span class="meta-item"><strong>Estimated Time:</strong> 45 min, plus the exercise</span>
+        <span class="meta-item"><strong>Prerequisites:</strong> <a href="./0005-defensive-ingestion-webhooks-dlq.html">0005</a>, <a href="./0006-rate-limiters-backoff-saas-connectors.html">0006</a></span>
+        <span class="meta-item"><strong>Tangible Win:</strong> Build a Cache-Aside + Jitter TTL Handler &amp; Queue DLQ Router</span>
+      </div>
+    </header>
+
+    <section class="wide-block">
+      <div class="tufte-grid">
+        <div>
+          <h2 class="no-rule">1. Redis: Fast Shared Memory With Clear Rules</h2>
+          <p>
+            On Android, an in-memory <code>LruCache</code> sits inside one process and belongs to one user. On a backend
+            running 8 pods behind a load balancer, a local Python <code>dict</code> cache is fragmented across 8 separate
+            memories: updating a customer's config on pod 1 leaves pods 2&ndash;8 serving stale values, and a deploy wipes
+            every pod cold.
+          </p>
+          <p>
+            PostgreSQL remains your source of truth.
+            <a href="https://redis.io/docs/latest/develop/use/patterns/" target="_blank" rel="noopener"><strong>Redis</strong></a>
+            is a shared in-memory store for data you can afford to lose or recompute: hot read caches, cross-pod rate
+            limits, and short-lived session state. Three operational rules prevent the standard Redis outages:
+          </p>
+          <ul>
+            <li><strong><a class="glossary-ref" href="../reference/glossary.html#cache-queues">Cache-aside</a> with jittered TTLs.</strong> Check Redis first. On a miss, read PostgreSQL, write to Redis with an expiry time (<strong>TTL</strong>), and return. Never give 2,000 warmed keys the exact same 300-second TTL—if they all expire at second 300, 2,000 requests slam Postgres at once (a <em>cache stampede</em>). Add random jitter (for example <code>300 + random(0, 60)</code> seconds) so refreshes spread smoothly.</li>
+            <li><strong>Always prefix keys with the verified <a class="glossary-ref" href="../reference/glossary.html#tenant">tenant</a> ID.</strong> A bare key like <code>settings:billing</code> leaks Tenant A's settings to Tenant B. Use structured namespaces such as <code>tenant:{tenant_id}:settings:billing:v1</code>, where the version suffix lets you roll out a new payload shape cleanly.</li>
+            <li><strong>Treat distributed locks as best-effort optimization, not payment safety.</strong> Every Redis lock needs a TTL so a crashed worker does not hold it forever, and release must check a unique owner token. Even then, a long GC pause or network split can let a lock expire while a worker still thinks it owns it. Pair locks with database constraints and <a class="glossary-ref" href="../reference/glossary.html#idempotency">idempotency</a> keys.</li>
+          </ul>
+        </div>
+        <aside class="margin-note">
+          <strong>Keep it simple first:</strong><br />
+          For 10 jobs/second, a PostgreSQL table using <code>FOR UPDATE SKIP LOCKED</code> avoids operating a second
+          distributed service. Add Redis or SQS when measurements show Postgres cannot keep up.
+        </aside>
+      </div>
+    </section>
+
+    <section class="wide-block">
+      <div class="tufte-grid">
+        <div>
+          <h2>2. Message Queues: Decoupling Slow or Spiky Work</h2>
+          <p>
+            Parsing a 50-page scanned PDF or syncing 5,000 ERP rows does not belong inside a synchronous HTTP webhook
+            handler. Most webhook senders time out after 5&ndash;10 seconds and retry, creating duplicate runs while your
+            API pods saturate. Instead, validate the signature, persist the job or enqueue the message, return
+            <code>202 Accepted</code> in under 50 ms, and let background workers process it at a controlled rate.
+          </p>
+          <p>
+            Two queue families dominate production deployments, and picking the wrong one creates weeks of avoidable ops
+            work:
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Family</th><th>How messages work</th><th>Failure &amp; replay behavior</th><th>Best fit</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Work queues</strong><br />(SQS, RabbitMQ)</td><td>A worker leases a message for a <a href="https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html" target="_blank" rel="noopener"><strong>visibility timeout</strong></a>. Once acknowledged, the message is deleted.</td><td>If the worker crashes or runs past the visibility timeout, another worker receives it. After <code>maxReceiveCount</code> failures, it moves to a <a class="glossary-ref" href="../reference/glossary.html#dlq">DLQ</a>.</td><td>Background jobs, webhook ingestion, PDF parsing, retries with backoff.</td></tr>
+                <tr><td><strong>Event logs</strong><br />(Kafka, Redpanda)</td><td>Ordered, durable append-only log split into partitions. Messages stay retained for days or weeks even after reading.</td><td>Each <a href="https://kafka.apache.org/documentation/#intro_concepts_and_terms" target="_blank" rel="noopener"><strong>consumer group</strong></a> tracks its own offset, so independent teams read the same stream and can rewind to replay history.</td><td>High-throughput event streams, multiple independent subscribers, audit replay.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>
+            Two failure modes catch almost every first-time queue builder. First, <strong>visibility timeout shorter than
+            job runtime</strong>: if a PDF takes 90 seconds to parse on an SQS queue with a 30-second visibility timeout,
+            the job becomes visible again at second 30. A second worker picks it up, then a third at second 60, multiplying
+            CPU and LLM spend by 3&times; until it lands in the DLQ. Set the visibility timeout to at least 2&ndash;3&times;
+            your p99 job time (or heartbeat-extend it while working).
+          </p>
+          <p>
+            Second, <strong>both SQS and Kafka deliver at least once</strong>. A worker can finish updating Postgres and
+            crash 1 millisecond before sending the ack or committing the Kafka offset. The next worker receives the same
+            message again. Make every consumer <a class="glossary-ref" href="../reference/glossary.html#idempotency">idempotent</a>
+            by recording processed message IDs, and separate <em>transient</em> failures (retry with
+            <a class="glossary-ref" href="../reference/glossary.html#backoff">backoff</a>) from <em>permanent</em>
+            failures like malformed payloads (route straight to the DLQ instead of burning retries).
+          </p>
+        </div>
+        <aside class="margin-note">
+          <strong>Android parallel:</strong><br />
+          SQS + visibility timeout + DLQ is the server-side cousin of Android <code>WorkManager</code> with
+          <code>Result.retry()</code> and backoff—except multiple worker pods compete for the same queue at once.
+        </aside>
+      </div>
+    </section>
+
+    <section class="prose-col">
+      <h2>3. Annotated Code: Tenant-Scoped Cache-Aside</h2>
+      <div class="code-example">
+        <div class="code-example-header">
+          <div class="code-example-title"><span class="lang-pill">Python / Async</span><span>Always Prefix Cache Keys With Tenant ID + Jittered TTL</span></div>
+          <button type="button" class="copy-btn">Copy</button>
+        </div>
+        <pre><code>import json
+import random
+
+async def get_tenant_config(redis, db, tenant_id: str) -&gt; dict:
+    # Tenant prefix prevents cross-tenant leaks; :v1 lets schema changes roll safely.
+    key = f"tenant:{tenant_id}:config:v1"
+    cached = await redis.get(key)
+    if cached is not None:                      # check "is not None", not truthiness
+        return json.loads(cached)
+
+    cfg = await db.load_tenant_config(tenant_id)
+    ttl = 300 + random.randint(0, 60)           # jitter spreads expirations over 60s
+    await redis.set(key, json.dumps(cfg), ex=ttl)
+    return cfg</code></pre>
+      </div>
+      <p>
+        Notice the explicit <code>if cached is not None:</code> check. If a cached JSON value is <code>"0"</code>,
+        <code>"false"</code>, or <code>"{}"</code>, checking truthiness on the decoded object would mistakenly treat a
+        valid cache hit as a miss and query PostgreSQL on every single request.
+      </p>
+    </section>
+
+    <section class="wide-block" id="practice">
+      <h2>4. Runnable Code Practice</h2>
+      <div class="code-lab" data-lab-id="lab-46a"></div>
+      <div class="code-lab" data-lab-id="lab-46b"></div>
+    </section>
+
+    <section class="prose-col" id="quizzes">
+      <h2>5. Diagnostic Multiple-Choice Quizzes</h2>
+      <div class="quiz-suite" data-quiz-id="quiz-0046"></div>
+    </section>
+
+    <footer class="lesson-footer prose-col">
+      <h2>6. Primary Reading &amp; Next Steps</h2>
+      <div class="callout">
+        <div class="callout-title">Recommended Primary Source</div>
+        <p>
+          Read <a href="https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html" target="_blank" rel="noopener"><strong>AWS SQS: Visibility Timeout</strong></a>
+          and <a href="https://redis.io/docs/latest/develop/use/patterns/" target="_blank" rel="noopener"><strong>Redis Patterns</strong></a>.
+          Compare with the durable workflow trade-off in Lesson <a href="./0033-durable-agent-execution-checkpointing.html">0033</a>.
+        </p>
+      </div>
+      <div class="teacher-prompt-box">
+        <h3>Ask Your AI Teacher</h3>
+        <p>
+          Describe your workload's rate and failure cases, and ask me whether you should use Postgres, SQS, or Kafka—and why.
+        </p>
+      </div>
+      <div class="nav-footer-links">
+        <a href="./0045-postgres-transactions-deadlocks-pooling-migrations.html">&larr; Postgres Transactions, Deadlocks, Pooling &amp; Migrations</a>
+        <a href="../master-plan.html">Master Plan</a>
+        <a href="./0041-calling-an-llm-api-and-the-tool-loop.html">Next: Calling an LLM API and Writing the Tool Loop &rarr;</a>
+      </div>
+    </footer>
+  </main>
+
+  <script src="../assets/practice-map.js"></script>
+  <script src="../assets/course-shell.js"></script>
+  <script src="../assets/code-lab.js"></script>
+  <script src="../assets/quiz-engine.js"></script>
+  <script>
+    (function () {
+      const LESSON_ID = "0046";
+      window.FDECourseProgress?.registerLessonTargets(LESSON_ID, 2, 4);
+
+      window.FDECodeLabs.register("lab-46a", {
+        lessonId: LESSON_ID,
+        title: "Lab 46A: Tenant-Scoped Cache-Aside Helper",
+        language: "JavaScript",
+        filename: "readWithCache.js",
+        exportNames: ["readWithCache"],
+        briefHtml: `
+          <p>Implement <code>readWithCache(cache, tenantId, resourceKey, nowMs, ttlMs, loadFn)</code>.</p>
+          <ul>
+            <li>Build the key as <code>tenantId + ":" + resourceKey</code> so two tenants never share an entry.</li>
+            <li>If the cache has that key and <code>entry.expiresAtMs &gt; nowMs</code>, return <code>{ value: entry.value, source: "cache" }</code> without calling <code>loadFn</code> (even if <code>entry.value</code> is <code>0</code>, <code>false</code>, or <code>""</code>).</li>
+            <li>Otherwise call <code>loadFn()</code>, store <code>{ value, expiresAtMs: nowMs + ttlMs }</code> in <code>cache</code> (plain object), and return <code>{ value, source: "db" }</code>.</li>
+          </ul>`,
+        starterCode: `function readWithCache(cache, tenantId, resourceKey, nowMs, ttlMs, loadFn) {
+  const key = resourceKey;
+  return { value: loadFn(), source: "db" };
+}`,
+        solutionCode: `function readWithCache(cache, tenantId, resourceKey, nowMs, ttlMs, loadFn) {
+  const key = tenantId + ":" + resourceKey;
+  const entry = cache[key];
+  if (entry && entry.expiresAtMs > nowMs) {
+    return { value: entry.value, source: "cache" };
+  }
+  const value = loadFn();
+  cache[key] = { value, expiresAtMs: nowMs + ttlMs };
+  return { value, source: "db" };
+}`,
+        solutionExplanationHtml: "<strong>Why this works:</strong> Prefixing every key with <code>tenantId</code> prevents cross-tenant cache leaks, while checking the wrapper object <code>entry</code> (rather than <code>entry.value</code>) ensures falsy values such as <code>0</code> or <code>false</code> still register as valid cache hits until <code>expiresAtMs &lt;= nowMs</code>.",
+        hints: [
+          "Prefix the key with tenantId + ':' so acme:cfg and globex:cfg stay isolated.",
+          "Check the wrapper object entry and entry.expiresAtMs > nowMs (not entry.value) so cached 0 or false values are not treated as misses.",
+          "Save { value, expiresAtMs: nowMs + ttlMs } back into cache on a miss or expiry."
+        ],
+        tests: [
+          {
+            name: "Miss loads from DB and caches subsequent hit",
+            run(api, assert) {
+              const cache = {};
+              let calls = 0;
+              const load = () => { calls++; return { tier: "pro" }; };
+              assert.deepEqual(api.readWithCache(cache, "acme", "cfg", 1000, 5000, load), { value: { tier: "pro" }, source: "db" });
+              assert.deepEqual(api.readWithCache(cache, "acme", "cfg", 2000, 5000, load), { value: { tier: "pro" }, source: "cache" });
+              assert.equal(calls, 1);
+            }
+          },
+          {
+            name: "Isolates tenants with identical resource keys",
+            run(api, assert) {
+              const cache = {};
+              api.readWithCache(cache, "acme", "cfg", 1000, 5000, () => "acme-val");
+              assert.deepEqual(api.readWithCache(cache, "globex", "cfg", 1100, 5000, () => "globex-val"), { value: "globex-val", source: "db" });
+              assert.deepEqual(api.readWithCache(cache, "acme", "cfg", 1200, 5000, () => "wrong"), { value: "acme-val", source: "cache" });
+            }
+          },
+          {
+            name: "Refreshes when TTL expires",
+            run(api, assert) {
+              const cache = {};
+              api.readWithCache(cache, "acme", "cfg", 1000, 5000, () => "old");
+              assert.deepEqual(api.readWithCache(cache, "acme", "cfg", 6000, 5000, () => "new"), { value: "new", source: "db" });
+            }
+          },
+          {
+            name: "Caches falsy values like 0 and false without extra DB reads",
+            run(api, assert) {
+              const cache = {};
+              let calls = 0;
+              const loadZero = () => { calls++; return 0; };
+              assert.deepEqual(api.readWithCache(cache, "acme", "quota", 1000, 5000, loadZero), { value: 0, source: "db" });
+              assert.deepEqual(api.readWithCache(cache, "acme", "quota", 2000, 5000, loadZero), { value: 0, source: "cache" });
+              assert.equal(calls, 1);
+            }
+          }
+        ]
+      });
+
+      window.FDECodeLabs.register("lab-46b", {
+        lessonId: LESSON_ID,
+        title: "Lab 46B: Visibility Timeout & DLQ Router",
+        language: "JavaScript",
+        filename: "routeQueueMessage.js",
+        exportNames: ["routeQueueMessage"],
+        briefHtml: `
+          <p>Implement <code>routeQueueMessage(msg, outcome, nowMs, maxAttempts)</code> where <code>msg</code> has <code>{ id, attempts, seenIds }</code> (<code>seenIds</code> is an array of already-processed IDs).</p>
+          <ul>
+            <li>If <code>msg.seenIds.includes(msg.id)</code>, return <code>{ action: "ack_duplicate" }</code>.</li>
+            <li>If <code>outcome === "ok"</code>, return <code>{ action: "ack" }</code>.</li>
+            <li>If <code>outcome === "permanent_error"</code> or <code>msg.attempts &gt;= maxAttempts</code>, return <code>{ action: "dlq" }</code>.</li>
+            <li>Otherwise compute exponential backoff <code>delayMs = 1000 * Math.pow(2, msg.attempts - 1)</code> (capped at <code>30000</code>) and return <code>{ action: "retry", visibleAtMs: nowMs + delayMs }</code>.</li>
+          </ul>`,
+        starterCode: `function routeQueueMessage(msg, outcome, nowMs, maxAttempts) {
+  return { action: "ack" };
+}`,
+        solutionCode: `function routeQueueMessage(msg, outcome, nowMs, maxAttempts) {
+  if (msg.seenIds.includes(msg.id)) return { action: "ack_duplicate" };
+  if (outcome === "ok") return { action: "ack" };
+  if (outcome === "permanent_error" || msg.attempts >= maxAttempts) return { action: "dlq" };
+  const delayMs = Math.min(30000, 1000 * Math.pow(2, msg.attempts - 1));
+  return { action: "retry", visibleAtMs: nowMs + delayMs };
+}`,
+        solutionExplanationHtml: "<strong>Why this works:</strong> Checking <code>seenIds</code> first enforces idempotency under at-least-once delivery. Separating <code>permanent_error</code> from transient errors keeps broken payloads from clogging workers with pointless retries, while capped exponential backoff gives downstream dependencies breathing room before messages escalate to the DLQ.",
+        hints: [
+          "Check msg.seenIds.includes(msg.id) first so redelivered messages are acked without side effects.",
+          "Route both outcome === 'permanent_error' and msg.attempts >= maxAttempts directly to { action: 'dlq' }.",
+          "Cap the retry delay at 30000 ms using Math.min(30000, 1000 * Math.pow(2, msg.attempts - 1))."
+        ],
+        tests: [
+          {
+            name: "Acknowledges duplicates without reprocessing",
+            run(api, assert) {
+              assert.deepEqual(
+                api.routeQueueMessage({ id: "m1", attempts: 2, seenIds: ["m1"] }, "transient_error", 0, 5),
+                { action: "ack_duplicate" }
+              );
+            }
+          },
+          {
+            name: "Sends permanent errors and exhausted retries to DLQ",
+            run(api, assert) {
+              assert.deepEqual(
+                api.routeQueueMessage({ id: "m2", attempts: 1, seenIds: [] }, "permanent_error", 0, 5),
+                { action: "dlq" }
+              );
+              assert.deepEqual(
+                api.routeQueueMessage({ id: "m3", attempts: 5, seenIds: [] }, "transient_error", 0, 5),
+                { action: "dlq" }
+              );
+            }
+          },
+          {
+            name: "Schedules exponential backoff retry capped at 30s",
+            run(api, assert) {
+              assert.deepEqual(
+                api.routeQueueMessage({ id: "m4", attempts: 3, seenIds: [] }, "transient_error", 1000, 6),
+                { action: "retry", visibleAtMs: 5000 }
+              );
+              assert.deepEqual(
+                api.routeQueueMessage({ id: "m5", attempts: 7, seenIds: [] }, "transient_error", 1000, 10),
+                { action: "retry", visibleAtMs: 31000 }
+              );
+            }
+          },
+          {
+            name: "Acknowledges fresh success and uses 1s delay on attempt 1",
+            run(api, assert) {
+              assert.deepEqual(
+                api.routeQueueMessage({ id: "m6", attempts: 1, seenIds: ["m1"] }, "ok", 500, 5),
+                { action: "ack" }
+              );
+              assert.deepEqual(
+                api.routeQueueMessage({ id: "m7", attempts: 1, seenIds: [] }, "transient_error", 2000, 5),
+                { action: "retry", visibleAtMs: 3000 }
+              );
+            }
+          }
+        ]
+      });
+
+      window.FDEQuizzes.register("quiz-0046", {
+        lessonId: LESSON_ID,
+        items: [
+          {
+            id: "q1",
+            tag: "Cache Stampede",
+            prompt: "Your service warms 2,000 tenant dashboard keys in Redis at startup with a fixed 300-second TTL. Every five minutes, Postgres CPU spikes sharply. What is the cleanest fix?",
+            options: [
+              "Remove the TTL on dashboard keys and rely on LRU eviction.",
+              "Increase the fixed TTL from five minutes to exactly thirty minutes.",
+              "Add random jitter to each TTL so expirations spread over time.",
+              "Move the dashboard cache into each pod's local in-process Python dictionary."
+            ],
+            correctIndex: 2,
+            summary: "Jitter prevents thousands of keys from expiring simultaneously and slamming Postgres.",
+            optionFeedback: [
+              "Removing TTL lets stale dashboards persist indefinitely until memory pressure happens to evict them.",
+              "A longer fixed TTL only delays the stampede; every thirty minutes all 2,000 keys still expire together.",
+              "Right. Randomizing TTL between e.g. 300 and 360 seconds smooths database refreshes without serving stale data forever.",
+              "Per-pod dictionaries fragment cache hits, drift out of sync across pods, and cold-start on every deploy."
+            ]
+          },
+          {
+            id: "q2",
+            tag: "Multi-Tenant Cache Keys",
+            prompt: "A cache uses `billing:settings` as the Redis key without a tenant prefix. Tenant A saves a new plan, and Tenant B immediately sees Tenant A's plan. Why?",
+            options: [
+              "Both tenants read and overwrite the same global Redis key space.",
+              "Redis connection pools reuse the same TCP socket across separate tenants.",
+              "Redis TTL expiration only evicts keys after both tenants disconnect cleanly.",
+              "JSON serialization strips tenant identifiers whenever payloads share identical field names."
+            ],
+            correctIndex: 0,
+            summary: "Every cache key holding tenant data must include the verified tenant ID.",
+            optionFeedback: [
+              "Right. Namespace keys like `tenant:{tenant_id}:billing:settings:v1` so one tenant can never collide with another.",
+              "Sharing TCP connections is safe as long as commands reference distinct tenant-scoped keys.",
+              "Redis TTLs depend on wall-clock expiration, not on client disconnect events.",
+              "JSON preserves whatever fields you serialize; the collision happens because the Redis key itself lacks a tenant prefix."
+            ]
+          },
+          {
+            id: "q3",
+            tag: "SQS Visibility Timeout",
+            prompt: "An SQS worker needs 90 seconds to parse a large PDF, while the queue's visibility timeout is set to 30 seconds. What happens under normal load?",
+            options: [
+              "SQS terminates the slow worker container after thirty seconds of processing.",
+              "SQS pauses delivery of all other queued jobs until it finishes.",
+              "The message moves straight to the dead-letter queue on first timeout.",
+              "Another worker leases the same job before the first worker finishes."
+            ],
+            correctIndex: 3,
+            summary: "Visibility timeout must exceed normal job runtime, or workers must extend it while running.",
+            optionFeedback: [
+              "SQS has no control over your worker container lifecycle; the first worker keeps running while SQS re-exposes the message.",
+              "SQS continues delivering other messages independently; only FIFO message groups serialize within one group.",
+              "A message moves to the DLQ only after `maxReceiveCount` deliveries, not on the first timeout.",
+              "Right. At second 30 the unacknowledged message reappears, causing duplicate parsing and wasted compute until it hits the DLQ."
+            ]
+          },
+          {
+            id: "q4",
+            tag: "SQS vs. Kafka",
+            prompt: "Three separate downstream services (billing, analytics, and audit) must each read every order event independently and occasionally replay the past seven days of events. Which fit is best?",
+            options: [
+              "A single SQS standard queue shared directly across all three services.",
+              "A durable event log like Kafka with three independent consumer groups.",
+              "A Redis pub-sub channel broadcasting each order event to active listeners.",
+              "A Postgres job table polled with FOR UPDATE SKIP LOCKED workers."
+            ],
+            correctIndex: 1,
+            summary: "Event logs retain messages so independent consumer groups can read and replay at their own pace.",
+            optionFeedback: [
+              "In a single SQS queue, whichever service reads and acks a message first deletes it for the other two.",
+              "Right. Each consumer group maintains its own offset and can rewind seven days without disturbing the other teams.",
+              "Redis pub-sub drops messages for offline subscribers and keeps no durable log for 7-day replays.",
+              "`SKIP LOCKED` claims each row once for one worker, which fits competing job workers rather than multi-subscriber replay."
+            ]
+          }
+        ]
+      });
+    })();
+  </script>
+</body>
+</html>

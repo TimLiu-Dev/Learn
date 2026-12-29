@@ -16,6 +16,8 @@ typedef struct {
     bool mmfar_valid;
 } FaultFlags;
 
+/* On a Cortex-M4 the div_by_zero bit is only ever set if you enable DIV_0_TRP in SCB->CCR,
+ * and plain unaligned loads/stores only fault if you enable UNALIGN_TRP. */
 static FaultFlags decode_cfsr(uint32_t cfsr) {
     FaultFlags f = {
         .div_by_zero = (cfsr & (1U << 25)) != 0U,

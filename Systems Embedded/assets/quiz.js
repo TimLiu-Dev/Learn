@@ -17,6 +17,36 @@ window.SystemsQuiz = (function () {
       const pill = document.getElementById('status-quiz');
       if (pill) pill.classList.add('completed');
     }
+
+    trackReading(lessonKey);
+    explainPracticeCheck();
+  }
+
+  // "Theory Read" lights up once the learner has scrolled down to the first quiz.
+  function trackReading(lessonKey) {
+    const pill = document.getElementById('status-read');
+    const firstQuiz = document.getElementById('quiz-1');
+    if (!pill || !firstQuiz) return;
+    if (localStorage.getItem(`${lessonKey}_read`) === 'done') {
+      pill.classList.add('completed');
+      return;
+    }
+    new IntersectionObserver((entries, observer) => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      pill.classList.add('completed');
+      localStorage.setItem(`${lessonKey}_read`, 'done');
+      observer.disconnect();
+    }).observe(firstQuiz);
+  }
+
+  // The in-browser code check only looks for key patterns. Say so.
+  function explainPracticeCheck() {
+    const button = document.querySelector('[onclick="runPracticeTest()"]');
+    if (!button || !document.querySelector('textarea.code-editor, #code-editor')) return;
+    const note = document.createElement('p');
+    note.className = 'practice-check-note';
+    note.textContent = 'This button looks for the key patterns in your code. It does not compile or run it. The real tests are in ./labs (make -C labs test).';
+    button.parentElement.insertAdjacentElement('afterend', note);
   }
 
   function handleAnswer(questionNumber, isCorrect, clickedElement) {

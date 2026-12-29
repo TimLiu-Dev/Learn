@@ -32,6 +32,15 @@
       steps: ["Take one screen of an app that you know. Draw what happens on the server from the tap to the answer.", "Mark where the company of the user is checked, and what happens when the same request arrives twice."],
       done: "I drew one request, with the tenant check and the repeated request."
     },
+    "0059": {
+      where: "aegisops, reading services/api.py and tests/test_api.py", time: "45 min",
+      steps: [
+        "Open <code>aegisops/services/api.py</code> and <code>aegisops/tests/test_api.py</code>. Trace how <code>Depends</code> injects the authenticated caller and tenant into routes.",
+        "List every route in <code>services/api.py</code>, note whether it uses <code>def</code> or <code>async def</code>, and check whether any blocking I/O sits inside an <code>async def</code>.",
+        "In <code>practice/</code>, write a 25-line FastAPI + Pydantic v2 micro-script with one validated POST route and two <code>TestClient</code> tests (one 200, one 422) and run it with <code>uv run pytest</code>."
+      ],
+      done: "I traced Depends in aegisops/services/api.py and ran a passing TestClient test."
+    },
     "0004": {
       where: "practice/p5_timed", time: "2 times 30 min",
       steps: ["Solve <code>sessions</code> and then <code>rollout_plan</code> with a timer and without AI help. Speak aloud.", "Test: <code>uv run pytest p5_timed -k \"test_1 or test_2\"</code>.", "Leave <code>reconcile</code> for lesson 0044."],
@@ -192,6 +201,16 @@
       steps: ["Write <code>traced_model_call</code> and use it in <code>answer.py</code>.", `Test: ${aegis("test_e5_telemetry.py")}`, "Set <code>AEGIS_TRACE=console</code> and look at a real span."],
       done: "E5 is green, and my spans contain no customer text."
     },
+    "0030": {
+      where: "Spreadsheet / optional (when a job needs self-hosting)", time: "30 min",
+      steps: ["Pick one real workload volume (requests/month, input/output tokens, peak RPS) and compute break-even between an enterprise cloud gateway (Bedrock/Vertex) and self-hosted <code>vLLM</code>.", "Write three bullet points listing the non-GPU engineering costs (patching, model swaps, on-call) so your estimate stays honest."],
+      done: "I computed break-even including engineering overhead, not just GPU hourly rent."
+    },
+    "0033": {
+      where: "On paper / optional (when a job needs multi-step durable agents)", time: "30 min",
+      steps: ["Draw a 4-step workflow that pauses for human approval after step 2 and may crash after step 3.", "Mark what is stored in each checkpoint and which side effect needs an idempotency key on replay."],
+      done: "I drew a checkpointed workflow and marked every replay-safe boundary."
+    },
     "0034": {
       where: "aegisops, first half of E4", time: "2 h",
       steps: ["Write <code>cohens_kappa</code>. Test: <code>uv run pytest tests/test_e4_judge_redteam.py -k kappa</code>.", "Mark at least 20 answers by hand first, then run <code>evals.run_evals judge</code>.", "Read every case in which you and the model disagree. Who was right?"],
@@ -221,6 +240,76 @@
       where: "aegisops, all of Enterprise", time: "about 2 weeks",
       steps: ["All tests are green: <code>uv run pytest</code>.", "Write two more ADRs, with a real price for each decision.", "Hand the system over to a person with the five points of section 3."],
       done: "Somebody else started and repaired the system without my help."
+    },
+    "0045": {
+      where: "Docker PostgreSQL (started in lesson 0012)", time: "90 min",
+      steps: ["With your AegisOps Docker Postgres running from lesson 0012, open two <code>docker compose exec db psql -U aegisops</code> terminals and reproduce a row-lock deadlock by locking two orders in opposite order.", "Fix the order so both transactions lock ascending IDs and confirm no deadlock happens.", "Write down a 4-step expand-and-contract plan to rename one column in <code>orders</code> with <code>SET lock_timeout = '3s'</code>."],
+      done: "I reproduced and prevented a deadlock, and wrote an expand-and-contract plan."
+    },
+    "0046": {
+      where: "On paper or Docker Redis", time: "1 h",
+      steps: ["Sketch where a tenant-prefixed Redis cache sits in front of <code>GET /v1/orders</code>, with TTL + jitter.", "Draw the retry and DLQ path for a 90-second PDF parsing job using SQS (visibility timeout) vs Kafka (consumer group offset)."],
+      done: "I sketched both the cache-aside flow and the queue/DLQ flow."
+    },
+    "0047": {
+      where: "Spreadsheet / docs", time: "1 h",
+      steps: ["Pick 5 realistic SOC 2 / GDPR questions for AegisOps and answer each with <em>Yes (with evidence)</em>, <em>No (with gap)</em>, or <em>Customer-managed</em>.", "Build a 1-page ROI/TCO sheet with conservative 50% adoption, LLM + cloud + ops maintenance cost, and payback months."],
+      done: "I have 5 evidence-backed security answers and a conservative ROI/TCO sheet."
+    },
+    "0048": {
+      where: "PostgreSQL / local API", time: "1 h",
+      steps: ["Enable or inspect <code>pg_stat_statements</code> on a local Postgres database and rank the top 5 queries by <code>total_exec_time</code>.", "Draft a 1-page blameless postmortem for one bug you hit during AegisOps with an owner, due date, and verification check."],
+      done: "I ranked queries by total execution time and drafted one blameless postmortem."
+    },
+    "0049": {
+      where: "Your Spring Boot project", time: "1 h",
+      steps: ["Replace one mutable DTO with a Java 25 <code>record</code> (or Kotlin <code>data class</code>) and model one error outcome with a <code>sealed interface</code>.", "Check your container's <code>-XX:MaxRAMPercentage</code> and confirm non-heap headroom."],
+      done: "I refactored one DTO + result union and verified JVM container memory headroom."
+    },
+    "0050": {
+      where: "Your Spring Boot project", time: "2 h",
+      steps: ["Add Bean Validation (<code>@Valid</code>) and a <code>@RestControllerAdvice</code> returning RFC 9457 <code>ProblemDetail</code>.", "Configure a stateless OAuth2/JWT <code>SecurityFilterChain</code> with exact CORS origins and a dual-key rotation note."],
+      done: "My Spring Boot API fails closed, validates DTOs, and returns ProblemDetail errors."
+    },
+    "0051": {
+      where: "Your Spring Boot project", time: "2 h",
+      steps: ["Enable Hibernate SQL logging on one list endpoint, fix any N+1 query with <code>JOIN FETCH</code> or <code>@EntityGraph</code>, and assert query count.", "Add one Flyway migration and one JUnit 6 + Testcontainers Postgres integration test with <code>ddl-auto=validate</code>."],
+      done: "I eliminated an N+1 query and ran a passing Testcontainers Postgres test."
+    },
+    "0052": {
+      where: "Architecture ADR + repo", time: "90 min",
+      steps: ["Write a 1-page ADR splitting one feature between Spring Boot 4.1 (auth, audit, billing, rate limits) and private FastAPI (hybrid RAG, MCP, evals).", "Verify W3C <code>traceparent</code> propagation between the two services."],
+      done: "I wrote the hybrid gateway ADR and verified the internal trust boundary."
+    },
+    "0053": {
+      where: "Capstone repo", time: "ongoing",
+      steps: ["Choose one Path A capstone: (1) Hybrid Spring Boot 4.1 + FastAPI AI Gateway, or (2) Open-Weight vs Frontier Eval & Cost Benchmark Harness.", "Write week-1 acceptance criteria (including accuracy, P95 latency, and USD cost per 1,000 tasks for Capstone 2)."],
+      done: "I scoped my Path A capstone with measurable acceptance tests."
+    },
+    "0054": {
+      where: "Android Studio", time: "1 h",
+      steps: ["Check whether your test phone supports ML Kit GenAI / AICore (Gemini Nano).", "Add a serialized single-worker coroutine dispatcher and an <code>onTrimMemory</code> unload hook to a small Android sample."],
+      done: "I checked AICore availability and wired serialized inference + onTrimMemory."
+    },
+    "0055": {
+      where: "Android Studio / CLI", time: "90 min",
+      steps: ["Run one tiny quantized model locally using LiteRT-LM (or <code>llama.cpp</code> on your laptop as a baseline).", "Implement a runtime capability check: NPU → GPU → CPU (XNNPACK) → cloud fallback."],
+      done: "I ran one quantized model locally and verified the fallback chain."
+    },
+    "0056": {
+      where: "Python + device", time: "90 min",
+      steps: ["Calculate total RAM (weights + KV cache + overhead) for one 1B–3B model at 2K vs 8K context on your target phone.", "Inspect one runtime profiler trace to confirm whether any ops fall back from NPU/GPU to CPU."],
+      done: "I computed KV-cache RAM at two context lengths and checked op fallback counts."
+    },
+    "0057": {
+      where: "Real Android phone", time: "90 min",
+      steps: ["Run a 15-minute sustained loop on a real phone (unplugged, fixed prompts) logging TTFT, tok/s, peak PSS (<code>dumpsys meminfo</code>), and <code>getThermalHeadroom()</code>.", "Record chipset, RAM, OS version, runtime version, and quant format in a Markdown table."],
+      done: "I logged a reproducible 15-minute thermal and memory benchmark on real hardware."
+    },
+    "0058": {
+      where: "Capstone repo", time: "ongoing",
+      steps: ["Build the Path C-over-A Hybrid App/SDK: Kotlin Android (LiteRT-LM or Gemini Nano) + FastAPI cloud fallback + deterministic privacy/offline/thermal/cost router.", "Verify SHA-256 + smoke-test rollback on model swap and measure % cloud cost reduction vs cloud-only."],
+      done: "My hybrid router enforces privacy fail-closed rules and measures cloud cost reduction."
     }
   };
 })();

@@ -30,9 +30,20 @@ void Reset_Handler(void) {
 }
 
 __attribute__((section(".isr_vector")))
-const uint32_t vector_table[2] = {
-    (uint32_t)(uintptr_t)&_estack,
-    (uint32_t)(uintptr_t)&Reset_Handler
+void (* const vector_table[16])(void) = {
+    (void (*)(void))&_estack,   /* 0x00: initial main stack pointer */
+    Reset_Handler,              /* 0x04 */
+    Default_Handler,            /* 0x08: NMI */
+    Default_Handler,            /* 0x0C: HardFault */
+    Default_Handler,            /* 0x10: MemManage */
+    Default_Handler,            /* 0x14: BusFault */
+    Default_Handler,            /* 0x18: UsageFault */
+    0, 0, 0, 0,                 /* 0x1C-0x28: reserved */
+    Default_Handler,            /* 0x2C: SVC */
+    Default_Handler,            /* 0x30: DebugMon */
+    0,                          /* 0x34: reserved */
+    Default_Handler,            /* 0x38: PendSV */
+    Default_Handler             /* 0x3C: SysTick */
 };
 
 static uint32_t initialized_magic = 0xCAFEBABEU;

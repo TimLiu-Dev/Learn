@@ -1,18 +1,45 @@
 package mocks.m02
 
 /**
- * M02 Android Senior Starter (L5) — audit points:
- * - Always rethrow CancellationException in suspend catch blocks.
- * - Classify 2xx (SYNCED), 409 (CONFLICT), 429/5xx (RETRY), other 4xx (PERMANENT_FAIL).
- * - Attach clientOpId idempotency key to every mutation so retries never duplicate server state.
+ * M02 Android Companion Starter (Senior L5) — Background Sync Engine & Conflict Resolution
+ *
+ * Intentionally contains the 4 planted AI-generated defects from Mock M02 (NO SPOILERS):
+ *  - Defect A: Broad catch(e: Exception) swallows CancellationException.
+ *  - Defect B: Retries permanent 400 validation errors forever instead of classifying 2xx / 409 / 429+5xx / 4xx.
+ *  - Defect C: Aborts the entire batch when item #1 fails instead of recording per-op status transitions.
+ *  - Defect D: Sends mutations without clientOpId idempotency key or baseVersion conflict tracking.
  */
-enum class SyncStatus { PENDING, IN_FLIGHT, SYNCED, CONFLICT, RETRY, PERMANENT_FAIL }
+enum class OpStatus { PENDING, IN_FLIGHT, SYNCED, CONFLICT, RETRY, PERMANENT_FAIL }
 
-data class PendingOp(val clientOpId: String, val payload: String, val baseVersion: Int)
+data class QueuedMutation(
+    val clientOpId: String,
+    val noteId: String,
+    val payload: String,
+    val baseVersion: Int,
+    val status: OpStatus = OpStatus.PENDING
+)
 
-fun classifyHttpStatus(statusCode: Int): SyncStatus = when {
-    statusCode in 200..299 -> SyncStatus.SYNCED
-    statusCode == 409 -> SyncStatus.CONFLICT
-    statusCode == 429 || statusCode >= 500 -> SyncStatus.RETRY
-    else -> SyncStatus.PERMANENT_FAIL
+data class HttpResponse(val statusCode: Int, val serverVersion: Int? = null)
+
+fun interface MutationApi {
+    fun upload(op: QueuedMutation): HttpResponse
+}
+
+class BuggySyncBatchRunner(private val api: MutationApi) {
+    fun runBatch(pending: List<QueuedMutation>): List<QueuedMutation> {
+        return try {
+            pending.map { op ->
+                val res = api.upload(op)
+                if (res.statusCode == 200) {
+                    op.copy(status = OpStatus.SYNCED)
+                } else {
+                    // PLANTED BUG: treats 400, 409, and 503 identically and throws to abort remaining items!
+                    throw IllegalStateException("Upload failed with status=${res.statusCode}")
+                }
+            }
+        } catch (e: Exception) {
+            // PLANTED BUG: swallows CancellationException and marks permanent 4xx errors for infinite retry!
+            pending.map { it.copy(status = OpStatus.RETRY) }
+        }
+    }
 }

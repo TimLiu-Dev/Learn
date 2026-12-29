@@ -54,6 +54,7 @@ func RunBatchIngestor(ctx context.Context, ch <-chan []byte, maxBatch int, flush
 				continue
 			}
 			seen[s.Seq] = true
+			delete(seen, s.Seq+128) // 8-bit seq wraps: forget the ID half a cycle away
 			accepted++
 			batch = append(batch, s)
 			if len(batch) >= maxBatch {

@@ -27,5 +27,6 @@ public class LedgerMockTest {
         }
 
         System.out.printf("Summary: %d passed, %d failed%n", passed, failed);
+        if (failed > 0) System.exit(1);
     }
 }

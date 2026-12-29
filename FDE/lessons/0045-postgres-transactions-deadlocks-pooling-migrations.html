@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Postgres Transactions, Deadlocks, Pooling &amp; Migrations</title>
+  <link rel="stylesheet" href="../assets/fde-course.css" />
+</head>
+<body>
+  <nav class="course-topbar" aria-label="Course navigation">
+    <div class="topbar-inner">
+      <a class="topbar-brand" href="../master-plan.html">
+        <span class="topbar-badge">Stage 1 · Step 16 of 32</span>
+        <span>Forward Deployed Engineer</span>
+      </a>
+      <div class="topbar-links">
+        <a href="../master-plan.html">Master Plan</a>
+        <a href="../reference/glossary.html">Glossary</a>
+        <a href="../reference/android-to-fde-bridge.html">Android Bridge</a>
+        <a href="../reference/fde-cli-and-debugging.html">CLI Cheat Sheet</a>
+      </div>
+      <div class="topbar-progress" data-lesson-progress="0045" title="Completed labs and quizzes in lesson 0045">
+        <span class="progress-dot"></span>
+        <span class="progress-label">Labs 0/2 · Quiz 0/4</span>
+      </div>
+    </div>
+  </nav>
+
+  <main class="page-shell">
+    <header class="doc-header">
+      <p class="doc-eyebrow">Stage 1 · Inside the customer's company · Lesson 0045</p>
+      <h1>Postgres Transactions, Deadlocks, Pooling &amp; Migrations</h1>
+      <p class="doc-subtitle">
+        What breaks when ten workers write to the same PostgreSQL database at once: isolation levels, row locks,
+        deadlocks, connection pool exhaustion, and zero-downtime schema changes.
+      </p>
+      <div class="meta-strip">
+        <span class="meta-item"><strong>Estimated Time:</strong> 45 min, plus the exercise</span>
+        <span class="meta-item"><strong>Prerequisites:</strong> <a href="./0008-production-sql-debugging-window-audits.html">0008</a>, <a href="./0009-postgres-internals-api-design-operator-ui.html">0009</a></span>
+        <span class="meta-item"><strong>Tangible Win:</strong> Build a Deadlock Lock-Order Checker &amp; Pool/Migration Gate</span>
+      </div>
+    </header>
+
+    <section class="wide-block">
+      <div class="tufte-grid">
+        <div>
+          <h2 class="no-rule">1. Isolation Levels and Row Locks Under Real Concurrency</h2>
+          <p>
+            On Android, Room and SQLite mostly serve one screen on one phone. One writer holds the file lock for a
+            millisecond, and nobody else notices. On a multi-tenant server, 20 web pods and 10 background workers read
+            and update the same PostgreSQL tables at the exact same millisecond. Indexes from
+            <a href="./0009-postgres-internals-api-design-operator-ui.html">Lesson 0009</a> keep queries fast, but they
+            do not stop two concurrent transactions from stepping on each other.
+          </p>
+          <p>
+            PostgreSQL handles concurrency with MVCC (Multi-Version Concurrency Control): readers do not block writers,
+            and writers do not block readers. What a transaction sees depends on its
+            <a class="glossary-ref" href="../reference/glossary.html#transactions-pooling">isolation level</a>
+            (<a href="https://www.postgresql.org/docs/current/transaction-iso.html" target="_blank" rel="noopener">PostgreSQL: Transaction Isolation</a>):
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Isolation level</th><th>Snapshot scope</th><th>What can surprise you</th></tr></thead>
+              <tbody>
+                <tr><td><code>READ COMMITTED</code> (default)</td><td>Fresh snapshot per SQL statement</td><td>Running <code>SELECT sum(amount)</code> twice in one transaction can return two different totals if another worker commits between the two statements.</td></tr>
+                <tr><td><code>REPEATABLE READ</code></td><td>One frozen snapshot for the whole transaction</td><td>A report sees consistent totals across multiple queries, but two transactions updating the same row trigger a serialization error (<code>40001</code>) on the second one.</td></tr>
+                <tr><td><code>SERIALIZABLE</code></td><td>Behaves as if transactions ran one by one</td><td>Catches subtle cross-row invariants (such as double-spending across two tables), but your application <em>must</em> implement a retry loop on SQLSTATE <code>40001</code>.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>
+            A common bug is <em>read-modify-write without a lock</em>. Under <code>READ COMMITTED</code>, two workers
+            both read a wallet with <code>balance_cents = 1000</code>, both subtract <code>400</code> in Python, and
+            both write <code>600</code>. One debit vanishes. Either update atomically in SQL
+            (<code>SET balance_cents = balance_cents - $1 WHERE balance_cents &gt;= $1</code>) or take an explicit row
+            lock with <code>SELECT ... FOR UPDATE</code>.
+          </p>
+          <p>
+            Once you lock multiple rows, you invite <strong>deadlocks</strong>
+            (<a href="https://www.postgresql.org/docs/current/explicit-locking.html" target="_blank" rel="noopener">Explicit Locking</a>).
+            Worker A locks wallet <code>w-1</code> and waits for <code>w-2</code>; Worker B locks <code>w-2</code> and
+            waits for <code>w-1</code>. PostgreSQL detects the cycle after <code>deadlock_timeout</code> (default 1 second)
+            and aborts one transaction with SQLSTATE <code>40P01</code>. Two rules prevent almost every deadlock:
+          </p>
+          <ol>
+            <li><strong>Sort lock keys globally.</strong> Always lock rows in ascending ID order (<code>ORDER BY id ASC FOR UPDATE</code>) so every worker acquires locks in the same direction.</li>
+            <li><strong>Keep network I/O outside transactions.</strong> Never call Stripe, an ERP API, or an LLM inside <code>BEGIN ... COMMIT</code>. A 4-second HTTP call holds row locks 4,000 times longer than a 1 ms SQL update, turning minor contention into a pile-up.</li>
+          </ol>
+        </div>
+        <aside class="margin-note">
+          <strong>Android parallel:</strong><br />
+          Holding a Postgres row lock during an HTTP call is like holding a <code>Mutex</code> across a slow Retrofit
+          call on Android. Compute or fetch first, open the transaction, write, and commit in milliseconds.
+        </aside>
+      </div>
+    </section>
+
+    <section class="wide-block">
+      <div class="tufte-grid">
+        <div>
+          <h2>2. Connection Pools and Zero-Downtime Migrations</h2>
+          <p>
+            Every client connection to PostgreSQL spawns a dedicated OS backend process on the database server, costing
+            roughly 5&ndash;10 MB of RAM plus context-switching overhead under load. Suppose a managed Postgres instance
+            allows <code>max_connections = 100</code>, with 15 reserved for superusers, monitoring, and migrations. That
+            leaves a budget of <strong>85 connections</strong>. If your Kubernetes deployment scales from 4 pods to 12
+            pods during a customer import and each pod opens an application pool of 10 connections, your pods ask for
+            <code>12 &times; 10 = 120</code> connections. The last 35 fail with
+            <code>FATAL: sorry, too many clients already</code>.
+          </p>
+          <p>
+            The standard fix is <a href="https://www.pgbouncer.org/features.html" target="_blank" rel="noopener"><strong>PgBouncer</strong></a>
+            in <strong>transaction-pooling</strong> mode. Hundreds of API pods keep cheap client connections open to
+            PgBouncer, while PgBouncer holds a small pool (for example 40) of real Postgres backends. A backend is leased
+            only for the duration of a single transaction and returned on <code>COMMIT</code>. Always check the budget
+            before scaling: <code>pods &times; pool_per_pod &le; max_connections - reserve</code> (or point pods at
+            PgBouncer and enforce the cap on PgBouncer's server pool). Note one caveat of transaction pooling:
+            session-level state such as <code>SET search_path</code> or named prepared statements does not safely stick
+            across transactions unless you use <code>SET LOCAL</code> inside a transaction.
+          </p>
+          <p>
+            Schema changes fail in a second, quieter way: <strong>lock queues</strong>. An <code>ALTER TABLE</code> needs
+            an <code>ACCESS EXCLUSIVE</code> lock. Even if the statement itself only updates metadata in 2 milliseconds,
+            it waits behind any long-running analytics <code>SELECT</code>. While it waits in line, <em>every new read and
+            write</em> on that table queues behind the <code>ALTER TABLE</code>. A 30-second report plus one unguarded
+            migration freezes the entire API for 30 seconds.
+          </p>
+          <p>
+            Two habits eliminate migration outages:
+          </p>
+          <ul>
+            <li><strong>Set <code>lock_timeout</code> on every DDL statement.</strong> With <code>SET lock_timeout = '3s'</code>, the migration aborts cleanly if it cannot get the lock in 3 seconds, letting live traffic continue while you retry later.</li>
+            <li><strong>Use <a class="glossary-ref" href="../reference/glossary.html#transactions-pooling">expand-and-contract</a> for breaking changes.</strong> During a rolling Kubernetes deploy, old pods and new pods run side by side for several minutes. If you rename or drop a column in one step, old pods crash on every query. Instead: (1) <em>expand</em> by adding a nullable column (metadata-only in PG 11+), (2) deploy code that dual-writes old and new columns and backfill old rows in small batches, (3) deploy code that reads the new column, and (4) <em>contract</em> by dropping the old column in a later release after zero pods read it. Also remember that <code>CREATE INDEX CONCURRENTLY</code> cannot run inside a transaction block.</li>
+          </ul>
+        </div>
+        <aside class="margin-note">
+          <strong>Migration tools:</strong><br />
+          Python teams usually use <a href="https://alembic.sqlalchemy.org/" target="_blank" rel="noopener">Alembic</a>.
+          Java / Spring teams use <a href="https://documentation.red-gate.com/fd" target="_blank" rel="noopener">Flyway</a> or Liquibase (Lesson <a href="./0051-spring-data-jpa-flyway-testcontainers.html">0051</a>).
+          Always inspect the generated SQL and verify <code>lock_timeout</code> before running in production.
+        </aside>
+      </div>
+    </section>
+
+    <section class="prose-col">
+      <h2>3. Annotated Code: Safe Row Locking &amp; Bounded Migration</h2>
+      <div class="code-example">
+        <div class="code-example-header">
+          <div class="code-example-title"><span class="lang-pill">SQL / PostgreSQL</span><span>Deadlock-Free Balance Transfer + Safe Expand Step</span></div>
+          <button type="button" class="copy-btn">Copy</button>
+        </div>
+        <pre><code>-- Lock rows in deterministic sorted order so two transfers never cross paths.
+BEGIN;
+SELECT id, balance_cents
+FROM wallets
+WHERE tenant_id = $1 AND id IN ($2, $3)
+ORDER BY id ASC
+FOR UPDATE;
+
+-- Update both balances in memory/SQL, then commit quickly. No HTTP calls inside!
+UPDATE wallets SET balance_cents = balance_cents - $4 WHERE tenant_id = $1 AND id = $2;
+UPDATE wallets SET balance_cents = balance_cents + $4 WHERE tenant_id = $1 AND id = $3;
+COMMIT;
+
+-- Migration step 1 (expand): abort instead of stalling traffic if a lock is busy.
+SET lock_timeout = '3s';
+SET statement_timeout = '30s';
+ALTER TABLE orders ADD COLUMN external_ref TEXT; -- nullable = metadata-only in PG 11+
+
+-- Run outside BEGIN...COMMIT (autocommit) so writes stay unblocked:
+CREATE INDEX CONCURRENTLY idx_orders_tenant_external_ref
+  ON orders (tenant_id, external_ref);</code></pre>
+      </div>
+      <p>
+        Notice that both queries keep <code>tenant_id</code> in the <code>WHERE</code> clause and leading index column
+        (<a class="glossary-ref" href="../reference/glossary.html#postgres-indexing">PostgreSQL indexing</a>). Locking
+        rows in ascending ID order guarantees two transfers between the same pair of wallets wait cleanly in line rather
+        than forming a deadlock cycle.
+      </p>
+    </section>
+
+    <section class="wide-block" id="practice">
+      <h2>4. Runnable Code Practice</h2>
+      <div class="code-lab" data-lab-id="lab-45a"></div>
+      <div class="code-lab" data-lab-id="lab-45b"></div>
+    </section>
+
+    <section class="prose-col" id="quizzes">
+      <h2>5. Diagnostic Multiple-Choice Quizzes</h2>
+      <div class="quiz-suite" data-quiz-id="quiz-0045"></div>
+    </section>
+
+    <footer class="lesson-footer prose-col">
+      <h2>6. Primary Reading &amp; Next Steps</h2>
+      <div class="callout">
+        <div class="callout-title">Recommended Primary Source</div>
+        <p>
+          Read <a href="https://www.postgresql.org/docs/current/transaction-iso.html" target="_blank" rel="noopener"><strong>PostgreSQL: Transaction Isolation</strong></a>
+          and <a href="https://www.pgbouncer.org/features.html" target="_blank" rel="noopener"><strong>PgBouncer Features</strong></a>
+          (especially session vs. transaction pooling).
+        </p>
+      </div>
+      <div class="teacher-prompt-box">
+        <h3>Ask Your AI Teacher</h3>
+        <p>
+          Describe a table change you need to deploy to production and ask me to write the expand-and-contract steps without locking traffic.
+        </p>
+      </div>
+      <div class="nav-footer-links">
+        <a href="./0012-docker-k8s-pod-debugging-basics.html">&larr; Docker, Kubernetes Pod Debugging &amp; CI/CD Basics</a>
+        <a href="../master-plan.html">Master Plan</a>
+        <a href="./0046-redis-caching-queues-kafka-sqs.html">Next: Redis Caching &amp; Queues: SQS, RabbitMQ &amp; Kafka Basics &rarr;</a>
+      </div>
+    </footer>
+  </main>
+
+  <script src="../assets/practice-map.js"></script>
+  <script src="../assets/course-shell.js"></script>
+  <script src="../assets/code-lab.js"></script>
+  <script src="../assets/quiz-engine.js"></script>
+  <script>
+    (function () {
+      const LESSON_ID = "0045";
+      window.FDECourseProgress?.registerLessonTargets(LESSON_ID, 2, 4);
+
+      window.FDECodeLabs.register("lab-45a", {
+        lessonId: LESSON_ID,
+        title: "Lab 45A: Deadlock Lock-Order Checker",
+        language: "JavaScript",
+        filename: "planSafeLocks.js",
+        exportNames: ["planSafeLocks"],
+        briefHtml: `
+          <p>Implement <code>planSafeLocks(requestedIds, callsExternalApi)</code> to validate a transaction's locking plan without mutating the input array.</p>
+          <ul>
+            <li>If <code>callsExternalApi</code> is true, return <code>{ safe: false, lockOrder: [], reason: "external_io_in_tx" }</code>.</li>
+            <li>Deduplicate <code>requestedIds</code> and sort them in ascending lexicographical order (<code>a &lt; b ? -1 : a &gt; b ? 1 : 0</code>).</li>
+            <li>If <code>requestedIds</code> is empty, return <code>{ safe: true, lockOrder: [], reason: "no_locks" }</code>.</li>
+            <li>Otherwise return <code>{ safe: true, lockOrder: sortedUnique, reason: "ordered" }</code>.</li>
+          </ul>`,
+        starterCode: `function planSafeLocks(requestedIds, callsExternalApi) {
+  // Reject external I/O inside the transaction, deduplicate, and sort IDs ascending.
+  return { safe: false, lockOrder: [], reason: "todo" };
+}`,
+        solutionCode: `function planSafeLocks(requestedIds, callsExternalApi) {
+  if (callsExternalApi) {
+    return { safe: false, lockOrder: [], reason: "external_io_in_tx" };
+  }
+  const unique = [...new Set(requestedIds)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (unique.length === 0) {
+    return { safe: true, lockOrder: [], reason: "no_locks" };
+  }
+  return { safe: true, lockOrder: unique, reason: "ordered" };
+}`,
+        solutionExplanationHtml: "<strong>Why this works:</strong> Blocking external I/O inside a transaction prevents locks from staying held across slow network waits, while deduplicating and sorting IDs enforces one global lock order so two workers can never form a circular wait. Spreading a <code>Set</code> into a new array also guarantees the caller's input list is never mutated.",
+        hints: [
+          "Check callsExternalApi first before computing any lock order.",
+          "Use [...new Set(requestedIds)] to copy and deduplicate without mutating requestedIds, then sort with (a, b) => (a < b ? -1 : a > b ? 1 : 0).",
+          "Return reason 'no_locks' when the deduplicated array has length 0."
+        ],
+        tests: [
+          {
+            name: "Rejects external HTTP calls inside a transaction",
+            run(api, assert) {
+              assert.deepEqual(
+                api.planSafeLocks(["o-2", "o-1"], true),
+                { safe: false, lockOrder: [], reason: "external_io_in_tx" }
+              );
+            }
+          },
+          {
+            name: "Deduplicates and sorts IDs ascending",
+            run(api, assert) {
+              assert.deepEqual(
+                api.planSafeLocks(["o-3", "o-1", "o-2", "o-1"], false),
+                { safe: true, lockOrder: ["o-1", "o-2", "o-3"], reason: "ordered" }
+              );
+            }
+          },
+          {
+            name: "Handles empty lock list safely",
+            run(api, assert) {
+              assert.deepEqual(
+                api.planSafeLocks([], false),
+                { safe: true, lockOrder: [], reason: "no_locks" }
+              );
+            }
+          },
+          {
+            name: "Does not mutate input array and handles duplicate-only input",
+            run(api, assert) {
+              const input = ["w-9", "w-2", "w-9"];
+              const before = JSON.stringify(input);
+              assert.deepEqual(
+                api.planSafeLocks(input, false),
+                { safe: true, lockOrder: ["w-2", "w-9"], reason: "ordered" }
+              );
+              assert.equal(JSON.stringify(input), before);
+            }
+          }
+        ]
+      });
+
+      window.FDECodeLabs.register("lab-45b", {
+        lessonId: LESSON_ID,
+        title: "Lab 45B: Connection Pool & Safe Migration Gate",
+        language: "JavaScript",
+        filename: "checkDbRollout.js",
+        exportNames: ["checkDbRollout"],
+        briefHtml: `
+          <p>Implement <code>checkDbRollout({ pods, poolPerPod, maxConnections, reserve, migration })</code>.</p>
+          <ul>
+            <li>Compute <code>totalConnections = pods * poolPerPod</code> and <code>budget = maxConnections - reserve</code>.</li>
+            <li>Add issue <code>"pool_exhaustion"</code> if <code>totalConnections &gt; budget</code>.</li>
+            <li>If <code>migration</code> exists:
+              <ul>
+                <li>Add <code>"missing_lock_timeout"</code> if <code>!migration.hasLockTimeout</code>.</li>
+                <li>Add <code>"unsafe_drop_or_rename"</code> if <code>migration.op === "drop_column" || migration.op === "rename_column"</code> and <code>!migration.contractPhase</code>.</li>
+                <li>Add <code>"concurrent_index_in_tx"</code> if <code>migration.op === "create_index_concurrently"</code> and <code>migration.inTransaction</code>.</li>
+              </ul>
+            </li>
+            <li>Return <code>{ ok: issues.length === 0, totalConnections, budget, issues }</code>.</li>
+          </ul>`,
+        starterCode: `function checkDbRollout({ pods, poolPerPod, maxConnections, reserve, migration }) {
+  const issues = [];
+  const totalConnections = pods * poolPerPod;
+  const budget = maxConnections - reserve;
+  return { ok: false, totalConnections, budget, issues };
+}`,
+        solutionCode: `function checkDbRollout({ pods, poolPerPod, maxConnections, reserve, migration }) {
+  const issues = [];
+  const totalConnections = pods * poolPerPod;
+  const budget = maxConnections - reserve;
+  if (totalConnections > budget) issues.push("pool_exhaustion");
+  if (migration) {
+    if (!migration.hasLockTimeout) issues.push("missing_lock_timeout");
+    if ((migration.op === "drop_column" || migration.op === "rename_column") && !migration.contractPhase) {
+      issues.push("unsafe_drop_or_rename");
+    }
+    if (migration.op === "create_index_concurrently" && migration.inTransaction) {
+      issues.push("concurrent_index_in_tx");
+    }
+  }
+  return { ok: issues.length === 0, totalConnections, budget, issues };
+}`,
+        solutionExplanationHtml: "<strong>Why this works:</strong> Collecting every violation into one <code>issues</code> list lets a CI gate report all rollout hazards in a single run. Enforcing <code>totalConnections &lt;= maxConnections - reserve</code> preserves headroom for admin and migration sessions, while guarding <code>lock_timeout</code>, contract-phase drops, and non-transactional <code>CONCURRENTLY</code> index builds stops the three most common PostgreSQL deploy outages.",
+        hints: [
+          "Compare totalConnections strictly greater than budget (equal fits within budget).",
+          "Guard all migration checks with if (migration) so callers can pass null when deploying code without DDL.",
+          "Contract-phase drops or renames are allowed only when migration.contractPhase is true."
+        ],
+        tests: [
+          {
+            name: "Passes safe pool sizing and expand migration",
+            run(api, assert) {
+              assert.deepEqual(
+                api.checkDbRollout({
+                  pods: 4, poolPerPod: 10, maxConnections: 100, reserve: 20,
+                  migration: { op: "add_nullable_column", hasLockTimeout: true, inTransaction: true, contractPhase: false }
+                }),
+                { ok: true, totalConnections: 40, budget: 80, issues: [] }
+              );
+            }
+          },
+          {
+            name: "Catches pool exhaustion and unsafe column rename",
+            run(api, assert) {
+              assert.deepEqual(
+                api.checkDbRollout({
+                  pods: 12, poolPerPod: 10, maxConnections: 100, reserve: 10,
+                  migration: { op: "rename_column", hasLockTimeout: false, inTransaction: true, contractPhase: false }
+                }),
+                { ok: false, totalConnections: 120, budget: 90, issues: ["pool_exhaustion", "missing_lock_timeout", "unsafe_drop_or_rename"] }
+              );
+            }
+          },
+          {
+            name: "Catches concurrent index inside a transaction",
+            run(api, assert) {
+              assert.deepEqual(
+                api.checkDbRollout({
+                  pods: 2, poolPerPod: 5, maxConnections: 50, reserve: 10,
+                  migration: { op: "create_index_concurrently", hasLockTimeout: true, inTransaction: true, contractPhase: false }
+                }),
+                { ok: false, totalConnections: 10, budget: 40, issues: ["concurrent_index_in_tx"] }
+              );
+            }
+          },
+          {
+            name: "Allows exact connection budget, null migration, and contract-phase drop",
+            run(api, assert) {
+              assert.deepEqual(
+                api.checkDbRollout({
+                  pods: 8, poolPerPod: 10, maxConnections: 100, reserve: 20,
+                  migration: null
+                }),
+                { ok: true, totalConnections: 80, budget: 80, issues: [] }
+              );
+              assert.deepEqual(
+                api.checkDbRollout({
+                  pods: 4, poolPerPod: 5, maxConnections: 50, reserve: 10,
+                  migration: { op: "drop_column", hasLockTimeout: true, inTransaction: true, contractPhase: true }
+                }),
+                { ok: true, totalConnections: 20, budget: 40, issues: [] }
+              );
+            }
+          }
+        ]
+      });
+
+      window.FDEQuizzes.register("quiz-0045", {
+        lessonId: LESSON_ID,
+        items: [
+          {
+            id: "q1",
+            tag: "Isolation Levels",
+            prompt: "Under PostgreSQL's default `READ COMMITTED` isolation, one transaction runs `SELECT sum(amount)` twice while another transaction commits a new order between the two reads. What happens?",
+            options: [
+              "Both queries always return the exact same frozen transaction snapshot total.",
+              "The second query can return a higher total than the first.",
+              "PostgreSQL blocks the committing writer until the first reading transaction finishes.",
+              "PostgreSQL aborts the reading transaction immediately with a serialization error code."
+            ],
+            correctIndex: 1,
+            summary: "`READ COMMITTED` takes a fresh snapshot per SQL statement, not per transaction.",
+            optionFeedback: [
+              "A single frozen snapshot across the whole transaction requires `REPEATABLE READ` or `SERIALIZABLE`.",
+              "Right. Each statement sees everything committed before that statement starts, so totals can change mid-transaction.",
+              "Readers do not block writers under PostgreSQL's MVCC design.",
+              "Serialization errors (`40001`) occur under `SERIALIZABLE` or write conflicts in `REPEATABLE READ`, not plain reads in `READ COMMITTED`."
+            ]
+          },
+          {
+            id: "q2",
+            tag: "Deadlocks",
+            prompt: "Two background workers frequently deadlock while transferring balances between pairs of wallets. Which code change eliminates this deadlock pattern reliably?",
+            options: [
+              "Raise the connection pool limit per pod so waiters finish sooner.",
+              "Switch the transaction isolation level from READ COMMITTED to REPEATABLE READ.",
+              "Sort and lock both wallet IDs in ascending order every time.",
+              "Wrap both balance updates in separate implicit autocommit SQL statements instead."
+            ],
+            correctIndex: 2,
+            summary: "A consistent global lock order prevents circular waits while keeping both updates atomic.",
+            optionFeedback: [
+              "More connections increase concurrency and contention without breaking circular lock waits.",
+              "Higher isolation levels do not stop opposite-order row locks from deadlocking, and add serialization retries.",
+              "Right. When every worker requests the lower wallet ID first, one waits cleanly in line instead of forming a cycle.",
+              "Splitting the transfer into two separate transactions breaks atomicity, so a crash mid-way loses or duplicates money."
+            ]
+          },
+          {
+            id: "q3",
+            tag: "Connection Pooling",
+            prompt: "An API scales from 4 pods to 30 pods, and PostgreSQL hits `too many connections` and CPU thrashing. Why does PgBouncer in transaction-pooling mode fix this?",
+            options: [
+              "Idle client sessions share a smaller pool of real server backends.",
+              "PgBouncer caches repeated read query results in memory before hitting Postgres.",
+              "Transaction pooling automatically routes read queries to standby replicas without config.",
+              "Each pod still holds one dedicated Postgres process for its lifetime."
+            ],
+            correctIndex: 0,
+            summary: "Transaction pooling decouples client connection counts from Postgres backend processes.",
+            optionFeedback: [
+              "Right. A backend process is leased only while a transaction runs and immediately returned on commit, capping Postgres RAM and CPU contention.",
+              "PgBouncer pools connections rather than caching SQL query results.",
+              "PgBouncer does not automatically split reads and writes across replicas.",
+              "Holding one backend per client lifetime describes direct connections or session pooling, not transaction pooling."
+            ]
+          },
+          {
+            id: "q4",
+            tag: "Zero-Downtime Migrations",
+            prompt: "You need to rename `orders.cust_ref` to `orders.external_ref` while 12 API pods serve live traffic during a rolling deploy. Which rollout sequence avoids errors?",
+            options: [
+              "Run ALTER TABLE RENAME inside a transaction with a short lock timeout.",
+              "Deploy the new pod code first, then rename the column immediately afterward.",
+              "Rename the column during off-peak traffic and rely on client retry loops.",
+              "Add the column, dual-write, backfill, switch reads, then drop the old one."
+            ],
+            correctIndex: 3,
+            summary: "Expand-and-contract keeps both old and new pod versions valid throughout every rolling deploy.",
+            optionFeedback: [
+              "A lock timeout prevents a lock queue stall, but once the rename succeeds every still-running old pod fails querying `cust_ref`.",
+              "The new pods crash before the rename runs because `external_ref` does not exist yet.",
+              "Retries do not fix a missing column name; requests keep failing until every old pod is replaced.",
+              "Right. Old pods keep reading `cust_ref` while new pods roll out, and the old column is dropped only after zero readers remain."
+            ]
+          }
+        ]
+      });
+    })();
+  </script>
+</body>
+</html>

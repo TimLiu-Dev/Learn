@@ -1,9 +1,10 @@
 # Teaching notes
 
 ## The learner
-- Junior Android developer. Goal: mid-level FDE in 2027, then senior through real work. See `MISSION.md`.
+- Junior Android developer, already studying Spring Boot (noted 2026-12-27). Goal: mid-level FDE in 2027, then senior through real work. See `MISSION.md`.
 - Wants: a master plan as the map, code that runs inside the lesson, checks, hints, a final answer, quizzes that explain every option, and projects for the CV.
-- Has not started the lessons yet (2026-12-24).
+- Has not started the lessons yet (2026-12-27).
+- Course now has 4 stages (60 lessons total): Stage 1 (32 mid-level FDE core lessons in Python/FastAPI/Postgres/AI/customers — the primary job-ready target), Stage 2 (18 senior FDE rigor lessons), Stage 3 (5 parallel/post-Stage-1 JVM/Spring Boot 4.1/Spring AI 2.0.2/Next.js bridge lessons), and Stage 4 (5 optional post-Stage-1 On-Device Android AI lessons, Path C-over-A). Also includes `reference/fde-cli-and-debugging.html` as a printable customer-site cheat sheet.
 
 ## Tone
 - Plain words and short sentences. Compare with Kotlin or Android when it really helps.

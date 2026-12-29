@@ -137,7 +137,31 @@
       reviewRecorded = true;
       const allRight = answers.every(Boolean);
       lesson.review.stage = allRight ? Math.min(lesson.review.stage + 1, REVIEW_DAYS.length - 1) : 0;
-      lesson.review.dueAt = now + (allRight ? REVIEW_DAYS[lesson.review.stage] : 1) * DAY_MS;
+      const waitDays = allRight ? REVIEW_DAYS[lesson.review.stage] : 1;
+      lesson.review.dueAt = now + waitDays * DAY_MS;
+      this.updateReviewBanner(allRight, waitDays);
+    },
+
+    updateReviewBanner(allRight, waitDays) {
+      const banner = document.querySelector("[data-review-banner]");
+      if (!banner) return;
+      banner.className = `callout ${allRight ? "pass" : "warn"}`;
+      banner.innerHTML = allRight
+        ? `<div class="callout-title">Review complete</div><p>All questions answered correctly on the first try. Next review scheduled in <strong>${waitDays} days</strong>. <a href="../master-plan.html#reviews">Back to Master Plan</a>.</p>`
+        : `<div class="callout-title">Review recorded</div><p>One or more first answers missed. Scheduled again for <strong>tomorrow</strong> so the concept sticks. <a href="../master-plan.html#reviews">Back to Master Plan</a>.</p>`;
+    },
+
+    mountReviewBanner() {
+      if (!this.isReviewMode()) return;
+      const quizzes = document.getElementById("quizzes");
+      if (!quizzes || quizzes.querySelector("[data-review-banner]")) return;
+      const banner = document.createElement("div");
+      banner.setAttribute("data-review-banner", "");
+      banner.className = "callout";
+      banner.innerHTML = `<div class="callout-title">Spaced-Repetition Review Mode</div><p>Answer every question below from memory. Your first answer to each question schedules the next review (3, 10, or 30 days).</p>`;
+      const heading = quizzes.querySelector("h2");
+      if (heading && heading.nextSibling) quizzes.insertBefore(banner, heading.nextSibling);
+      else quizzes.prepend(banner);
     },
 
     setPracticeDone(lessonId, done) {
@@ -192,21 +216,40 @@
     hydrateMasterPlanBadges() {
       const badges = document.querySelectorAll("[data-master-lesson-status]");
       let completedCount = 0;
+      const stageTotals = {};
+      const stageDone = {};
       badges.forEach((el) => {
         const lessonId = el.getAttribute("data-master-lesson-status");
+        const stage = el.closest("section[id^='stage-']")?.id?.replace("stage-", "") || "";
+        if (stage) {
+          stageTotals[stage] = (stageTotals[stage] || 0) + 1;
+          stageDone[stage] = stageDone[stage] || 0;
+        }
         const s = this.getLessonSummary(lessonId);
-        if (s.complete) completedCount += 1;
         if (s.complete) {
+          completedCount += 1;
+          if (stage) stageDone[stage] += 1;
           el.className = "badge badge-done";
           el.textContent = "Completed";
-        } else if (s.labsPassed > 0 || s.quizzesCorrect > 0) {
+        } else if (s.labsPassed > 0 || s.quizzesCorrect > 0 || s.practiceDone) {
           el.className = "badge badge-ready";
-          el.textContent = `In Progress (${s.labsPassed}/${s.labsTotal} Labs · ${s.quizzesCorrect}/${s.quizzesTotal} Quiz)`;
+          const practiceSuffix = s.needsPractice ? (s.practiceDone ? " · Practice done" : " · Practice to do") : "";
+          el.textContent = `In Progress (${s.labsPassed}/${s.labsTotal} Labs · ${s.quizzesCorrect}/${s.quizzesTotal} Quiz${practiceSuffix})`;
         }
+      });
+      document.querySelectorAll("[data-stage-progress]").forEach((el) => {
+        const stage = el.getAttribute("data-stage-progress");
+        const total = stageTotals[stage] || 0;
+        const done = stageDone[stage] || 0;
+        if (total > 0) el.textContent = `${done} / ${total} done`;
       });
       const overallEl = document.querySelector("[data-overall-progress]");
       if (overallEl && badges.length > 0) {
-        overallEl.textContent = `${completedCount} / ${badges.length} lessons done`;
+        if (stageTotals["1"]) {
+          overallEl.textContent = `Stage 1: ${stageDone["1"] || 0}/${stageTotals["1"]} · Total: ${completedCount}/${badges.length}`;
+        } else {
+          overallEl.textContent = `${completedCount} / ${badges.length} lessons done`;
+        }
       }
 
       document.querySelectorAll("[data-skill-lessons]").forEach((node) => {
@@ -231,7 +274,7 @@
       if (!box) return;
       const due = this.getDueReviews();
       if (!due.length) {
-        box.textContent = "Nothing is due. A finished lesson comes back after 3, 10 and 30 days.";
+        box.innerHTML = "<p>Nothing is due. A finished lesson comes back after 3, 10 and 30 days.</p>";
         return;
       }
       box.innerHTML = "";
@@ -243,6 +286,84 @@
         link.href = `${source.getAttribute("href")}?review=1#quizzes`;
         link.textContent = source.textContent;
         box.appendChild(link);
+      });
+    },
+
+    renderNextLesson() {
+      const descEl = document.querySelector("[data-next-lesson-desc]");
+      const linkEl = document.querySelector("[data-next-lesson-link]");
+      if (!descEl || !linkEl) return;
+      const stage1Rows = [...document.querySelectorAll("#stage-1 [data-lesson-row]")];
+      const allRows = [...document.querySelectorAll("[data-lesson-row]")];
+      if (!allRows.length) return;
+      const nextStage1 = stage1Rows.find((a) => !this.getLessonSummary(a.getAttribute("data-lesson-row")).complete);
+      if (nextStage1) {
+        const idx = stage1Rows.indexOf(nextStage1) + 1;
+        const id = nextStage1.getAttribute("data-lesson-row");
+        const s = this.getLessonSummary(id);
+        const started = s.labsPassed > 0 || s.quizzesCorrect > 0 || s.practiceDone;
+        descEl.textContent = `Stage 1 · Step ${idx} of ${stage1Rows.length}: ${nextStage1.textContent}`;
+        linkEl.href = nextStage1.getAttribute("href");
+        linkEl.textContent = `${started ? "Resume" : idx === 1 ? "Start" : "Continue"} Step ${idx} →`;
+        return;
+      }
+      const nextAny = allRows.find((a) => !this.getLessonSummary(a.getAttribute("data-lesson-row")).complete);
+      if (nextAny) {
+        descEl.textContent = `Stage 1 complete (ready to apply!). Next optional lesson: ${nextAny.textContent}`;
+        linkEl.href = nextAny.getAttribute("href");
+        linkEl.textContent = "Open Next Lesson →";
+      } else {
+        descEl.textContent = "All 60 lessons across all 4 stages completed.";
+        linkEl.href = "#projects";
+        linkEl.textContent = "Review Your Projects →";
+      }
+    },
+
+    installProgressBackup() {
+      const exportBtn = document.querySelector("[data-export-progress]");
+      const importBtn = document.querySelector("[data-import-progress]");
+      const fileInput = document.querySelector("[data-import-input]");
+      const statusEl = document.querySelector("[data-backup-status]");
+      if (!exportBtn || !importBtn || !fileInput) return;
+
+      const say = (msg) => {
+        if (statusEl) statusEl.textContent = msg;
+      };
+
+      exportBtn.addEventListener("click", () => {
+        const payload = JSON.stringify(loadState(), null, 2);
+        const blob = new Blob([payload], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        const day = new Date().toISOString().slice(0, 10);
+        a.href = url;
+        a.download = `fde-progress-${day}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        say(`Exported fde-progress-${day}.json`);
+      });
+
+      importBtn.addEventListener("click", () => fileInput.click());
+      fileInput.addEventListener("change", async () => {
+        const file = fileInput.files?.[0];
+        if (!file) return;
+        try {
+          const parsed = JSON.parse(await file.text());
+          if (!parsed || typeof parsed !== "object" || typeof parsed.lessons !== "object") {
+            throw new Error("Invalid progress file");
+          }
+          saveState(parsed);
+          this.hydrateMasterPlanBadges();
+          this.renderDueReviews();
+          this.renderNextLesson();
+          say(`Restored ${Object.keys(parsed.lessons).length} lesson record(s).`);
+        } catch (_) {
+          say("Could not read file — choose a valid fde-progress JSON backup.");
+        } finally {
+          fileInput.value = "";
+        }
       });
     }
   };
@@ -293,6 +414,9 @@
     installCopyButtons();
     ProgressAPI.hydrateMasterPlanBadges();
     ProgressAPI.renderDueReviews();
+    ProgressAPI.renderNextLesson();
+    ProgressAPI.installProgressBackup();
+    ProgressAPI.mountReviewBanner();
     mountPractice();
     document.querySelectorAll("[data-lesson-progress]").forEach((el) => {
       const id = el.getAttribute("data-lesson-progress");

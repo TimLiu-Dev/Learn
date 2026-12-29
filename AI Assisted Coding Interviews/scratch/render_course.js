@@ -8,7 +8,7 @@ const BANNED_SUBSTRINGS = [
   "— wait:",
   "— wait,",
   "Let's return a Object.create",
-  "EncryptedSharedPreferences",
+  "Store tokens in EncryptedSharedPreferences",
 ];
 
 function esc(str) {

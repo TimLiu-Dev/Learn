@@ -30,5 +30,6 @@ public class BookingMockTest {
         else { failed++; System.out.println("FAIL: coupon math wrong"); }
 
         System.out.printf("Summary: %d passed, %d failed%n", passed, failed);
+        if (failed > 0) System.exit(1);
     }
 }

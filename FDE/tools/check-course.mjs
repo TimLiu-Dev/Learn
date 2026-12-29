@@ -10,15 +10,27 @@ const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
 const htmlIn = (dir) => fs.readdirSync(path.join(root, dir)).filter((f) => f.endsWith(".html")).sort().map((f) => `${dir}/${f}`);
 
 const lessons = htmlIn("lessons");
-const pages = [...lessons, ...htmlIn("reference"), "master-plan.html"];
+const pages = [...lessons, ...htmlIn("reference"), ...htmlIn("projects"), "master-plan.html"];
 const problems = [];
 const report = (file, message) => problems.push(`${file}: ${message}`);
+
+// Raw Markdown backticks in HTML prose (outside script/style/pre/code)
+for (const page of pages) {
+  const body = read(page)
+    .replace(/<script[\s\S]*?<\/script>/g, "")
+    .replace(/<style[\s\S]*?<\/style>/g, "")
+    .replace(/<pre[\s\S]*?<\/pre>/g, "")
+    .replace(/<code[\s\S]*?<\/code>/g, "");
+  const rawTicks = [...body.matchAll(/`[^`]+`/g)].map((m) => m[0]);
+  if (rawTicks.length) report(page, `raw Markdown backticks in HTML prose: ${rawTicks.join(", ")}`);
+}
 
 // Links and anchors
 const idsOf = (file) => new Set([...fs.readFileSync(file, "utf8").matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
 for (const page of pages) {
   for (const [, url] of read(page).matchAll(/(?:href|src)="([^"]+)"/g)) {
     if (/^(https?:|mailto:|data:)/.test(url) || url.includes("${")) continue;
+    if (/\.md(?:#|$)/.test(url)) report(page, `raw Markdown link in HTML (use rendered HTML guide): ${url}`);
     const [target, anchor] = url.split("#");
     const file = target ? path.resolve(root, path.dirname(page), target.split("?")[0]) : path.join(root, page);
     if (!fs.existsSync(file)) report(page, `broken link ${url}`);
@@ -36,6 +48,16 @@ for (const page of lessons) {
   const id = path.basename(page).slice(0, 4);
   if (only && id !== only) continue;
   const html = read(page);
+  const h2Nums = [...html.matchAll(/<h2[^>]*>([\s\S]*?)<\/h2>/g)]
+    .map((m) => m[1].replace(/<[^>]+>/g, "").trim().match(/^(\d+)\./)?.[1])
+    .filter(Boolean);
+  const expectedH2 = h2Nums.map((_, i) => String(i + 1));
+  if (h2Nums.length > 0 && JSON.stringify(h2Nums) !== JSON.stringify(expectedH2)) {
+    report(page, `broken h2 section numbering: ${h2Nums.join(", ")}`);
+  }
+  if (!/glossary\.html#/.test(html)) {
+    report(page, "missing glossary reference link (../reference/glossary.html#...)");
+  }
   const foundLabs = {}, foundQuizzes = {};
   let targets;
   const lessonWindow = {
@@ -59,6 +81,8 @@ for (const page of lessons) {
     labs++;
     if (lab.lessonId !== id) report(page, `${key} has lessonId ${lab.lessonId}`);
     if (lab.tests.length < 3) report(page, `${key} has only ${lab.tests.length} check(s)`);
+    if (!lab.solutionExplanationHtml || !lab.solutionExplanationHtml.trim()) report(page, `${key} is missing solutionExplanationHtml`);
+    if (!Array.isArray(lab.hints) || lab.hints.length < 3) report(page, `${key} has fewer than 3 hints (${lab.hints?.length || 0})`);
     const solved = await engineWindow.run(lab.solutionCode, lab.exportNames, lab.tests);
     for (const r of solved.results) if (!r.passed) report(page, `${key} reference answer fails "${r.name}": ${r.error}`);
     const start = await engineWindow.run(lab.starterCode, lab.exportNames, lab.tests);

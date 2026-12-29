@@ -17,9 +17,9 @@
       <a href="../index.html" class="nav-btn">&larr; Master Plan</a>
       <a href="0034-capstone-firmware-and-kernel-bsp.html" class="nav-btn">&larr; Lesson 0034</a>
       <a href="../reference/0002-aaos-vhal-rust-cheat-sheet.html" class="nav-btn">📄 Ref #2</a>
-      <div class="nav-breadcrumb">Track 09 &bull; <span>Lesson 0035</span></div>
+      <div class="nav-breadcrumb">Phase 5B &bull; <span>Lesson 0035</span></div>
     </div><div class="nav-status-pills">
-      <div id="status-read" class="status-pill completed"><span>📖 Theory Read</span></div>
+      <div id="status-read" class="status-pill"><span>📖 Theory Read</span></div>
       <div id="status-practice" class="status-pill"><span>⚡ Practice Passed</span></div>
       <div id="status-quiz" class="status-pill"><span>🎯 Quizzes Passed</span></div>
     </div>
@@ -42,7 +42,7 @@
           In device driver programming, data exists as untyped byte buffers in kernel memory. If a user space app interprets byte offsets incorrectly, data corrupts without compiler warnings.
         </p>
         <p style="margin-bottom:0; font-size:0.95rem;">
-          In <strong>AOSP 17 Systems Architecture</strong>, your C++ and Rust <code>IFitnessTelemetry</code> vendor AIDL HAL acts as the authoritative type-safe bridge: it reads the binary stream from your Raspberry Pi 4 telemetry daemon (<code>/dev/telemetry_sensor</code> + ESP32-S3 UART), validates CRC-16 checksums, maps raw fields into typed <code>TelemetrySnapshot</code> parcels, and fires AIDL callbacks to Jetpack Compose at 60 FPS!
+          In <strong>AOSP 17 Systems Architecture</strong>, your C++ and Rust <code>IFitnessTelemetry</code> vendor AIDL HAL acts as the authoritative type-safe bridge: it reads the binary stream from your Raspberry Pi 4 telemetry daemon (which merges <code>/dev/telemetry_sensor</code> + ESP32-S3 UART), validates CRC-16 checksums, maps raw fields into typed <code>TelemetrySnapshot</code> parcels, and fires AIDL callbacks that feed your Jetpack Compose UI!
         </p>
       </div>
     </header>
@@ -60,66 +60,109 @@
     TelemetrySnapshot::TelemetrySnapshot,
 };
 use binder::{BinderFeatures, Interface, ProcessState, Result as BinderResult, Strong};
+use rust_gateway::crc16_ccitt; // Lab 03 crate: same CRC as the C firmware
 use std::io::Read;
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::{thread, time::Duration};
 
-const PI4_TELEM_ADDR: &amp;str = "10.0.2.2:9100"; // Host-forwarded Pi 4 Phase 5A daemon socket
+// Your Pi 4's LAN IP + daemon port. Cuttlefish reaches your LAN through the host's NAT.
+const PI4_TELEM_ADDR: &amp;str = "192.168.1.50:9100";
 const PACKET_SIZE: usize = 16;
 const SYNC_BYTE_0: u8 = 0xAA;
 const SYNC_BYTE_1: u8 = 0x55;
 
+type Callbacks = Arc&lt;Mutex&lt;Vec&lt;Strong&lt;dyn ITelemetryCallback&gt;&gt;&gt;&gt;;
+type Latest = Arc&lt;Mutex&lt;TelemetrySnapshot&gt;&gt;;
+
 struct FitnessTelemetryService {
-    callbacks: Arc&lt;Mutex&lt;Vec&lt;Strong&lt;dyn ITelemetryCallback&gt;&gt;&gt;&gt;,
+    callbacks: Callbacks,
+    latest: Latest,
 }
 
 impl Interface for FitnessTelemetryService {}
 impl IFitnessTelemetry for FitnessTelemetryService {
+    fn getLatestSnapshot(&amp;self) -&gt; BinderResult&lt;TelemetrySnapshot&gt; {
+        Ok(self.latest.lock().unwrap().clone())
+    }
     fn registerCallback(&amp;self, callback: &amp;Strong&lt;dyn ITelemetryCallback&gt;) -&gt; BinderResult&lt;()&gt; {
-        let mut list = self.callbacks.lock().unwrap();
-        list.push(callback.clone());
-        Ok(())
+        self.callbacks.lock().unwrap().push(callback.clone());
+        Ok(()) // Exercise: use linkToDeath (Lesson 0022) to remove crashed clients
     }
 }
 
-fn start_pi4_socket_reader(callbacks: Arc&lt;Mutex&lt;Vec&lt;Strong&lt;dyn ITelemetryCallback&gt;&gt;&gt;&gt;) {
-    thread::spawn(move || {
-        let mut stream = TcpStream::connect(PI4_TELEM_ADDR)
-            .expect("Failed to reach Phase 5A Pi 4 telemetry daemon");
-        let mut buffer = [0u8; PACKET_SIZE];
+// Returns one valid frame. On bad sync or CRC, slides forward one byte and tries again.
+fn read_frame(stream: &amp;mut impl Read) -&gt; std::io::Result&lt;[u8; PACKET_SIZE]&gt; {
+    let mut buffer = [0u8; PACKET_SIZE];
+    stream.read_exact(&amp;mut buffer)?;
+    loop {
+        if buffer[0] == SYNC_BYTE_0 &amp;&amp; buffer[1] == SYNC_BYTE_1 {
+            let expected_crc = u16::from_be_bytes([buffer[14], buffer[15]]);
+            if crc16_ccitt(&amp;buffer[..14]) == expected_crc {
+                return Ok(buffer);
+            }
+            log::warn!("CRC mismatch! Corrupted telemetry frame dropped.");
+        }
+        buffer.rotate_left(1);
+        stream.read_exact(&amp;mut buffer[PACKET_SIZE - 1..])?;
+    }
+}
 
-        loop {
-            if stream.read_exact(&amp;mut buffer).is_ok() {
-                if buffer[0] != SYNC_BYTE_0 || buffer[1] != SYNC_BYTE_1 {
-                    continue;
-                }
-                let expected_crc = ((buffer[14] as u16) &lt;&lt; 8) | (buffer[15] as u16);
-                if expected_crc != compute_crc16(&amp;buffer[0..14]) {
-                    log::warn!("CRC mismatch! Corrupted telemetry frame dropped.");
-                    continue;
-                }
-                let raw_speed = ((buffer[4] as u16) &lt;&lt; 8) | (buffer[5] as u16);
-                let snap = TelemetrySnapshot {
-                    speedKmh: (raw_speed as f32) / 100.0,
-                    busVoltageMv: (((buffer[6] as i32) &lt;&lt; 8) | (buffer[7] as i32)),
-                    tempCelsius: buffer[9] as i32,
+fn start_pi4_socket_reader(callbacks: Callbacks, latest: Latest) {
+    thread::spawn(move || loop {
+        if let Ok(mut stream) = TcpStream::connect(PI4_TELEM_ADDR) {
+            while let Ok(frame) = read_frame(&amp;mut stream) {
+                let snap = {
+                    let mut s = latest.lock().unwrap();
+                    match frame[3] {
+                        0x01 =&gt; { // Dynamics frame from the ESP32-S3
+                            s.speedKmh = u16::from_be_bytes([frame[4], frame[5]]) as f32 / 100.0;
+                            s.rpm = u16::from_be_bytes([frame[6], frame[7]]) as i32;
+                            s.tempCelsius = frame[9] as i8 as i32; // i8 first keeps the minus sign
+                        }
+                        0x02 =&gt; { // Power frame from the Pi's INA226 driver
+                            s.busVoltageMv = u16::from_be_bytes([frame[10], frame[11]]) as i32;
+                        }
+                        _ =&gt; continue,
+                    }
+                    s.clone()
                 };
-                // Snapshot listeners cleanly, drop Mutex BEFORE Binder IPC to prevent deadlock!
+                // Copy the listener list, drop the Mutex BEFORE Binder IPC to prevent deadlock!
                 let active = { callbacks.lock().unwrap().clone() };
                 for cb in active.iter() {
                     let _ = cb.onTelemetryUpdate(&amp;snap);
                 }
             }
         }
+        thread::sleep(Duration::from_secs(1)); // Pi offline or link dropped: retry
     });
+}
+
+fn main() {
+    let callbacks = Callbacks::default();
+    let latest = Latest::default();
+    start_pi4_socket_reader(callbacks.clone(), latest.clone());
+
+    let service = BnFitnessTelemetry::new_binder(
+        FitnessTelemetryService { callbacks, latest },
+        BinderFeatures::default(),
+    );
+    binder::add_service(
+        "vendor.dev.hardware.fitnesstelemetry.IFitnessTelemetry/default",
+        service.as_binder(),
+    )
+    .expect("Service not in the VINTF manifest, or blocked by SELinux");
+    ProcessState::join_thread_pool();
 }</code></pre>
+      <p>
+        Do not use <code>10.0.2.2</code> here. That address is the host only in the Android Studio emulator, not in Cuttlefish. The TCP connection also needs the SELinux rules from Lesson 0024e.
+      </p>
     </section>
 
     <section>
       <h2>2. Jetpack Compose Hardware Telemetry Dashboard (AOSP 17)</h2>
       <p>
-        A privileged Kotlin Jetpack Compose system app (or framework <code>SystemService</code> client) collects telemetry snapshots from <code>IFitnessTelemetry</code> via Binder and renders smooth 60 FPS gauges:
+        A privileged Kotlin Jetpack Compose system app (or framework <code>SystemService</code> client) collects telemetry snapshots from <code>IFitnessTelemetry</code> via Binder (<code>ServiceManager.waitForDeclaredService()</code>, a hidden API, so the app is built inside AOSP and signed with the platform key) and renders smooth 60 FPS gauges:
       </p>
 
       <div class="code-block-header"><span>TelemetryDashboard.kt</span><span>Jetpack Compose (AOSP 17 System App)</span></div>
@@ -162,10 +205,10 @@ fun TelemetryDashboard(viewModel: TelemetryViewModel = viewModel()) {
     <section class="interactive-section">
       <div class="interactive-header">
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-        <h3>Interactive Systems Workbench: Rust VHAL Frame Parser & Dispatcher</h3>
+        <h3>Interactive Systems Workbench: Rust HAL Frame Parser & Dispatcher</h3>
       </div>
       <p style="font-size:0.95rem; color:var(--text-secondary); margin-bottom:1rem;">
-        Implement the Rust packet verification routine: verify that the packet starts with sync bytes <code>[0xAA, 0x55]</code>, unpack the big-endian <code>speed_scaled</code> u16, divide by 100.0, and return the speed as <code>f32</code>. If framing is invalid, return -1.0.
+        Implement the Rust packet verification routine: verify that the packet starts with sync bytes <code>[0xAA, 0x55]</code>, unpack the big-endian <code>speed_scaled</code> u16, divide by 100.0, and return the speed as <code>Some(f32)</code>. If framing is invalid, return <code>None</code>. (The full version in <code>labs/03_rust_gateway</code> also checks the length and the CRC.)
       </p>
 
       <div class="code-block-header"><span>vhal_parser.rs</span><span>Validation Workbench</span></div>
@@ -207,39 +250,41 @@ pub fn parse_vhal_speed_packet(packet: &amp;[u8]) -&gt; Option&lt;f32&gt; {
     <section>
       <h2>Knowledge Retrieval & Systems Evaluation</h2>
       <p style="color:var(--text-secondary); font-size:0.95rem; margin-bottom:1.5rem;">
-        Test your understanding of AIDL callback dispatching and full-stack telemetry propagation. All options are crafted to equal length.
+        Test your understanding of AIDL callback dispatching and full-stack telemetry propagation.
       </p>
 
       <div class="quiz-card" id="quiz-1">
         <div class="quiz-number">Question 1 &bull; Mastery Verification</div>
         <div class="quiz-question">
-          1. What operational action should the Rust VHAL daemon take if an incoming SPI packet fails CRC-16 verification?
+          A frame has the correct sync bytes but a wrong CRC. What should the Rust HAL do?
         </div>
         <div class="quiz-options">
           <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(1, true, this)">
             <div class="option-radio"></div>
-            <span>It logs a warning and discards corrupted packets protecting speedometer data</span>
+            <span>Drop it, log a warning and resynchronise</span>
           </div>
           <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(1, false, this)">
             <div class="option-radio"></div>
-            <span>It triggers an immediate Android system reboot across all active processes</span>
+            <span>Use the speed but mark it uncertain</span>
           </div>
           <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(1, false, this)">
             <div class="option-radio"></div>
-            <span>It overwrites local flash partitions with zero bytes preventing future reads</span>
+            <span>Repair the wrong byte using the CRC</span>
           </div>
           <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(1, false, this)">
             <div class="option-radio"></div>
-            <span>It forwards corrupted speeds directly onto dashboard gauges without checksum checks</span>
+            <span>Ask the Pi to send that frame again</span>
           </div>
         </div>
         <div class="quiz-explanation" id="quiz-1-exp">
           <div class="why-correct"><strong>✓ Correct! (Option A: Drop corrupted frames & warn)</strong><br>
-            When CRC-16 fails (line noise or torn DMA read), dropping the corrupted packet prevents glitching driver-visible gauges to bogus speeds while recording a diagnostic warning.
+            When CRC-16 fails (line noise or a torn read), dropping the corrupted packet prevents glitching driver-visible gauges to bogus speeds while recording a diagnostic warning.
           </div>
           <div class="why-wrong">
-            <strong>Analysis of Distractors:</strong><br>
-            &bull; <em>Option B:</em> Rebooting the cockpit over one noisy SPI frame would violate availability.<br>&bull; <em>Option C:</em> Corrupting flash breaks the device.<br>&bull; <em>Option D:</em> Propagating invalid telemetry violates automotive data integrity.
+            <strong>Why the others fail:</strong><br>
+            &bull; <em>Option B:</em> You cannot tell which byte is wrong, so the speed may be nonsense.<br>
+            &bull; <em>Option C:</em> A CRC-16 finds errors. It is not used to correct them here.<br>
+            &bull; <em>Option D:</em> The protocol has no resend request, and a newer frame comes soon.
           </div>
         </div>
       </div>
@@ -247,33 +292,35 @@ pub fn parse_vhal_speed_packet(packet: &amp;[u8]) -&gt; Option&lt;f32&gt; {
       <div class="quiz-card" id="quiz-2">
         <div class="quiz-number">Question 2 &bull; Mastery Verification</div>
         <div class="quiz-question">
-          2. How does Jetpack Compose achieve smooth 60 FPS animation when receiving discrete vehicle telemetry updates?
+          The HAL sends a new speed 10 times per second. Why does the gauge still move smoothly at 60 FPS?
         </div>
         <div class="quiz-options">
-          <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(2, false, this)">
-            <div class="option-radio"></div>
-            <span>It redraws view hierarchies synchronously inside dedicated Linux kernel interrupt threads</span>
-          </div>
           <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(2, true, this)">
             <div class="option-radio"></div>
-            <span>It interpolates discrete speed states smoothly using hardware accelerated spring animations</span>
+            <span>Compose calculates in-between values for every frame</span>
           </div>
           <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(2, false, this)">
             <div class="option-radio"></div>
-            <span>It transmits raw display framebuffers over Bluetooth to remote cloud servers</span>
+            <span>Compose polls the HAL sixty times per second</span>
           </div>
           <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(2, false, this)">
             <div class="option-radio"></div>
-            <span>It halts CPU core clock oscillators between consecutive CAN bus packets</span>
+            <span>Binder repeats the last value for every frame</span>
+          </div>
+          <div class="quiz-option" onclick="SystemsQuiz.handleAnswer(2, false, this)">
+            <div class="option-radio"></div>
+            <span>The HAL sends extra values between CAN messages</span>
           </div>
         </div>
         <div class="quiz-explanation" id="quiz-2-exp">
-          <div class="why-correct"><strong>✓ Correct! (Option B: Hardware-accelerated animateFloatAsState interpolation)</strong><br>
-            Even if VHAL emits speed at 10 Hz, Compose's <code>animateFloatAsState(spring(...))</code> smoothly interpolates needle states per display VSYNC frame (60–120 FPS) on the RenderThread/GPU.
+          <div class="why-correct"><strong>✓ Correct! (Option A)</strong><br>
+            <code>animateFloatAsState</code> with a spring calculates a new value for each display frame between two updates. This happens on the UI thread. The RenderThread and the GPU then draw the result.
           </div>
           <div class="why-wrong">
-            <strong>Analysis of Distractors:</strong><br>
-            &bull; <em>Option A:</em> Compose UI renders in user space on the Android UI/RenderThread, never kernel IRQ threads.<br>&bull; <em>Option C:</em> Cockpit rendering is strictly local.<br>&bull; <em>Option D:</em> Halting the CPU would freeze the UI.
+            <strong>Why the others fail:</strong><br>
+            &bull; <em>Option B:</em> The HAL pushes values through a callback. Compose never polls it.<br>
+            &bull; <em>Option C:</em> Binder delivers each call once. Repeated values would still look jumpy.<br>
+            &bull; <em>Option D:</em> It only forwards what it receives. The smoothing happens in the UI.
           </div>
         </div>
       </div>
@@ -287,7 +334,7 @@ pub fn parse_vhal_speed_packet(packet: &amp;[u8]) -&gt; Option&lt;f32&gt; {
           Recommended Primary Sources to Read
         </div>
         <ul>
-        <li><strong>AOSP AIDL for HALs &amp; Cuttlefish:</strong> <a href="https://source.android.com/docs/core/architecture/aidl-hals" target="_blank" rel="noopener">source.android.com/docs/core/architecture/aidl-hals</a>.</li>
+        <li><strong>AOSP AIDL for HALs &amp; Cuttlefish:</strong> <a href="https://source.android.com/docs/core/architecture/aidl/aidl-hals" target="_blank" rel="noopener">source.android.com/docs/core/architecture/aidl/aidl-hals</a>.</li>
         <li><strong>Android Jetpack Compose State &amp; Animations:</strong> <a href="https://developer.android.com/develop/ui/compose" target="_blank" rel="noopener">developer.android.com/develop/ui/compose</a>.</li>
       </ul>
       </div>
@@ -298,7 +345,7 @@ pub fn parse_vhal_speed_packet(packet: &amp;[u8]) -&gt; Option&lt;f32&gt; {
           Ask Follow-Up Questions Anytime
         </div>
         <p style="font-size:0.95rem; margin-bottom:0;">
-          Want to see the SELinux policy rules (<code>hal_fitnesstelemetry_default.te</code>) required for Cuttlefish socket/Binder IPC, or jump straight to Lesson 0036 for Mid-Level Gate interview prep? Ask right here!
+          Want to see the <code>Android.bp</code> for this Rust service or the Kotlin client that registers the callback, or jump straight to Lesson 0036 for Mid-Level Gate interview prep? Ask right here!
         </p>
       </div>
     </section>
@@ -306,7 +353,7 @@ pub fn parse_vhal_speed_packet(packet: &amp;[u8]) -&gt; Option&lt;f32&gt; {
     <footer class="lesson-footer-nav">
       <a href="0034-capstone-firmware-and-kernel-bsp.html" class="nav-btn">&larr; Lesson 0034</a>
       <a href="0028e-ota-updates-mcuboot-rauc.html" style="color:var(--accent-cyan); font-weight:700; text-decoration:none;">
-        Phase 6 &bull; Lesson 0028e: A/B OTA &amp; MCUboot &rarr;
+        Phase 6 &bull; Lesson 0028e: A/B OTA Updates (MCUboot, RAUC &amp; Watchdog Rollback) &rarr;
       </a>
     </footer>
   </main>

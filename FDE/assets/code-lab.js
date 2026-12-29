@@ -159,6 +159,7 @@
     const initialCode = saved?.code ? saved.code : config.starterCode;
     let hintIndex = 0;
     let solutionVisible = false;
+    let solutionEverRevealed = false;
 
     container.innerHTML = `
       <div class="lab-header">
@@ -231,7 +232,8 @@
       const passedCount = results.filter((r) => r.passed).length;
       const allPassed = passedCount === results.length;
 
-      const isReference = normalizeCode(textarea.value) === normalizeCode(config.solutionCode);
+      const isReference =
+        solutionEverRevealed && normalizeCode(textarea.value) === normalizeCode(config.solutionCode);
       statusPill.textContent = !allPassed
         ? `${passedCount} / ${results.length} Passing`
         : isReference
@@ -281,7 +283,7 @@
               <button type="button" class="btn btn-ghost" data-load-solution>Load into Editor &amp; Run</button>
             </div>
             <pre><code>${escapeHtml(config.solutionCode)}</code></pre>
-            <div class="solution-why">${config.solutionExplanationHtml}</div>
+            ${config.solutionExplanationHtml ? `<div class="solution-why">${config.solutionExplanationHtml}</div>` : ""}
           </div>`;
       }
       assistEl.innerHTML = html;
@@ -289,6 +291,7 @@
       const loadBtn = assistEl.querySelector("[data-load-solution]");
       if (loadBtn) {
         loadBtn.addEventListener("click", () => {
+          solutionEverRevealed = true;
           textarea.value = config.solutionCode;
           execute();
         });
@@ -315,6 +318,7 @@
 
     solutionBtn.addEventListener("click", () => {
       solutionVisible = !solutionVisible;
+      if (solutionVisible) solutionEverRevealed = true;
       solutionBtn.textContent = solutionVisible ? "Hide Final Answer" : "Show Final Answer";
       renderAssist();
     });
