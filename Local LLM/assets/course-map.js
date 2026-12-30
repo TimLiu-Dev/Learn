@@ -1,0 +1,90 @@
+// The study order lives only here. The lesson pages and the master plan read it.
+// A lesson without `file` is planned but not written yet.
+// A lesson that comes later into the course gets a letter (0017b), so that "Lesson 22" stays Lesson 22 in every text.
+window.COURSE = {
+  stages: {
+    1: { title: "Run", goal: "You know which model to run on which machine, how fast it will be, and whether it is good enough. You prove it with your own numbers." },
+    2: { title: "Build", goal: "You build on local models: answers from documents, agents, loops, graphs and small teams of agents. You are ready to apply for AI engineer jobs." },
+    3: { title: "Ship", goal: "You train, serve, watch and defend a system that other people use. You are ready to apply for jobs in AI platforms and model serving." },
+  },
+  parts: [
+    { stage: 1, title: "Your machines", lessons: ["0000", "0001", "0002", "0003", "0004", "0005", "0006"] },
+    { stage: 1, title: "Talking to a model from code", lessons: ["0007", "0008", "0009", "0010", "0011"] },
+    { stage: 1, title: "What happens inside", lessons: ["0012", "0013", "0014", "0015", "0016", "0017", "0017b"] },
+    { stage: 1, title: "Which model is best for you", lessons: ["0018", "0019", "0020", "0021", "0022"] },
+    { stage: 2, title: "Documents, pictures and speech", lessons: ["0023", "0024", "0025", "0026"] },
+    { stage: 2, title: "One agent", lessons: ["0027", "0028", "0029", "0030", "0031", "0032"] },
+    { stage: 2, title: "Loops, graphs and many agents", lessons: ["0033", "0034", "0035", "0036", "0037", "0038", "0039", "0040"] },
+    { stage: 3, title: "Training", lessons: ["0041", "0042", "0043", "0044"] },
+    { stage: 3, title: "Serving other people", lessons: ["0045", "0046", "0047", "0047b", "0048", "0049", "0050", "0051", "0051b"] },
+    { stage: 3, title: "Final project and the job", lessons: ["0052", "0053"] },
+  ],
+  lessons: {
+    "0000": { file: "0000-start-here.html", title: "Start here: tools, and Python for a Kotlin developer", win: "Set up your Mac once, and read the Python in every later lab without stopping", minutes: 90, runs: "Mac", track: "Both" },
+    "0001": { file: "0001-will-it-fit-and-how-fast.html", title: "Will it fit, and how fast will it run?", win: "Predict the size and speed of any model before you download it, then measure it", minutes: 60, runs: "Mac", track: "Both" },
+    "0002": { file: "0002-read-a-model-page.html", title: "Read a model page like an engineer", win: "Decode a name such as Qwen4-35B-A3B-oQ8e-mtp, and check the files, the licence and who made it", minutes: 75, runs: "Mac", track: "Both" },
+    "0003": { file: "0003-choose-a-runtime.html", title: "Choose a runtime: oMLX, Ollama, LM Studio, llama.cpp", win: "Say which runtime fits which job, and prove it with one test on each", minutes: 75, runs: "Mac", track: "Both" },
+    "0004": { file: "0004-the-z13-as-a-second-server.html", title: "The Z13 as a second model server", win: "Split its memory, choose Vulkan or ROCm by measurement, and serve a model", minutes: 150, runs: "Z13", track: "Serving" },
+    "0005": { file: "0005-your-models-on-the-ipad.html", title: "Your models on the iPad, safely", win: "Chat from the iPad through Tailscale, with no open port, and run one small model on the iPad itself", minutes: 90, runs: "Mac, iPad", track: "AI engineer" },
+    "0006": { file: "0006-quantization.html", title: "Quantization: what do you lose?", win: "Quantize numbers by hand, then choose 4, 6 or 8 bits by a test", minutes: 75, runs: "Mac", track: "Both" },
+
+    "0007": { file: "0007-one-client-for-every-server.html", title: "One client for every server", win: "Call any local server from Python, stream the answer, and handle every way it can stop", minutes: 120, runs: "Mac", track: "Both" },
+    "0008": { file: "0008-tokens-and-chat-templates.html", title: "Tokens and chat templates", win: "See the exact text that the model receives, and find template errors", minutes: 120, runs: "Mac", track: "Both" },
+    "0009": { file: "0009-sampling-and-thinking-budgets.html", title: "Sampling and thinking budgets", win: "Write top-p by hand, and decide how long a model may think", minutes: 90, runs: "Mac", track: "Both" },
+    "0010": { file: "0010-output-that-matches-a-schema.html", title: "Output that must match a schema", win: "Force valid JSON while the model writes, and know what this cannot guarantee", minutes: 120, runs: "Mac", track: "Both" },
+    "0011": { file: "0011-tool-calling-with-local-models.html", title: "Tool calling with local models", win: "Let a model ask for your functions, and repair the usual mistakes", minutes: 120, runs: "Mac", track: "Both" },
+
+    "0012": { file: "0012-a-transformer-in-100-lines.html", title: "A transformer in 100 lines", win: "Follow one token through attention and back to a word, in code that you wrote", minutes: 180, runs: "Browser", track: "Both" },
+    "0013": { file: "0013-the-kv-cache.html", title: "The KV cache and the price of context", win: "Calculate how much memory a long conversation needs", minutes: 90, runs: "Mac", track: "Both" },
+    "0014": { file: "0014-long-prompts-and-caching.html", title: "Reading long prompts, and caching them", win: "Order a prompt so that an agent does not read it again at every step", minutes: 90, runs: "Mac", track: "Both" },
+    "0015": { file: "0015-inside-2026-models.html", title: "Inside 2026 models: experts, linear attention, loops", win: "Read a config file and explain why the model is fast or slow", minutes: 75, runs: "Mac", track: "Serving" },
+    "0016": { file: "0016-speculative-decoding-and-mtp.html", title: "Speculative decoding and MTP", win: "Explain why guessing makes a model faster without changing its answers, and measure when it helps", minutes: 75, runs: "Mac", track: "Serving" },
+    "0017": { file: "0017-many-requests-at-once.html", title: "Many requests at once", win: "Simulate continuous batching, and find the best number of parallel requests", minutes: 90, runs: "Mac", track: "Serving" },
+    "0017b": { file: "0017b-from-your-code-to-pytorch.html", title: "From your code to PyTorch and the GPU", win: "Load a real model with PyTorch, check it number by number, and find what the GPU waits for", minutes: 150, runs: "Mac", track: "Serving" },
+
+    "0018": { file: "0018-benchmarks-and-how-they-mislead.html", title: "Benchmarks and how they mislead", win: "Read a leaderboard, and find what it does not say", minutes: 60, runs: "Browser", track: "Both" },
+    "0019": { file: "0019-your-own-test-set.html", title: "Your own test set", win: "Turn your real tasks into 40 cases with automatic checks", minutes: 300, runs: "Mac", track: "Both" },
+    "0020": { file: "0020-model-judges-and-small-samples.html", title: "Model judges and small samples", win: "Check a judge against your own opinion, and say how sure a result is", minutes: 120, runs: "Mac", track: "Both" },
+    "0021": { file: "0021-new-model-day.html", title: "New model day", win: "Decide in one hour if a new model replaces your current one", minutes: 120, runs: "Mac, Z13", track: "Both" },
+    "0022": { file: "0022-project-1-localbench.html", title: "Project 1: LocalBench", win: "Publish a tool and a report about speed and quality on your two machines", minutes: 960, runs: "Mac, Z13", track: "Both" },
+
+    "0023": { file: "0023-embeddings-and-chunks.html", title: "Embeddings and chunks", win: "Search your own documents by meaning, with a model on your machine", minutes: 135, runs: "Mac", track: "AI engineer" },
+    "0024": { file: "0024-hybrid-search-and-reranking.html", title: "Hybrid search and reranking", win: "Combine word search and vector search, and measure the gain", minutes: 100, runs: "Mac", track: "AI engineer" },
+    "0025": { file: "0025-answers-with-sources.html", title: "Answers with sources, or an agent that searches", win: "Build both, and choose by test results", minutes: 120, runs: "Mac", track: "AI engineer" },
+    "0026": { file: "0026-pictures-documents-and-speech.html", title: "Pictures, documents and speech", win: "Read a scan, write down a recording and speak an answer, without the cloud", minutes: 120, runs: "Mac", track: "AI engineer" },
+
+    "0027": { file: "0027-the-agent-loop.html", title: "The agent loop from zero", win: "Write an agent in 80 lines, with limits that always stop it", minutes: 120, runs: "Mac", track: "Both" },
+    "0028": { file: "0028-harnesses.html", title: "Harnesses: OpenCode, Pi, Claude Code and others", win: "Connect three harnesses to your own model, and compare them on the same tasks", minutes: 120, runs: "Mac", track: "AI engineer" },
+    "0029": { file: "0029-context-engineering.html", title: "Context engineering for a local model", win: "Keep a long task inside a small window: select, shorten, store outside", minutes: 90, runs: "Mac", track: "AI engineer" },
+    "0030": { file: "0030-mcp-servers-and-skills.html", title: "MCP servers and skills", win: "Write one MCP server and one skill that several harnesses can use", minutes: 135, runs: "Mac", track: "AI engineer" },
+    "0031": { file: "0031-prompt-injection-and-sandboxes.html", title: "Prompt injection and sandboxes", win: "Break your own agent, then limit the damage it can do", minutes: 105, runs: "Mac", track: "Both" },
+    "0032": { file: "0032-memory-between-sessions.html", title: "Memory between sessions", win: "Decide what an agent should remember, and how it forgets", minutes: 90, runs: "Mac", track: "AI engineer" },
+
+    "0033": { file: "0033-loops-that-check-their-work.html", title: "Loops that check their own work", win: "Build a write, test, repair loop, and say when it must give up", minutes: 90, runs: "Mac", track: "AI engineer" },
+    "0034": { file: "0034-graphs-and-langgraph.html", title: "Graphs: write a small engine, then use LangGraph", win: "Turn a loop into nodes, edges and state, and know when a graph is too much", minutes: 150, runs: "Browser, Mac", track: "AI engineer" },
+    "0035": { file: "0035-stop-continue-ask-a-person.html", title: "Stop, continue, ask a person", win: "Kill a graph in the middle, continue it, and add an approval step", minutes: 120, runs: "Mac", track: "AI engineer" },
+    "0036": { file: "0036-many-agents.html", title: "Many agents, and when one is better", win: "Build a lead agent with helpers, and compare it with a single agent at equal cost", minutes: 150, runs: "Mac", track: "AI engineer" },
+    "0037": { file: "0037-one-gpu-many-agents.html", title: "One GPU, many agents", win: "Route work between a small and a large model, and between two machines, without swapping", minutes: 150, runs: "Mac, Z13", track: "Serving" },
+    "0038": { file: "0038-testing-agents.html", title: "Testing agents", win: "Score results and steps over repeated runs, and find the step that fails", minutes: 150, runs: "Mac", track: "AI engineer" },
+    "0039": { file: "0039-a-web-app-for-your-agent.html", title: "A web app for your agent, in TypeScript", win: "Build a small web page that streams answers, shows tool calls and asks for approval", minutes: 180, runs: "Browser, Mac", track: "AI engineer" },
+    "0040": { file: "0040-project-2-local-agent-team.html", title: "Project 2: a local agent team", win: "Ship a graph of agents that does real work, with a test report", minutes: 1680, runs: "Mac, Z13", track: "AI engineer" },
+
+    "0041": { file: "0041-prompt-search-or-training.html", title: "Prompt, search or training?", win: "Choose the cheapest method that solves the problem", minutes: 75, runs: "Browser", track: "AI engineer" },
+    "0042": { file: "0042-fine-tune-with-lora.html", title: "Fine-tune with LoRA on your Mac", win: "Train a small model on your data, and prove that it became better", minutes: 180, runs: "Mac", track: "AI engineer" },
+    "0043": { file: "0043-preferences-and-rewards.html", title: "Training from preferences and rewards", win: "Run small DPO and GRPO experiments, and see how a reward goes wrong", minutes: 180, runs: "Mac", track: "AI engineer" },
+    "0044": { file: "0044-merge-quantize-publish.html", title: "Merge, quantize, publish", win: "Put your model on Hugging Face with an honest model card", minutes: 150, runs: "Mac, Z13", track: "AI engineer" },
+
+    "0045": { file: "0045-a-gateway.html", title: "A gateway in front of your models", win: "Add keys, limits, routing and a fallback between two machines", minutes: 240, runs: "Mac, Z13", track: "Serving" },
+    "0046": { file: "0046-traces-metrics-and-alarms.html", title: "Traces, metrics and alarms", win: "Explain any slow or bad answer from its trace", minutes: 150, runs: "Mac", track: "Both" },
+    "0047": { file: "0047-vllm-and-sglang.html", title: "vLLM and SGLang on a rented GPU", win: "Run a load test, and find how many users one GPU can serve", minutes: 270, runs: "Rented GPU", track: "Serving" },
+    "0047b": { file: "0047b-more-than-one-gpu.html", title: "More than one GPU", win: "Choose between copies, a split model, and separate machines for reading and writing", minutes: 90, runs: "Browser, Mac", track: "Serving" },
+    "0048": { file: "0048-containers-ci-and-release-checks.html", title: "Containers, CI and release checks", win: "Stop a worse model or prompt from reaching users", minutes: 210, runs: "Mac, cloud", track: "Both" },
+    "0049": { file: "0049-kubernetes-for-model-serving.html", title: "Kubernetes for model serving", win: "Run a model server on Kubernetes, with health checks, limits and scaling", minutes: 240, runs: "Mac, cloud", track: "Serving" },
+    "0050": { file: "0050-overload-failures-and-drills.html", title: "Overload, failures and drills", win: "Break your service on purpose, and keep the promise that you made to users", minutes: 150, runs: "Browser, Mac", track: "Serving" },
+    "0051": { file: "0051-local-or-cloud.html", title: "Local or cloud? Cost, capacity and privacy", win: "Defend the choice with numbers in front of a manager", minutes: 120, runs: "Browser", track: "Serving" },
+    "0051b": { file: "0051b-system-design.html", title: "System design: draw it, calculate it, defend it", win: "Answer an AI system design question in 45 minutes, with numbers", minutes: 120, runs: "Browser", track: "Both" },
+
+    "0052": { file: "0052-project-3-private-ai-platform.html", title: "Final project: a private AI platform", win: "Join everything into one system, on your machines and on a rented server with vLLM, with tests, security and documentation", minutes: 3300, runs: "Mac, Z13, iPad, cloud", track: "Both" },
+    "0053": { file: "0053-cv-portfolio-and-interviews.html", title: "CV, portfolio and interviews", win: "Tell the story of your project with your own numbers", minutes: 300, runs: "Browser", track: "Both" },
+  },
+};

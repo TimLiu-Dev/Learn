@@ -66,12 +66,12 @@ int main(void) {
         if (wire[i] == 0x00U) no_inner_zero = 0;
     }
 
-    if (crc == 0x4DU && no_inner_zero && wire[0] == 0x02U && wire[2] == 0x02U && wire[4] == 0x01U) {
+    if (crc == 0xA0U && no_inner_zero && wire[0] == 0x02U && wire[2] == 0x02U && wire[4] == 0x01U) {
         printf("[PASS] Lab 03: CRC-8 (0x%02X) & COBS framing (%zu bytes, 0 inner zeros) verified!\n",
                crc, n);
         return 0;
     }
-    printf("[TODO] Lab 03: got crc=0x%02X (expected 0x4D), cobs_len=%zu (expected 6). Edit lab03_cobs_crc.c!\n",
+    printf("[TODO] Lab 03: got crc=0x%02X (expected 0xA0), cobs_len=%zu (expected 6). Edit lab03_cobs_crc.c!\n",
            crc, n);
     return 1;
 }

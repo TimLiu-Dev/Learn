@@ -144,7 +144,7 @@ const inlineMd = (text, linkMap = {}) =>
   esc(text)
     .replace(/`([^`]+)`/g, (_, c) => (linkMap[c] ? `<a href="${linkMap[c]}"><code>${c}</code></a>` : `<code>${c}</code>`))
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) => {
+    .replace(/\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_, label, url) => {
       const mapped = linkMap[url] || url;
       const ext = /^https?:/.test(mapped) ? ' target="_blank" rel="noopener"' : "";
       return `<a href="${mapped}"${ext}>${label}</a>`;

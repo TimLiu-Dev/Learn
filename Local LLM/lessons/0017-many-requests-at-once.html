@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Many requests at once</title>
+  <link rel="stylesheet" href="../assets/course.css">
+  <script src="../assets/course-map.js"></script>
+  <script src="../current/facts.js"></script>
+  <script src="../assets/course.js"></script>
+  <script src="../assets/show-facts.js"></script>
+  <script src="../assets/batch-sim.js"></script>
+</head>
+<body data-lesson="0017" data-ask="My server writes 300 tokens per second in total, but users say it is slow. Which numbers should I look at?">
+<main>
+  <h1>Many requests at once</h1>
+  <p class="lead">Two servers run the same model on the same GPU. The first one writes more tokens per second in total. The users of the first one complain, and the users of the second one are happy. Both measurements are correct. What did the first team forget to measure?</p>
+  <div class="win"><p><strong>After this lesson</strong> you can explain how a server handles many requests in the same pass, say what limits it, and measure where your own server stops being useful.</p></div>
+
+  <h2>Why one pass for several requests</h2>
+  <p>To write one token, the GPU reads the active weights from memory. The calculation itself is small, so most of the computing power waits. If eight requests go through the model in the same pass, a dense model reads its weights once for all eight. This is <strong>batching</strong>. The total number of tokens per second rises a lot, and each single request gets only a little slower.</p>
+  <p>With a mixture of experts the gain is smaller, because each request needs other experts (Lesson 15). And at some number of requests the calculation becomes the limit. From there on, more requests only make everybody slower.</p>
+
+  <h2>Static and continuous batching</h2>
+  <p>The simple way is to collect some requests, run them together, and return them together. This is <strong>static batching</strong>. But answers have different lengths. If one request writes 20 tokens and three write 5, three places do nothing for 15 steps. New requests must wait outside.</p>
+  <p>The <a href="https://www.usenix.org/conference/osdi22/presentation/yu">Orca</a> paper changed this in 2022. The server decides again <em>after every pass</em>: a complete request leaves, and a waiting one takes its place at once. This is <strong>continuous batching</strong>. vLLM, SGLang, llama.cpp and oMLX all do it today.</p>
+
+  <section class="sim batch-sim">
+    <h2>Try it: eight requests, four places</h2>
+    <p>Look at request E first. It arrives after two steps. When does it start with static batching, and why? Predict what changes with continuous batching, then switch.</p>
+  </section>
+
+  <h2>The words for speed</h2>
+  <p>“Tokens per second” can mean two different things: for one user, or for all users together. So serving teams use more exact words. These are the <a href="https://github.com/vllm-project/vllm/blob/main/docs/benchmarking/cli.md">definitions of vLLM</a>:</p>
+  <div class="table"><table>
+    <thead><tr><th>Name</th><th>Meaning</th><th>What the user feels</th></tr></thead>
+    <tbody>
+      <tr><td><strong>TTFT</strong></td><td>Time to first token. It includes waiting for a place and reading the prompt</td><td>“Did it hear me?”</td></tr>
+      <tr><td><strong>TPOT</strong></td><td>Time per output token: (complete time − TTFT) ÷ (tokens − 1)</td><td>The average speed of the text</td></tr>
+      <tr><td><strong>ITL</strong></td><td>Inter-token latency: each single gap between two pieces of the stream</td><td>Does the text stop and jump?</td></tr>
+      <tr><td><strong>Throughput</strong></td><td>Tokens per second of all requests together</td><td>Nothing. It decides the cost</td></tr>
+      <tr><td><strong>Goodput</strong></td><td>Requests per second that keep all promises, for example TTFT under 1 s and TPOT under 25 ms</td><td>How many users are served <em>well</em></td></tr>
+    </tbody>
+  </table></div>
+  <p><a href="https://arxiv.org/abs/2401.09670">Goodput</a> is the answer to the puzzle. The first team put more requests into each pass. Throughput went up, but many requests broke their promise.</p>
+  <p>Never report only an average. Look at the <strong>p95</strong> too: 95% of the requests were at least this fast. And with speculative decoding, one piece of the stream can hold several tokens. Then ITL and TPOT are different, and counting pieces gives a wrong speed.</p>
+
+  <h2>Memory is the second limit</h2>
+  <p>Every running request needs its own KV cache. With Gemma 4 31B, ten conversations of 100,000 tokens would need 90 GB (Lesson 13). So the number of parallel requests is often limited by memory, not by speed.</p>
+  <p>Early servers reserved memory for the longest possible answer of each request. Most of it stayed empty. <a href="https://arxiv.org/abs/2309.06180">PagedAttention</a>, the idea behind vLLM, works like the memory of an operating system: it cuts the cache into small blocks and gives a request the next block only when it needs one. The blocks of one request can be anywhere in memory. The same blocks make the prefix cache of Lesson 14 possible.</p>
+  <p>This has a risk. The server accepts requests without knowing how long their answers will be. If the blocks run out, it must stop one request, free its blocks, and continue it later. This is <strong>preemption</strong>. vLLM then calculates the lost cache again. The user sees a pause in the text. If it happens often, allow fewer parallel requests or shorter prompts.</p>
+
+  <h2>One long prompt can block everybody</h2>
+  <p>Reading a prompt of 30,000 tokens can take many seconds. If the server does it in one piece, all other texts stop. With <strong>chunked prefill</strong> (<a href="https://arxiv.org/abs/2403.02310">Sarathi-Serve</a>), the server reads the prompt in pieces and lets the running requests write between them. The new user waits a little longer, the others do not see a stop. In oMLX 0.8.7 this is a setting, <code>chunked_prefill</code>, and it is off by default. Large installations go further and read prompts on other machines than those that write.</p>
+
+  <section class="lab" id="lab-scheduler">
+    <h2>Lab: write the scheduler</h2>
+    <p>This is the part of a server that decides after each pass who runs. It has a number of places and a number of memory blocks with 16 tokens each.</p>
+    <script type="text/x-python" class="starter">
+BLOCK = 16
+
+class Request:
+    def __init__(self, name, prompt, write):
+        self.name, self.prompt, self.write = name, prompt, write
+        self.written = 0
+
+def blocks_after_next(request):
+    """Blocks for the prompt, the written tokens and ONE more token.
+    A block that is only partly full counts completely."""
+    raise NotImplementedError("blocks_after_next")
+
+class Scheduler:
+    def __init__(self, places, memory):
+        self.places, self.memory = places, memory  # memory: number of blocks
+        self.waiting, self.running, self.done = [], [], []
+        self.stopped = 0  # how often a request had to stop
+
+    def needed(self):
+        return sum(blocks_after_next(r) for r in self.running)
+
+    def admit(self):
+        """Move requests from the start of `waiting` to the end of `running`,
+        while there is a place and enough memory. Do not jump over a request."""
+        raise NotImplementedError("admit")
+
+    def make_room(self):
+        """While the running requests need more than the memory: stop the
+        newest one. It goes back to the START of `waiting`. Count `stopped`."""
+        raise NotImplementedError("make_room")
+
+    def step(self):
+        """One pass: make room, admit, then every running request writes one
+        token. Complete requests move to `done`."""
+        raise NotImplementedError("step")
+</script>
+    <script type="text/x-python" class="solution">
+BLOCK = 16
+
+class Request:
+    def __init__(self, name, prompt, write):
+        self.name, self.prompt, self.write = name, prompt, write
+        self.written = 0
+
+def blocks_after_next(request):
+    # Rounding up without floats: -(-a // b)
+    return -(-(request.prompt + request.written + 1) // BLOCK)
+
+class Scheduler:
+    def __init__(self, places, memory):
+        self.places, self.memory = places, memory
+        self.waiting, self.running, self.done = [], [], []
+        self.stopped = 0
+
+    def needed(self):
+        return sum(blocks_after_next(r) for r in self.running)
+
+    def admit(self):
+        while (self.waiting and len(self.running) < self.places
+               and self.needed() + blocks_after_next(self.waiting[0]) <= self.memory):
+            self.running.append(self.waiting.pop(0))
+
+    def make_room(self):
+        while self.needed() > self.memory:
+            self.waiting.insert(0, self.running.pop())
+            self.stopped += 1
+
+    def step(self):
+        # First make room for the old requests. Only then look for free memory.
+        self.make_room()
+        self.admit()
+        for request in self.running:
+            request.written += 1
+        self.done += [r for r in self.running if r.written >= r.write]
+        self.running = [r for r in self.running if r.written < r.write]
+</script>
+    <script type="text/x-python" class="tests">
+def _names(requests):
+    return "".join(r.name for r in requests)
+
+def _run(scheduler, limit=1000):
+    steps = 0
+    while scheduler.waiting or scheduler.running:
+        scheduler.step()
+        steps += 1
+        assert steps < limit, f"the scheduler is not complete after {limit} steps"
+    return steps
+
+def test_blocks():
+    """A started block counts completely"""
+    got = [blocks_after_next(Request("A", p, 5)) for p in (15, 16, 100)]
+    assert got == [1, 2, 7], f"prompts of 15, 16 and 100 tokens: expected [1, 2, 7], got {got}"
+
+def test_places():
+    """Not more requests than places"""
+    s = Scheduler(2, 100)
+    s.waiting = [Request(n, 10, 5) for n in "ABC"]
+    s.admit()
+    assert (_names(s.running), _names(s.waiting)) == ("AB", "C"), f"expected AB running and C waiting, got {_names(s.running)} and {_names(s.waiting)}"
+
+def test_memory():
+    """A large request waits, and nobody jumps over it"""
+    s = Scheduler(8, 10)
+    s.waiting = [Request("A", 100, 5), Request("B", 100, 5), Request("C", 10, 5)]
+    s.admit()
+    assert (_names(s.running), _names(s.waiting)) == ("A", "BC"), f"A needs 7 of 10 blocks, B does not fit. Expected A and BC, got {_names(s.running)} and {_names(s.waiting)}"
+
+def test_continuous():
+    """A free place is used in the next pass"""
+    s = Scheduler(2, 100)
+    s.waiting = [Request("A", 10, 1), Request("B", 10, 9), Request("C", 10, 9)]
+    s.step(); s.step()
+    assert (_names(s.done), _names(s.running)) == ("A", "BC"), f"after 2 steps: expected A done, BC running, got {_names(s.done)} and {_names(s.running)}"
+
+def test_preemption():
+    """If memory runs out, the newest request stops and keeps its text"""
+    s = Scheduler(4, 4)
+    s.waiting = [Request("A", 31, 20), Request("B", 31, 10)]
+    s.step(); s.step()
+    assert (_names(s.running), _names(s.waiting)) == ("A", "B"), f"after 2 steps: expected A running, B waiting, got {_names(s.running)} and {_names(s.waiting)}"
+    assert s.waiting[0].written == 1, f"B wrote 1 token before it stopped, got {s.waiting[0].written}"
+    _run(s)
+    assert _names(s.done) == "AB" and s.stopped == 1, f"expected AB with 1 stop, got {_names(s.done)} with {s.stopped}"
+
+def test_never_too_much():
+    """The memory limit holds in every step"""
+    s = Scheduler(8, 40)
+    s.waiting = [Request(str(i), 60 + 13 * i, 20 + 7 * (i % 5)) for i in range(12)]
+    for _ in range(1000):
+        s.step()
+        used = sum(-(-(r.prompt + r.written) // BLOCK) for r in s.running)
+        assert used <= 40, f"{used} blocks in use, only 40 exist"
+        if not s.waiting and not s.running:
+            break
+    assert len(s.done) == 12, f"expected 12 complete requests, got {len(s.done)}"
+
+def test_compare():
+    """More places help only while the memory is large enough"""
+    print("places  memory  steps  stops")
+    result = {}
+    for places, memory in ((1, 80), (4, 80), (16, 80), (16, 400)):
+        s = Scheduler(places, memory)
+        s.waiting = [Request(str(i), 200, 30 + 10 * (i % 4)) for i in range(16)]
+        result[places, memory] = _run(s, 2000)
+        print(f"{places:>6}{memory:>8}{result[places, memory]:>7}{s.stopped:>7}")
+    assert result[16, 400] < result[16, 80] < result[1, 80], f"unexpected order: {result}"
+</script>
+    <ol class="hints">
+      <li>Rounding up is <code>math.ceil(x / BLOCK)</code> or <code>-(-x // BLOCK)</code>, with <code>x = prompt + written + 1</code>.</li>
+      <li><code>admit</code> is one <code>while</code> with three conditions: somebody waits, <code>len(self.running) &lt; self.places</code>, and <code>self.needed() + blocks_after_next(self.waiting[0]) &lt;= self.memory</code>.</li>
+      <li>The newest running request is the last one: <code>self.waiting.insert(0, self.running.pop())</code>. In <code>step</code>, add 1 to <code>written</code> for all, then build two new lists: complete and not complete.</li>
+    </ol>
+  </section>
+
+  <section class="quiz">
+    <script type="application/json">
+[
+  {"q": "A request starts at 0 s. The first token comes at 0.5 s, the last at 2.5 s. It has 101 tokens. What is the TPOT?",
+   "code": "ttft, end, tokens = 0.5, 2.5, 101\nprint((end - ttft) / (tokens - 1))",
+   "options": ["`0.025`", "`0.0248`", "`0.005`", "`0.02`"], "answer": 3,
+   "why": ["This includes the time to the first token. That time is reported separately as TTFT.", "This divides the complete time by all tokens and mixes reading and writing.", "This is the TTFT divided by the tokens. It says nothing about the writing speed.", "2 seconds for the 100 tokens after the first one: 20 ms each, or 50 tokens per second."]},
+  {"q": "What is the difference between static and continuous batching?",
+   "options": ["Continuous batching uses more memory for each request", "Continuous batching fills free places after each pass", "Static batching handles only one request per pass", "Static batching changes the text of the answers"], "answer": 1,
+   "why": ["The cache of a request has the same size in both cases.", "A complete request leaves at once, and a waiting one starts. No place stays empty while others wait.", "It also runs several requests together. But the group starts and ends together.", "Both methods calculate the same probabilities. Only the order of work is different."]},
+  {"q": "Throughput rises from 200 to 280 tokens/s when you go from 4 to 16 parallel requests. What happened to one user?",
+   "code": "print(200 / 4, 280 / 16)",
+   "options": ["The text comes at 50 instead of 17.5", "The text comes at 17.5 instead of 50", "The text comes at 280 instead of 200", "The text still comes with the same speed"], "answer": 1,
+   "why": ["The other way round. With 16 requests, each one gets a smaller part.", "The total is higher, but each user waits almost three times as long for the same text.", "These are the numbers for all users together. Nobody sees this speed.", "This would need a throughput of 800 tokens per second with 16 requests."]},
+  {"q": "The log of a vLLM server shows many preemptions. What is the most likely reason?",
+   "options": ["The KV cache is too small here", "The network to the server is slow", "The temperature of requests is too high", "The model has too many expert layers"], "answer": 0,
+   "why": ["Running requests grow with each token. When no block is free, one must stop, and its cache is calculated again later.", "A slow network delays the stream. It does not take memory on the GPU.", "The temperature changes which token is chosen, not the memory.", "Experts are weights with a fixed size. Preemption is about memory that grows."]},
+  {"q": "Users report that the text sometimes stops for three seconds and then continues. The average TPOT is good. What do you check?",
+   "options": ["The average throughput over the last complete day", "The bits per weight of the model file", "The largest ITL values and long new prompts", "The number of tokens in the model's vocabulary"], "answer": 2,
+   "why": ["An average over a day hides single stops even better than the TPOT.", "This would change the speed of all tokens in the same way, not cause single stops.", "An average hides single gaps. A long prompt that is read in one piece stops all other texts. Chunked prefill helps.", "The vocabulary is fixed. It cannot explain a stop that happens only sometimes."]},
+  {"q": "Your promise is: first token under 1 s, then under 25 ms per token. Which number of parallel requests do you choose?",
+   "options": ["The one with the highest throughput", "The one with the lowest TTFT", "The one with the most memory", "The one with the highest goodput"], "answer": 3,
+   "why": ["At the highest throughput, many requests can already break the promise.", "This is almost always one request at a time. Then most of the GPU is unused.", "Memory is a limit, not a goal. A full cache does not mean satisfied users.", "Goodput counts only requests that keep both promises. Its maximum is the best working point."]}
+]
+    </script>
+  </section>
+
+  <h2>The real task</h2>
+  <p>Find the best number of parallel requests for your server.</p>
+  <ol>
+    <li>Write the six functions in <code>metrics.py</code>: TTFT, ITL, TPOT, percentile, throughput and goodput. The tests need no server:
+<pre><code>cd practice/17-many-requests
+python3.11 test_metrics.py</code></pre></li>
+    <li>Run the load generator. It works with 1, 2, 4 and 8 users. Each user sends the next request when the last answer is complete:
+<pre><code>LLM_MODEL=<span data-now="fast.file">Qwen4-35B-A3B-oQ8e-mtp</span> python3.11 load.py</code></pre>
+      <p>My run on your Mac (29 December 2026, oMLX 0.8.7, MTP on, 500 tokens to read, 100 to write, 8 requests for each row). The promise was: first token in 1 s, then 25 ms per token. With only 8 requests, the p95 is simply the slowest one.</p>
+      <div class="table"><table>
+        <thead><tr><th class="n">Parallel</th><th class="n">Tokens/s, all</th><th class="n">TTFT, median</th><th class="n">TTFT, p95</th><th class="n">TPOT, median</th><th class="n">Goodput</th></tr></thead>
+        <tbody>
+          <tr><td class="n">1</td><td class="n">107</td><td class="n">0.22 s</td><td class="n">0.23 s</td><td class="n">7.3 ms</td><td class="n">1.07/s</td></tr>
+          <tr><td class="n">2</td><td class="n">118</td><td class="n">0.36 s</td><td class="n">0.47 s</td><td class="n">13.3 ms</td><td class="n">1.18/s</td></tr>
+          <tr><td class="n">4</td><td class="n">154</td><td class="n">0.65 s</td><td class="n">0.83 s</td><td class="n">19.4 ms</td><td class="n">1.54/s</td></tr>
+          <tr><td class="n">8</td><td class="n">186</td><td class="n">0.90 s</td><td class="n">1.94 s</td><td class="n">26.7 ms</td><td class="n">0</td></tr>
+        </tbody>
+      </table></div>
+      <p>The throughput is best with 8, the goodput with 4. With 8 requests, every single one broke a promise. This is the puzzle from the beginning.</p></li>
+    <li>Now test the work of an agent, with long prompts and short answers: <code>python3.11 load.py --prompt 4000 --write 60</code>, with the same <code>LLM_MODEL</code>. Which number becomes bad first? In my run, 8 parallel requests had the same throughput as one (39 tokens per second), and the median TTFT rose from 1.1 to 5.9 seconds. Reading was the limit, and a batch does not make reading faster.</li>
+    <li>Choose promises for a product you can imagine, for example a chat in an Android app. Set them with <code>--ttft</code> and <code>--tpot</code>, and find the best number of parallel requests.</li>
+  </ol>
+  <p>oMLX handles at most 8 requests at the same time by default (<code>max_concurrent_requests</code>). More requests wait in a queue, and their waiting time is part of the TTFT.</p>
+  <p><strong>Finished</strong> means: the tests pass, you have a table with four rows, and one sentence such as “With these promises, my Mac serves N users at the same time, because at the next step the … breaks the promise.”</p>
+
+  <div class="source"><p><strong>Read next:</strong> <a href="https://huggingface.co/blog/continuous_batching">Continuous batching from first principles</a> (Hugging Face). It starts with attention and the KV cache, as you did, and arrives at the scheduler with many pictures.</p></div>
+</main>
+</body>
+</html>
